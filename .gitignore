@@ -20,3 +20,4 @@ report/*.bbl
 report/*.blg
 report/*.synctex.gz
 .cache/
+logs/

@@ -26,7 +26,8 @@ jobs:
         with:
           cuda: '12.9.0'
           method: network
-          sub-packages: '["nvcc", "cudart"]'
+          sub-packages: '["nvcc", "cudart", "cccl"]'
+          non-cuda-sub-packages: '["libcusparse", "libcusparse-dev"]'
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - name: Build

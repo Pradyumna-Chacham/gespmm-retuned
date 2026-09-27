@@ -50,7 +50,13 @@ endforeach()
 if(GESPMM_HAVE_CUDA)
   add_executable(hello_gpu gpu/hello_gpu.cu)
   target_link_libraries(hello_gpu PRIVATE gespmm_common CUDA::cudart)
-  # Compile-time checks only for now; bench_gpu, cusparse wrapper, etc. land in E4.
+
+  add_executable(bench_gpu gpu/bench_gpu.cu)
+  target_include_directories(bench_gpu PRIVATE gpu)
+  target_link_libraries(bench_gpu PRIVATE gespmm_common CUDA::cudart CUDA::cusparse)
+  # OpenMP::OpenMP_CXX only adds -fopenmp for C++ sources; the host-side validator in this .cu
+  # file needs it too.
+  target_compile_options(bench_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fopenmp>)
 endif()
 
 # ---------------------------------------------------------------- tests

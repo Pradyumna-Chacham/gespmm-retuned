@@ -1,0 +1,3 @@
+{"ts":"2026-09-27T17:58:39","host":"c4","matrix":"cora","device":"NVIDIA GeForce RTX 5060 Ti","cc":"12.0","sms":36,"l2_mib":32.0,"mem_gib":15.5,"max_sm_clock_mhz":2617,"driver":13030,"runtime":12090,"cusparse":12509}
+{"ts":"2026-09-27T17:58:41","host":"c4","matrix":"paper_er_m16_d10","device":"NVIDIA GeForce RTX 5060 Ti","cc":"12.0","sms":36,"l2_mib":32.0,"mem_gib":15.5,"max_sm_clock_mhz":2617,"driver":13030,"runtime":12090,"cusparse":12509}
+{"ts":"2026-09-27T17:58:55","host":"c4","matrix":"web-Google","device":"NVIDIA GeForce RTX 5060 Ti","cc":"12.0","sms":36,"l2_mib":32.0,"mem_gib":15.5,"max_sm_clock_mhz":2617,"driver":13030,"runtime":12090,"cusparse":12509}
