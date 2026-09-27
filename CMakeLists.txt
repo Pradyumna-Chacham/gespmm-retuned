@@ -40,6 +40,12 @@ add_library(gespmm_common INTERFACE)
 target_include_directories(gespmm_common INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(gespmm_common INTERFACE OpenMP::OpenMP_CXX)
 
+# ---------------------------------------------------------------- tools
+foreach(tool mtx2csr features)
+  add_executable(${tool} tools/${tool}.cpp)
+  target_link_libraries(${tool} PRIVATE gespmm_common)
+endforeach()
+
 # ---------------------------------------------------------------- GPU
 if(GESPMM_HAVE_CUDA)
   add_executable(hello_gpu gpu/hello_gpu.cu)
@@ -49,6 +55,8 @@ endif()
 
 # ---------------------------------------------------------------- tests
 enable_testing()
-add_executable(test_smoke tests/test_smoke.cpp)
-target_link_libraries(test_smoke PRIVATE gespmm_common)
-add_test(NAME smoke COMMAND test_smoke)
+foreach(t smoke csr reference)
+  add_executable(test_${t} tests/test_${t}.cpp)
+  target_link_libraries(test_${t} PRIVATE gespmm_common)
+  add_test(NAME ${t} COMMAND test_${t})
+endforeach()

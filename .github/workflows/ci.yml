@@ -9,7 +9,7 @@ jobs:
     name: CPU build + tests
     runs-on: ubuntu-24.04   # pinned: ubuntu-latest moves to 26 on 2026-10-19; CUDA 12.9 packages target 24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Configure
         run: cmake -S . -B build -DGESPMM_ENABLE_CUDA=OFF -DCMAKE_BUILD_TYPE=Release
       - name: Build
@@ -21,7 +21,7 @@ jobs:
     name: CUDA 12.9 compile (sm_61..sm_120, no GPU)
     runs-on: ubuntu-24.04   # pinned: ubuntu-latest moves to 26 on 2026-10-19; CUDA 12.9 packages target 24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: Jimver/cuda-toolkit@v0.2.36
         with:
           cuda: '12.9.0'

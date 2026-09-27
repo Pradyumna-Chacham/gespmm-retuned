@@ -6,7 +6,8 @@ dependencies:
   - numpy
   - pandas
   - scipy
-  - matplotlib
+  # -base = no Qt/GUI backend (which drags in ~450 MB of LLVM/clang); plots are saved to files
+  - matplotlib-base
   - scikit-learn
   - ninja
   # Intel oneMKL for the CPU baseline (no MKL module on ARC)
