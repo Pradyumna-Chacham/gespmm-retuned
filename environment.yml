@@ -1,0 +1,20 @@
+name: gespmm
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - numpy
+  - pandas
+  - scipy
+  - matplotlib
+  - scikit-learn
+  - ninja
+  # Intel oneMKL for the CPU baseline (no MKL module on ARC)
+  - mkl
+  - mkl-devel
+  - mkl-include
+  - pip
+  - pip:
+      # cu128 wheels are the first with Blackwell (sm_120) support
+      - --index-url https://download.pytorch.org/whl/cu128
+      - torch
