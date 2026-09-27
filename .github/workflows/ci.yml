@@ -7,7 +7,7 @@ on:
 jobs:
   cpu:
     name: CPU build + tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04   # pinned: ubuntu-latest moves to 26 on 2026-10-19; CUDA 12.9 packages target 24.04
     steps:
       - uses: actions/checkout@v4
       - name: Configure
@@ -19,7 +19,7 @@ jobs:
 
   cuda-compile:
     name: CUDA 12.9 compile (sm_61..sm_120, no GPU)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04   # pinned: ubuntu-latest moves to 26 on 2026-10-19; CUDA 12.9 packages target 24.04
     steps:
       - uses: actions/checkout@v4
       - uses: Jimver/cuda-toolkit@v0.2.36
