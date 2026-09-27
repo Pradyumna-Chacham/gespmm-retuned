@@ -10,6 +10,9 @@
 //   --ldg-ablation         re-run the fastest crc config of each N with the other LDG setting
 //   --exp ID               experiment id recorded in every row (default adhoc)
 //   --skip-existing        exit at once if <out>.done exists (resume after a failed array)
+//   --profile              no timing: after validation, one launch per variant inside
+//                          cudaProfilerStart/Stop and an NVTX range "variant@N" (for ncu
+//                          --profile-from-start off --print-nvtx-rename kernel)
 //   --device D --device-name SUBSTR --warmup 10 --trials 5 --target-ms 50
 //
 // Variants
@@ -38,8 +41,10 @@
 #include <string>
 #include <vector>
 
+#include <cuda_profiler_api.h>
 #include <cuda_runtime.h>
 #include <cusparse.h>
+#include <nvtx3/nvToolsExt.h>
 
 #include "bench_common.hpp"
 #include "csr.hpp"
@@ -68,7 +73,7 @@ struct Options {
   std::vector<int> Ns = {128, 256, 512};
   int device = 0, warmup = 10, trials = 5, swizzle_top = -1;
   double target_ms = 50;
-  bool autotune = false, ldg_ablation = false, skip_existing = false;
+  bool autotune = false, ldg_ablation = false, skip_existing = false, profile = false;
 };
 
 enum class Kind { Legacy, Ours, Cusparse };
@@ -183,6 +188,7 @@ Options parse_args(int argc, char** argv) {
     else if (k == "--ldg-ablation") o.ldg_ablation = true;
     else if (k == "--exp") o.exp = val();
     else if (k == "--skip-existing") o.skip_existing = true;
+    else if (k == "--profile") o.profile = true;
     else if (k == "--device") o.device = std::atoi(val().c_str());
     else if (k == "--device-name") o.device_name = val();
     else if (k == "--warmup") o.warmup = std::atoi(val().c_str());
@@ -390,6 +396,20 @@ struct Bench {
       return r;
     }
 
+    if (o.profile) {  // one launch for the profiler, named after the variant
+      const std::string range = v.label + "@" + std::to_string(N);
+      nvtxRangePushA(range.c_str());
+      CUDA_OK(cudaProfilerStart());
+      launch();
+      CUDA_OK(cudaDeviceSynchronize());
+      CUDA_OK(cudaProfilerStop());
+      nvtxRangePop();
+      r.timing_mode = "profile";
+      csv->write(r);
+      std::fprintf(stderr, "N=%-4d %-28s profiled\n", N, v.label.c_str());
+      return r;
+    }
+
     const Timing t = time_launches(launch, o);
     apply_stats(r, t.st);
     r.trials = o.trials;
@@ -491,7 +511,7 @@ int main(int argc, char** argv) {
     std::vector<std::pair<double, KernelConfig>> crc_times;  // for the follow-up passes
     for (const auto& v : vs) {
       ResultRow r = b.run(v, N, d_B, d_C, B, cr, hC.get());
-      if (v.kind == Kind::Ours && v.cfg.crc && !v.cfg.swizzle && r.correct == 1 && r.status == "ok")
+      if (!o.profile && v.kind == Kind::Ours && v.cfg.crc && !v.cfg.swizzle && r.correct == 1 && r.status == "ok")
         crc_times.push_back({r.time_ms_med, v.cfg});
     }
     std::sort(crc_times.begin(), crc_times.end(), [](const auto& a, const auto& b2) { return a.first < b2.first; });

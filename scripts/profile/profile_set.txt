@@ -1,0 +1,20 @@
+# X6 Nsight Compute profile set: 18 matrices spanning degree, skew, size and origin.
+# Paths are relative to $GESPMM_DATA. make_manifest.sh turns this into manifest_profile.txt.
+synth/paper_er_m14_d10
+synth/paper_er_m16_d10
+synth/paper_er_m18_d10
+synth/grid_d8_cov0
+synth/grid_d8_cov4
+synth/grid_d128_cov0
+synth/grid_d128_cov4
+synth/grid_d16_cov1
+synth/grid_d32_cov1
+synth/rmat_m18_d16
+snap/web-Google
+snap/soc-LiveJournal1
+snap/roadNet-CA
+snap/amazon0601
+snap/wiki-Talk
+snap/cit-Patents
+gnn/cora
+gnn/pubmed
