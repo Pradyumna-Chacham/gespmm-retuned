@@ -36,9 +36,19 @@ endif()
 
 find_package(OpenMP REQUIRED COMPONENTS CXX)
 
+# Provenance: generated/git_version.h holds the current commit (+ "-dirty"), refreshed every build.
+set(GESPMM_GEN_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
+file(MAKE_DIRECTORY ${GESPMM_GEN_DIR})
+add_custom_target(git_version
+  COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -DOUT=${GESPMM_GEN_DIR}/git_version.h
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/GitVersion.cmake
+  BYPRODUCTS ${GESPMM_GEN_DIR}/git_version.h
+  COMMENT "Stamping git commit")
+
 add_library(gespmm_common INTERFACE)
-target_include_directories(gespmm_common INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(gespmm_common INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include ${GESPMM_GEN_DIR})
 target_link_libraries(gespmm_common INTERFACE OpenMP::OpenMP_CXX)
+add_dependencies(gespmm_common git_version)
 
 # ---------------------------------------------------------------- tools
 foreach(tool mtx2csr features gen_synth)
