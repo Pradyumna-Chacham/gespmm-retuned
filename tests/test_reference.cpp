@@ -93,7 +93,7 @@ static void test_sampling_for_large_problems() {
   const int N = 1 << 17;  // only used for the size decision
   CheckRows cr = select_check_rows(A, N);
   CHECK(!cr.full);
-  CHECK(cr.rows.size() <= size_t(kSampleRows + kLongestRows));
+  CHECK(cr.rows.size() <= size_t(kSampleRows + kLongestRows + kShortestRows + kEmptyRows));
   CHECK(std::is_sorted(cr.rows.begin(), cr.rows.end()));
   bool has_longest = false;
   for (int r : cr.rows) has_longest |= (r == A.M / 2);

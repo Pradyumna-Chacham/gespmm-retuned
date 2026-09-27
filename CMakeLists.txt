@@ -57,6 +57,12 @@ if(GESPMM_HAVE_CUDA)
   # OpenMP::OpenMP_CXX only adds -fopenmp for C++ sources; the host-side validator in this .cu
   # file needs it too.
   target_compile_options(bench_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fopenmp>)
+
+  # GPU correctness sweep over every kernel configuration (label "gpu": CI has no GPU, runs ctest -LE gpu)
+  add_executable(test_kernels tests/test_kernels.cu)
+  target_include_directories(test_kernels PRIVATE gpu tests)
+  target_link_libraries(test_kernels PRIVATE gespmm_common CUDA::cudart)
+  target_compile_options(test_kernels PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fopenmp>)
 endif()
 
 # ---------------------------------------------------------------- tests
@@ -66,3 +72,7 @@ foreach(t smoke csr reference generator)
   target_link_libraries(test_${t} PRIVATE gespmm_common)
   add_test(NAME ${t} COMMAND test_${t})
 endforeach()
+if(GESPMM_HAVE_CUDA)
+  add_test(NAME kernels COMMAND test_kernels)
+  set_tests_properties(kernels PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 1800)
+endif()

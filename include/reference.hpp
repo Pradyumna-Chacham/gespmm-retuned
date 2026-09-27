@@ -4,7 +4,8 @@
 // The reference accumulates in double and also tracks refabs = sum |a_ik| * |b_kj|, the
 // natural scale of the rounding error. An element passes if
 //     |c - ref| <= 1e-5 * max(1, sqrt(len_i)) * refabs + 1e-6
-// Small problems are checked in full; large ones on 4096 random rows + the 64 longest rows.
+// Small problems are checked in full; large ones on 4096 random rows + the 64 longest, the 64
+// shortest non-empty and up to 16 empty rows.
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -21,6 +22,8 @@ namespace gespmm {
 constexpr double kFullCheckLimit = 2e9;  // nnz * N at or below this -> validate every row
 constexpr int kSampleRows = 4096;
 constexpr int kLongestRows = 64;
+constexpr int kShortestRows = 64;  // shortest non-empty rows, always checked when sampling
+constexpr int kEmptyRows = 16;     // a few empty rows (their output must be exactly zero)
 
 inline double spmm_tolerance(int row_len, double refabs) {
   return 1e-5 * std::max(1.0, std::sqrt(double(row_len))) * refabs + 1e-6;
@@ -46,6 +49,14 @@ inline CheckRows select_check_rows(const Csr& A, int N, uint64_t seed = kCheckSe
   std::partial_sort(idx.begin(), idx.begin() + kLongestRows, idx.end(),
                     [&](int a, int b) { return A.row_len(a) > A.row_len(b); });
   cr.rows.insert(cr.rows.end(), idx.begin(), idx.begin() + kLongestRows);
+  // Rare shapes a random sample tends to miss: the shortest non-empty rows and a few empty rows.
+  std::vector<int> nonempty, empty;
+  for (int i = 0; i < A.M; ++i) (A.row_len(i) ? nonempty : empty).push_back(i);
+  const size_t ns = std::min<size_t>(kShortestRows, nonempty.size());
+  std::partial_sort(nonempty.begin(), nonempty.begin() + ns, nonempty.end(),
+                    [&](int a, int b) { return A.row_len(a) < A.row_len(b); });
+  cr.rows.insert(cr.rows.end(), nonempty.begin(), nonempty.begin() + ns);
+  cr.rows.insert(cr.rows.end(), empty.begin(), empty.begin() + std::min<size_t>(kEmptyRows, empty.size()));
   std::sort(cr.rows.begin(), cr.rows.end());
   cr.rows.erase(std::unique(cr.rows.begin(), cr.rows.end()), cr.rows.end());
   return cr;
