@@ -41,7 +41,7 @@ target_include_directories(gespmm_common INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/i
 target_link_libraries(gespmm_common INTERFACE OpenMP::OpenMP_CXX)
 
 # ---------------------------------------------------------------- tools
-foreach(tool mtx2csr features)
+foreach(tool mtx2csr features gen_synth)
   add_executable(${tool} tools/${tool}.cpp)
   target_link_libraries(${tool} PRIVATE gespmm_common)
 endforeach()
@@ -55,7 +55,7 @@ endif()
 
 # ---------------------------------------------------------------- tests
 enable_testing()
-foreach(t smoke csr reference)
+foreach(t smoke csr reference generator)
   add_executable(test_${t} tests/test_${t}.cpp)
   target_link_libraries(test_${t} PRIVATE gespmm_common)
   add_test(NAME ${t} COMMAND test_${t})

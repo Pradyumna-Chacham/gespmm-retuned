@@ -25,7 +25,16 @@ struct SplitMix64 {
   float uniform_pm1() { return float(int64_t(next() >> 40)) * (1.0f / 8388608.0f) - 1.0f; }
   // Uniform integer in [0, n).
   uint64_t below(uint64_t n) { return next() % n; }
+  // Uniform double in [0, 1) with 53 random bits.
+  double uniform01() { return double(next() >> 11) * (1.0 / 9007199254740992.0); }
 };
+
+// Independent stream per (seed, index), e.g. one per matrix row, so parallel generation gives
+// the same result for any thread count.
+inline uint64_t mix_seed(uint64_t seed, uint64_t index) {
+  SplitMix64 m(seed ^ (index * 0xD1B54A32D192ED03ull));
+  return m.next();
+}
 
 // Dense row-major rows x N matrix, uniform in [-1, 1). Element (i, j) depends only on
 // (seed, i*N + j) generation order, so every backend sees the same B.

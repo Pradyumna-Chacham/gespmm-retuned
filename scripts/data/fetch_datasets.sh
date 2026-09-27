@@ -67,7 +67,5 @@ rmdir "$DATA/tmp" 2>/dev/null
 echo "== summary: $(grep -c '^ok' "$DATA/fetch.log") converted, $(grep -c '^skip' "$DATA/fetch.log") skipped, $(grep -c '^FAIL' "$DATA/fetch.log") failed"
 grep '^FAIL' "$DATA/fetch.log"
 
-"$BIN/features" "$DATA"/gnn/*.csrbin "$DATA"/snap/*.csrbin > "$DATA/datasets.csv"
-mkdir -p "$REPO/results" && cp "$DATA/datasets.csv" "$REPO/results/datasets.csv"
-echo "wrote $DATA/datasets.csv ($(($(wc -l < "$DATA/datasets.csv") - 1)) matrices)"
+bash "$REPO/scripts/data/index_datasets.sh"
 du -sh "$DATA"; quota -s 2>/dev/null | tail -1
