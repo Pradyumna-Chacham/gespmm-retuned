@@ -1,8 +1,8 @@
 # Selector report
 
-- **generated:** 2026-09-27 21:03
+- **generated:** 2026-09-27 21:19
 - **training run ids:** pilot-20260927
-- **training commit(s):** 6151f2c384c4-dirty, 940f296a63b4
+- **training commit(s):** 940f296a63b4, 9ca62e726cd4-dirty
 - **training samples:** 60 (matrix, N) from 10 matrices
 - **held-out geomean t_oracle/t_selected:** 0.796 on 36 samples from 6 matrices
 - **features:** log2_deg, cov, log2_N, frac_lt32, log2_M

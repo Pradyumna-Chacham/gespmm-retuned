@@ -1,6 +1,6 @@
 # Analysis summary
 
-Generated 2026-09-27 21:02 by `scripts/analysis/analyze.py`.
+Generated 2026-09-27 21:19 by `scripts/analysis/analyze.py`.
 
 ## Data coverage
 
@@ -18,10 +18,10 @@ Wrong results: **0**
 
 ## Provenance
 
-- **commits:** `940f296a63b4` (5599), `6151f2c384c4-dirty` (36)
+- **commits:** `940f296a63b4` (5599), `9ca62e726cd4-dirty` (36)
 - **run ids:** `pilot-20260927` (5635)
 - **devices:** `NVIDIA GeForce RTX 5060 Ti` (4867), `AMD EPYC 9115 16-Core Processor` (768)
-- **hosts:** `c10` (1134), `c5` (912), `c4` (776), `c6` (656), `c27` (636), `c8` (557), `c9` (526), `c7` (438)
+- **hosts:** `c10` (1134), `c5` (912), `c4` (782), `c6` (650), `c27` (636), `c8` (557), `c9` (526), `c7` (438)
 - ⚠ 36 rows come from uncommitted code (`-dirty`); final runs must use a clean, tagged build.
 
 ## Reproduction
@@ -50,7 +50,7 @@ Wrong results: **0**
 ## Tuning and ablations
 
 - **F11 · How much does per-matrix tuning buy over the paper's fixed settings?** Tuning gains 1.34× [1.28, 1.41] over the paper's fixed CF 2 / RPB 8 across all (matrix, N); max 2.69×. [F11_tuning_gain_ecdf.png](figures/F11_tuning_gain_ecdf.png)
-- **F13 · Learned configuration selector: how close to the best configuration?** Held-out (6 matrices, 36 samples), geomean t_best ÷ t_chosen: selector 0.796, paper default 0.884, best fixed 0.761, perfect choice within the 3-config portfolio 0.912. Leave-one-matrix-out: 0.902. Depth 4 chosen by CV on training matrices. Measured in the kernel launcher (X10, 36 runs): 0.801 of the X2 oracle (held-out: the deployed tree never saw these matrices). [F13_selector.png](figures/F13_selector.png)
+- **F13 · Learned configuration selector: how close to the best configuration?** Held-out (6 matrices, 36 samples), geomean t_best ÷ t_chosen: selector 0.796, paper default 0.884, best fixed 0.761, perfect choice within the 3-config portfolio 0.912. Leave-one-matrix-out: 0.902. Depth 4 chosen by CV on training matrices. Measured in the kernel launcher (X10, 36 runs): 0.800 of the X2 oracle (held-out: the deployed tree never saw these matrices). [F13_selector.png](figures/F13_selector.png)
 - **F12 · Ablations at N = 512: vector width, read-only path, row swizzle.** Geomean at N = 512: vector loads 1.020×, read-only path 1.001×, row swizzle 0.944× (swizzle only re-runs each matrix's 3 fastest configs). [F12_ablations.png](figures/F12_ablations.png)
 ## Scaling
 
@@ -59,6 +59,9 @@ Wrong results: **0**
 ## CPU variants
 
 - **T3 · CPU variants at N = 512, 16 threads.** 16-thread speedup over serial: geomean 9.0×. MKL vs best OpenMP: 1.42×. Blocking vs row-parallel: 0.72×. AVX2 and scalar vs AVX-512: 1.01× / 0.90×. [T3_cpu_variants.csv](tables/T3_cpu_variants.csv)
+## End to end (PyTorch)
+
+- **T5 · End to end: 2-layer GCN training epoch and aggregation time (PyTorch op).** Training epoch vs torch.sparse (cuSPARSE, incl. its backward): geomean 2.30× faster (max 6.98× on grid_d16_cov1, hidden 16); aggregation alone 1.76×; selector vs paper config on aggregation 1.17× (max 2.12×). Features and labels are random with the real datasets' dimensions. [T5_gcn.csv](tables/T5_gcn.csv)
 ## Profiling
 
 - **F14 · Roofline: where each kernel sits (Nsight Compute, base clocks).** 56 profiled calls; median arithmetic intensity 0.82 flop per DRAM byte (0.5 if every B read hit DRAM). Median DRAM bandwidth 323 GB/s, max 391 of 448. [F14_roofline.png](figures/F14_roofline.png)

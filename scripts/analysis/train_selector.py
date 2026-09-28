@@ -52,7 +52,7 @@ def main() -> int:
     meta["portfolio (train split)"] = ", ".join(selector.cfg_name(c) for c in ev["portfolio"])
 
     with open(os.path.join(repo, "include", "selector_generated.hpp"), "w") as f:
-        f.write(selector.to_cpp(final, meta))
+        f.write(selector.to_cpp(final, meta, sorted(seen), a.model))
     with open(os.path.join(repo, "tests", "selector_cases.inc"), "w") as f:
         f.write(selector.test_cases_cpp(final, ds.samples))
 

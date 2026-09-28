@@ -1,0 +1,124 @@
+"""PyTorch front end for our GE-SpMM kernel.
+
+    from gespmm_op import Graph, spmm
+    g = Graph.from_scipy(A_csr)          # once per graph: device CSR, its transpose, features
+    Y = spmm(g, X)                       # A @ X, differentiable w.r.t. X (backward uses A^T)
+    Y = spmm(g, X, config="paper")       # the paper's CF 2 / RPB 8 / VEC 1
+    Y = spmm(g, X, config=(1, 4, 1))     # an explicit (cf, rpb, vec)
+
+The default config is the learned selector compiled into include/selector_generated.hpp.
+The extension is built just-in-time on first use (cached under ~/.cache/torch_extensions).
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_REPO = os.path.dirname(_HERE)
+_ext = None
+PAPER = (2, 8, 1)
+
+
+def ext():
+    """Load (building if needed) the CUDA extension, for the current GPU's architecture only."""
+    global _ext
+    if _ext is None:
+        from torch.utils.cpp_extension import load
+        import hashlib
+        major, minor = torch.cuda.get_device_capability()
+        os.environ.setdefault("TORCH_CUDA_ARCH_LIST", f"{major}.{minor}")
+        # torch's JIT cache keys on the .cu source and flags only, not on included headers: fold a
+        # hash of the headers into the flags so a retrained selector or kernel change rebuilds.
+        h = hashlib.sha1()
+        for rel in ("include/selector_generated.hpp", "include/features.hpp", "include/csr.hpp", "gpu/gespmm.cuh"):
+            with open(os.path.join(_REPO, rel), "rb") as f:
+                h.update(f.read())
+        stamp = f"-DGESPMM_HEADERS_SHA1={h.hexdigest()[:16]}"
+        _ext = load(name="gespmm_torch", sources=[os.path.join(_HERE, "gespmm_torch.cu")],
+                    extra_include_paths=[os.path.join(_REPO, "include"), os.path.join(_REPO, "gpu")],
+                    extra_cuda_cflags=["-O3", "-std=c++17", "-Wno-deprecated-gpu-targets", stamp],
+                    extra_cflags=["-O3", "-std=c++17"], verbose=False)
+    return _ext
+
+
+def clamp(cf: int, rpb: int, vec: int, n: int) -> tuple[int, int, int]:
+    while 32 * cf * vec > n and (cf > 1 or vec > 1):
+        if vec > 1:
+            vec //= 2
+        else:
+            cf //= 2
+    if n % vec:
+        vec = 1
+    return cf, rpb, vec
+
+
+@dataclass
+class _Csr:
+    rowptr: torch.Tensor
+    colind: torch.Tensor
+    val: torch.Tensor
+    M: int
+    K: int
+    feats: tuple  # (mean_deg, cov, frac_lt32, M) for the selector
+
+    @staticmethod
+    def build(rowptr: np.ndarray, colind: np.ndarray, val: np.ndarray, K: int, device) -> "_Csr":
+        M = len(rowptr) - 1
+        lens = np.diff(rowptr).astype(np.float64)
+        mean = lens.mean() if M else 0.0
+        cov = float(lens.std() / mean) if mean > 0 else 0.0
+        feats = (float(mean), cov, float((lens < 32).mean()) if M else 0.0, M)
+        t = lambda a, dt: torch.as_tensor(np.ascontiguousarray(a), dtype=dt, device=device)  # noqa: E731
+        return _Csr(t(rowptr, torch.int32), t(colind, torch.int32), t(val, torch.float32), M, K, feats)
+
+    def config(self, n: int, config) -> tuple[int, int, int]:
+        if config == "selector":
+            return tuple(ext().select(*self.feats[:3], self.feats[3], n))
+        if config == "paper":
+            return clamp(*PAPER, n)
+        return clamp(*config, n)
+
+    def mm(self, B: torch.Tensor, config) -> torch.Tensor:
+        cf, rpb, vec = self.config(B.shape[1], config)
+        return ext().spmm(self.rowptr, self.colind, self.val, B.contiguous(), cf, rpb, vec)
+
+
+class Graph:
+    """A sparse matrix on the GPU together with its transpose (for the backward pass)."""
+
+    def __init__(self, a: _Csr, at: _Csr):
+        self.A, self.AT = a, at
+
+    @staticmethod
+    def from_scipy(m, device="cuda") -> "Graph":
+        import scipy.sparse as sp
+        m = sp.csr_matrix(m, dtype=np.float32)
+        m.sort_indices()
+        t = m.T.tocsr()
+        t.sort_indices()
+        return Graph(_Csr.build(m.indptr, m.indices, m.data, m.shape[1], device),
+                     _Csr.build(t.indptr, t.indices, t.data, t.shape[1], device))
+
+    def torch_csr(self) -> torch.Tensor:
+        """The same matrix as a torch sparse CSR tensor (for torch.sparse.mm baselines)."""
+        return torch.sparse_csr_tensor(self.A.rowptr, self.A.colind, self.A.val, (self.A.M, self.A.K),
+                                       check_invariants=False)  # built from a validated CSR
+
+
+class _SpMM(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, X, graph, config):
+        ctx.graph, ctx.config = graph, config
+        return graph.A.mm(X, config)
+
+    @staticmethod
+    def backward(ctx, dY):
+        return ctx.graph.AT.mm(dY.contiguous(), ctx.config), None, None  # dX = A^T dY
+
+
+def spmm(graph: Graph, X: torch.Tensor, config="selector") -> torch.Tensor:
+    return _SpMM.apply(X, graph, config)

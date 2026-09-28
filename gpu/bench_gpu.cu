@@ -260,13 +260,14 @@ void write_meta(const Options& o, const cudaDeviceProp& p, const std::string& ma
                "\"slurm_job\":\"%s\",\"slurm_task\":\"%s\",\"matrix\":\"%s\",\"device\":\"%s\",\"uuid\":\"%s\","
                "\"cc\":\"%d.%d\",\"sms\":%d,\"l2_mib\":%.1f,\"mem_gib\":%.1f,\"max_sm_clock_mhz\":%d,"
                "\"mem_clock_mhz\":%d,\"bus_bits\":%d,\"driver\":%d,\"runtime\":%d,\"cusparse\":%d,"
-               "\"warmup\":%d,\"trials\":%d,\"target_ms\":%g,\"variants\":\"%s\",\"autotune\":%d}\n",
+               "\"warmup\":%d,\"trials\":%d,\"target_ms\":%g,\"variants\":\"%s\",\"autotune\":%d,"
+               "\"selector_model\":\"%s\",\"selector_trained_on\":\"%s\"}\n",
                now_iso().c_str(), run_id.c_str(), o.exp.c_str(), git_commit(), hostname().c_str(),
                std::getenv("SLURM_ARRAY_JOB_ID") ? std::getenv("SLURM_ARRAY_JOB_ID") : "",
                std::getenv("SLURM_ARRAY_TASK_ID") ? std::getenv("SLURM_ARRAY_TASK_ID") : "", matrix.c_str(), p.name,
                uuid, p.major, p.minor, p.multiProcessorCount, p.l2CacheSize / 1048576.0,
                p.totalGlobalMem / 1073741824.0, clock_khz / 1000, mem_khz / 1000, bus, driver, runtime, csp, o.warmup,
-               o.trials, o.target_ms, o.variants.c_str(), int(o.autotune));
+               o.trials, o.target_ms, o.variants.c_str(), int(o.autotune), kSelectorModel, kSelectorTrainedOn);
   std::fclose(f);
 }
 

@@ -54,8 +54,8 @@ def load_bench(raw_root: str, exps: list[str] | None = None) -> pd.DataFrame:
     frames = []
     for path in sorted(glob.glob(os.path.join(raw_root, "**", "*.csv"), recursive=True)):
         base = os.path.basename(path)
-        if base.startswith("ncu_") or base.endswith(".bench.csv"):
-            continue  # Nsight Compute outputs and profile-mode rows are handled by ncu.py
+        if base.startswith("ncu_") or base.endswith(".bench.csv") or base.startswith("torch_"):
+            continue  # Nsight Compute outputs, profile-mode rows and PyTorch results are read elsewhere
         try:
             df = pd.read_csv(path, low_memory=False)
         except (pd.errors.EmptyDataError, UnicodeDecodeError):
@@ -104,3 +104,12 @@ def attach_features(df: pd.DataFrame, feats: pd.DataFrame) -> pd.DataFrame:
     """Add the v2 features (datasets.csv) that benchmark rows don't carry."""
     extra = [c for c in feats.columns if c not in df.columns]
     return df.join(feats[extra], on="matrix")
+
+
+def load_torch(raw_root: str) -> pd.DataFrame:
+    """GCN benchmark rows (torch_ext/bench_gcn.py)."""
+    frames = [pd.read_csv(p) for p in glob.glob(os.path.join(raw_root, "**", "torch_*.csv"), recursive=True)]
+    if not frames:
+        return pd.DataFrame()
+    d = pd.concat(frames, ignore_index=True)
+    return d[d["correct"] == 1] if "correct" in d else d

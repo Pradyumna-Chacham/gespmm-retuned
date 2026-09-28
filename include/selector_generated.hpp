@@ -3,9 +3,9 @@
 // Decision tree (depth <= 4, 11 leaves) that picks our crc kernel's
 // (CF, RPB, VEC) from cheap matrix features. LDG is on and swizzle off, like the autotune grid it
 // was trained on (decision log D-093..D-097).
-//   generated: 2026-09-27 21:03
+//   generated: 2026-09-27 21:19
 //   training run ids: pilot-20260927
-//   training commit(s): 6151f2c384c4-dirty, 940f296a63b4
+//   training commit(s): 940f296a63b4, 9ca62e726cd4-dirty
 //   training samples: 60 (matrix, N) from 10 matrices
 //   held-out geomean t_oracle/t_selected: 0.796 on 36 samples from 6 matrices
 //   features: log2_deg, cov, log2_N, frac_lt32, log2_M
@@ -22,6 +22,11 @@ namespace gespmm {
 struct SelectedConfig {
   int cf, rpb, vec;
 };
+
+// Provenance, stamped into every benchmark run's metadata (bench_gpu), so an analysis can tell
+// whether a measured `selector` row was in-sample or held-out.
+inline constexpr const char* kSelectorModel = "all";
+inline constexpr const char* kSelectorTrainedOn = "amazon0601,ca-HepPh,citeseer,cora,grid_d128_cov4,grid_d16_cov1,grid_d4_cov0,grid_d4_cov4,grid_d64_cov2,paper_er_m16_d10,pubmed,rmat_m18_d16,roadNet-CA,size_m20_d16_cov1,web-Google,wiki-Talk";
 
 // Never wider than N; VEC must divide N (same rule as scripts/analysis/ana/selector.py::clamp).
 inline SelectedConfig clamp_config(SelectedConfig c, int N) {

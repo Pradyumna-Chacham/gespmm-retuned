@@ -577,7 +577,7 @@ def f3_best_cf(gt: pd.DataFrame, fw: FigureWriter) -> Finding:
     return f
 
 
-def f13_selector(df: pd.DataFrame, feats, fw: FigureWriter) -> Finding:
+def f13_selector(df: pd.DataFrame, feats, fw: FigureWriter, raw_root: str = "") -> Finding:
     from . import selector as S
     f = Finding("F13", "Learned configuration selector: how close to the best configuration?")
     ds = S.build(df, feats)
@@ -605,9 +605,16 @@ def f13_selector(df: pd.DataFrame, feats, fw: FigureWriter) -> Finding:
     online = ""
     sel = df[df["valid"] & (df["variant"] == "selector")]
     if len(sel):
+        import glob
         import json
-        dep = os.path.join(os.path.dirname(fw.dir), "selector", "deployed.json")
-        seen = set(json.load(open(dep))["trained_on"]) if os.path.exists(dep) else None
+        seen = None  # the tree used for these rows, as stamped by bench_gpu into <csv>.meta.jsonl
+        for src in sel["source"].unique():
+            meta = os.path.join(raw_root, src + ".meta.jsonl")
+            if os.path.exists(meta):
+                for line in open(meta):
+                    tr = json.loads(line).get("selector_trained_on")
+                    if tr is not None:
+                        seen = (seen or set()) | set(filter(None, tr.split(",")))
         q = [ds.oracle.get((m, int(n)), np.nan) / t for m, n, t in zip(sel["matrix"], sel["N"], sel["time_ms_med"])]
         kind = ("unknown provenance" if seen is None else
                 "in-sample: the deployed tree was trained on these matrices" if set(sel["matrix"]) & seen else
@@ -618,4 +625,28 @@ def f13_selector(df: pd.DataFrame, feats, fw: FigureWriter) -> Finding:
               f"paper default {stats.geomean(h['q_paper']):.3f}, best fixed {stats.geomean(h['q_fixed']):.3f}, perfect choice within the "
               f"{len(ev['portfolio'])}-config portfolio {ev['ceiling_test']:.3f}. Leave-one-matrix-out: {stats.geomean(ev['lomo']['q_selector']):.3f}. "
               f"Depth {ev['depth']} chosen by CV on training matrices.{online}")
+    return f
+
+
+def t5_gcn(tg: pd.DataFrame, fw: FigureWriter) -> Finding:
+    f = Finding("T5", "End to end: 2-layer GCN training epoch and aggregation time (PyTorch op)")
+    if tg.empty:
+        f.skipped = "no torch_gcn results (X11)"
+        return f
+    p = tg.pivot_table(index=["graph", "hidden"], columns="backend", values=["epoch_ms_med", "agg_ms_med"])
+    out = pd.DataFrame(index=p.index)
+    for b in ("torch_sparse", "ours_selector", "ours_paper"):
+        if ("epoch_ms_med", b) in p:
+            out[f"epoch_ms_{b}"] = p[("epoch_ms_med", b)]
+            out[f"agg_ms_{b}"] = p[("agg_ms_med", b)]
+    out["epoch_speedup_vs_torch"] = out["epoch_ms_torch_sparse"] / out["epoch_ms_ours_selector"]
+    out["agg_speedup_vs_torch"] = out["agg_ms_torch_sparse"] / out["agg_ms_ours_selector"]
+    out["selector_vs_paper_agg"] = out["agg_ms_ours_paper"] / out["agg_ms_ours_selector"]
+    out = out.reset_index()
+    f.files.append(fw.table(out, "T5_gcn", caption="GCN epoch and aggregation times", fmt="{:.3g}"))
+    best = out.loc[out["epoch_speedup_vs_torch"].idxmax()]
+    f.text = (f"Training epoch vs torch.sparse (cuSPARSE, incl. its backward): geomean {stats.geomean(out['epoch_speedup_vs_torch']):.2f}× faster "
+              f"(max {best['epoch_speedup_vs_torch']:.2f}× on {best['graph']}, hidden {int(best['hidden'])}); aggregation alone "
+              f"{stats.geomean(out['agg_speedup_vs_torch']):.2f}×; selector vs paper config on aggregation {stats.geomean(out['selector_vs_paper_agg']):.2f}× "
+              f"(max {out['selector_vs_paper_agg'].max():.2f}×). Features and labels are random with the real datasets' dimensions.")
     return f

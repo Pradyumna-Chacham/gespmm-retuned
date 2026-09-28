@@ -259,7 +259,7 @@ def evaluate(ds: Dataset, df: pd.DataFrame, depth: int | None = None, method: st
 
 
 # ------------------------------------------------------------------ C++ export
-def to_cpp(clf, meta: dict) -> str:
+def to_cpp(clf, meta: dict, trained_on: list | None = None, model: str = "all") -> str:
     t = clf.tree_
     lines = []
 
@@ -298,6 +298,11 @@ namespace gespmm {{
 struct SelectedConfig {{
   int cf, rpb, vec;
 }};
+
+// Provenance, stamped into every benchmark run's metadata (bench_gpu), so an analysis can tell
+// whether a measured `selector` row was in-sample or held-out.
+inline constexpr const char* kSelectorModel = "{model}";
+inline constexpr const char* kSelectorTrainedOn = "{','.join(trained_on or [])}";
 
 // Never wider than N; VEC must divide N (same rule as scripts/analysis/ana/selector.py::clamp).
 inline SelectedConfig clamp_config(SelectedConfig c, int N) {{

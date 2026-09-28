@@ -48,6 +48,9 @@ def main() -> int:
         if a.exp_prefix:
             nc = nc[nc["exp"].str.startswith(a.exp_prefix)]
         nc = nc.join(feats[["nnz"]], on="matrix")
+    tg = load.load_torch(a.raw)
+    if a.exp_prefix and not tg.empty and "exp_id" in tg:
+        tg = tg[tg["exp_id"].astype(str).str.startswith(a.exp_prefix)]
     gt.to_csv(os.path.join(a.out, "tables", "gpu_per_matrix_N.csv"), index=False)
     ct.to_csv(os.path.join(a.out, "tables", "cpu_per_matrix_N.csv"), index=False)
 
@@ -57,9 +60,10 @@ def main() -> int:
         ("reproduction", lambda: F.t2_ncu(nc, fw)),
         ("hypotheses", lambda: F.f5_h1(gt, fw)), ("hypotheses", lambda: F.f6_h2(gt, fw)),
         ("hypotheses", lambda: F.f7_h3(gt, ct, fw)), ("hypotheses", lambda: F.f8_h4(gt, ct, fw)),
-        ("tuning and ablations", lambda: F.f11_tuning(gt, fw)), ("tuning and ablations", lambda: F.f13_selector(df, feats, fw)), ("tuning and ablations", lambda: F.f12_ablations(pg, gt, fw)),
+        ("tuning and ablations", lambda: F.f11_tuning(gt, fw)), ("tuning and ablations", lambda: F.f13_selector(df, feats, fw, a.raw)), ("tuning and ablations", lambda: F.f12_ablations(pg, gt, fw)),
         ("scaling", lambda: F.f9_cpu_scaling(df, fw)), ("scaling", lambda: F.f10_size(gt, ct, feats, fw)),
         ("CPU variants", lambda: F.t3_cpu(ct, fw)),
+        ("end to end (PyTorch)", lambda: F.t5_gcn(tg, fw)),
         ("profiling", lambda: F.f14_roofline(nc, fw)), ("profiling", lambda: F.f15_stalls(nc, fw)),
         ("measurement quality", lambda: F.f17_noise(df, fw)),
     ]
