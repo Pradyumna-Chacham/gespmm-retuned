@@ -21,3 +21,6 @@ report/*.blg
 report/*.synctex.gz
 .cache/
 logs/
+.venv/
+results/analysis/figures/
+results/analysis/tables/

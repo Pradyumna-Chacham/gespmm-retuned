@@ -32,7 +32,7 @@ int main(int argc, char** argv) {
     if (!keep || pattern) gespmm::assign_random_values(A, seed);
     gespmm::check_csr(A);
     gespmm::save_csrbin(A, argv[2]);
-    std::printf("%s\n", gespmm::features_csv_row(gespmm::matrix_name(argv[2]), gespmm::compute_features(A)).c_str());
+    std::printf("%s\n", gespmm::features_csv_row(gespmm::matrix_name(argv[2]), gespmm::compute_features_full(A)).c_str());
   } catch (const std::exception& e) {
     std::fprintf(stderr, "mtx2csr: %s\n", e.what());
     return 1;

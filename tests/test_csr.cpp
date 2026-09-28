@@ -133,6 +133,17 @@ static void test_features() {
   CHECK(f.empty_frac == 0.25);
   CHECK(matrix_name("/a/b/web-Google.csrbin") == "web-Google");
   CHECK(features_csv_row("x", f).rfind("x,4,8,8,2,", 0) == 0);
+
+  // v2, hand-computed. Sorted lengths [0,2,2,4]; tiles 0+1+1+1; columns 0,1 | 0,1,2,3 | 4,5 in one
+  // 32-row window, so the second row's 0 and 1 are reuses.
+  Features g = compute_features_full(A);
+  CHECK(g.min_deg == 0 && g.p50_deg == 2 && g.p90_deg == 4 && g.p99_deg == 4);
+  CHECK(std::fabs(g.gini - 0.375) < 1e-12);
+  CHECK(g.frac_lt8 == 1.0);
+  CHECK(g.tiles == 3 && std::fabs(g.tile_fill - 8.0 / 96.0) < 1e-12);
+  CHECK(std::fabs(g.col_cov - std::sqrt(0.5)) < 1e-12);  // column degrees 2,2,1,1,1,1,0,0
+  CHECK(std::fabs(g.reuse32 - 0.25) < 1e-12);
+  CHECK(std::fabs(g.band - 8.0 / 8.0 / 8.0) < 1e-12);    // sum |i-j| = 8 over 8 nonzeros, K = 8
 }
 
 int main() {

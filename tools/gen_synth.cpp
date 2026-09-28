@@ -34,7 +34,7 @@ int main(int argc, char** argv) {
     gespmm::Csr A = gespmm::generate(p);
     gespmm::check_csr(A);
     gespmm::save_csrbin(A, out);
-    std::printf("%s\n", gespmm::features_csv_row(gespmm::matrix_name(out), gespmm::compute_features(A)).c_str());
+    std::printf("%s\n", gespmm::features_csv_row(gespmm::matrix_name(out), gespmm::compute_features_full(A)).c_str());
   } catch (const std::exception& e) {
     std::fprintf(stderr, "gen_synth: %s\n"
                  "usage: gen_synth --rows M [--cols K] --deg d --dist {regular,er,lognormal,rmat} "

@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Run the whole analysis: load every benchmark / profiler CSV, derive per-(matrix, N) tables,
+draw every figure and table, and write results/analysis/SUMMARY.md with one finding per item.
+
+  python scripts/analysis/analyze.py [--raw results/raw] [--datasets results/datasets.csv]
+                                     [--out results/analysis] [--exp-prefix pilot_]
+Missing inputs never stop the run: that item is listed as skipped with the reason.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import os
+import sys
+import traceback
+
+import pandas as pd
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ana import derive, figures as F, load, ncu  # noqa: E402
+from ana.plots import FigureWriter, to_markdown  # noqa: E402
+
+
+def main() -> int:
+    here = os.path.dirname(os.path.abspath(__file__))
+    repo = os.path.abspath(os.path.join(here, "..", ".."))
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--raw", default=os.path.join(repo, "results", "raw"))
+    ap.add_argument("--datasets", default=os.path.join(repo, "results", "datasets.csv"))
+    ap.add_argument("--out", default=os.path.join(repo, "results", "analysis"))
+    ap.add_argument("--exp-prefix", default="", help="only experiments whose id starts with this (e.g. pilot_)")
+    a = ap.parse_args()
+
+    df = load.load_bench(a.raw)
+    if a.exp_prefix:
+        df = df[df["exp"].str.startswith(a.exp_prefix)]
+    feats = load.load_features(a.datasets)
+    df = load.attach_features(df, feats)
+    fw = FigureWriter(a.out)
+
+    gt = derive.gpu_table(df)
+    if not gt.empty:
+        gt = gt.join(feats[["mean_deg", "cov", "tile_fill", "gini", "family"]], on="matrix")
+    ct = derive.cpu_table(df)
+    pg = derive.pooled(df, "gpu", "warm")
+    nc = ncu.load_ncu(a.raw)
+    if not nc.empty:
+        if a.exp_prefix:
+            nc = nc[nc["exp"].str.startswith(a.exp_prefix)]
+        nc = nc.join(feats[["nnz"]], on="matrix")
+    gt.to_csv(os.path.join(a.out, "tables", "gpu_per_matrix_N.csv"), index=False)
+    ct.to_csv(os.path.join(a.out, "tables", "cpu_per_matrix_N.csv"), index=False)
+
+    jobs = [
+        ("reproduction", lambda: F.t1_speedups(gt, fw)), ("reproduction", lambda: F.f1_gflops(gt, feats, fw)),
+        ("reproduction", lambda: F.f3_best_cf(gt, fw)), ("reproduction", lambda: F.f4_legacy_vs_ours(pg, fw)),
+        ("reproduction", lambda: F.t2_ncu(nc, fw)),
+        ("hypotheses", lambda: F.f5_h1(gt, fw)), ("hypotheses", lambda: F.f6_h2(gt, fw)),
+        ("hypotheses", lambda: F.f7_h3(gt, ct, fw)), ("hypotheses", lambda: F.f8_h4(gt, ct, fw)),
+        ("tuning and ablations", lambda: F.f11_tuning(gt, fw)), ("tuning and ablations", lambda: F.f12_ablations(pg, gt, fw)),
+        ("scaling", lambda: F.f9_cpu_scaling(df, fw)), ("scaling", lambda: F.f10_size(gt, ct, feats, fw)),
+        ("CPU variants", lambda: F.t3_cpu(ct, fw)),
+        ("profiling", lambda: F.f14_roofline(nc, fw)), ("profiling", lambda: F.f15_stalls(nc, fw)),
+        ("measurement quality", lambda: F.f17_noise(df, fw)),
+    ]
+    results = []
+    for section, job in jobs:
+        try:
+            results.append((section, job()))
+        except Exception as e:  # keep going: a broken item must not hide the others
+            fid = getattr(job, "__name__", "?")
+            results.append((section, F.Finding(fid, "failed", skipped=f"{type(e).__name__}: {e}")))
+            traceback.print_exc()
+
+    write_summary(a.out, df, gt, ct, nc, results)
+    print(f"analysis written to {a.out}: {sum(1 for _, r in results if not r.skipped)} items, "
+          f"{sum(1 for _, r in results if r.skipped)} skipped")
+    return 0
+
+
+def write_summary(out, df, gt, ct, nc, results):
+    L = [f"# Analysis summary", "", f"Generated {dt.datetime.now():%Y-%m-%d %H:%M} by `scripts/analysis/analyze.py`.", ""]
+    L += ["## Data coverage", "", "| experiment | backend | rows | valid | matrices | not ok |", "|---|---|---|---|---|---|"]
+    for (e, b), g in df.groupby(["exp", "backend"]):
+        bad = int((~g["valid"]).sum())
+        L.append(f"| {e} | {b} | {len(g)} | {int(g['valid'].sum())} | {g['matrix'].nunique()} | {bad} |")
+    L += ["", f"Profiled (Nsight Compute): {0 if nc.empty else nc['matrix'].nunique()} matrices, {0 if nc.empty else len(nc)} variant calls.", ""]
+    wrong = df[df["correct"] == 0]
+    L += [f"Wrong results: **{len(wrong)}**" + ("" if wrong.empty else " — " + ", ".join(sorted(set(wrong['matrix'] + ':' + wrong['variant'])))[:500]), ""]
+    L += ["## Provenance", ""]
+    for col, label in (("git_commit", "commits"), ("run_id", "run ids"), ("device", "devices"), ("host", "hosts")):
+        if col in df:
+            vals = df[col].dropna().astype(str).value_counts()
+            L.append(f"- **{label}:** " + ", ".join(f"`{k}` ({v})" for k, v in vals.head(12).items()))
+    dirty = df["git_commit"].astype(str).str.endswith("-dirty").sum() if "git_commit" in df else 0
+    if dirty:
+        L.append(f"- ⚠ {dirty} rows come from uncommitted code (`-dirty`); final runs must use a clean, tagged build.")
+    L.append("")
+    section = None
+    for sec, r in results:
+        if sec != section:
+            L += [f"## {sec[0].upper() + sec[1:]}", ""]
+            section = sec
+        if r.skipped:
+            L.append(f"- **{r.id} · {r.title}** — _skipped: {r.skipped}_")
+        else:
+            L.append(f"- **{r.id} · {r.title}{'' if r.title.endswith('?') else '.'}** {r.text} " + " ".join(f"[{os.path.basename(p)}]({p})" for p in r.files))
+            if r.id == "T1" and hasattr(r, "table"):
+                L += ["", to_markdown(r.table), ""]
+    with open(os.path.join(out, "SUMMARY.md"), "w") as f:
+        f.write("\n".join(L) + "\n")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

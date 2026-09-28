@@ -1,0 +1,133 @@
+"""Derived per-(matrix, N) quantities: best cuSPARSE, paper configuration, tuned optimum,
+CPU best, and the speedups/ratios every figure uses.
+
+Measurements of the same (matrix, N, variant) from several experiments are pooled by their
+median, so e.g. the paper configuration measured in both X1 and X2 counts once.
+"""
+from __future__ import annotations
+
+import re
+
+import numpy as np
+import pandas as pd
+
+LEGACY_BY_CF = {1: "legacy1", 2: "legacy2", 4: "legacy3", 8: "legacy4"}
+PAPER_OURS = "crc_cf2_rpb8_v1_ldg0_sw0"          # our kernel at the paper's settings
+PAPER_OURS_BY_CF = {cf: f"crc_cf{cf}_rpb8_v1_ldg0_sw0" for cf in (1, 2, 4, 8)}
+NAIVE_OURS = "naive_cf1_rpb8"
+CRC_RE = re.compile(r"crc_cf(\d+)_rpb(\d+)_v(\d+)_ldg(\d)_sw(\d)")
+
+
+def is_ours(v: str) -> bool:
+    return v.startswith("crc_") or v.startswith("naive_")
+
+
+def pooled(df: pd.DataFrame, backend: str, timing_mode: str | None = None) -> pd.DataFrame:
+    """Valid rows of one backend collapsed to one time per (matrix, N, variant, threads)."""
+    d = df[df["valid"] & (df["backend"] == backend)]
+    if timing_mode:
+        d = d[d["timing_mode"] == timing_mode]
+    agg = d.groupby(["matrix", "N", "variant", "threads"], as_index=False).agg(
+        t=("time_ms_med", "median"), cv=("time_ms_cv", "max"), gflops=("gflops", "median"),
+        cf=("cf", "first"), rpb=("rpb", "first"), vec=("vec", "first"), ldg=("ldg", "first"),
+        swizzle=("swizzle", "first"), kernel=("kernel", "first"), preprocess_ms=("preprocess_ms", "median"),
+        imbalance=("imbalance", "median"), sched=("sched", "first"), nb=("nb", "first"), simd=("simd", "first"),
+        nnz=("nnz", "first"), n_exp=("exp", "nunique"))
+    return agg
+
+
+def gpu_table(df: pd.DataFrame) -> pd.DataFrame:
+    """One row per (matrix, N) with the times of the reference variants and the tuned optimum."""
+    g = pooled(df, "gpu", "warm")
+    rows = []
+    for (m, n), grp in g.groupby(["matrix", "N"]):
+        t = grp.set_index("variant")["t"]
+        cv = grp.set_index("variant")["cv"]
+        r = {"matrix": m, "N": n, "nnz": grp["nnz"].iloc[0]}
+        cs = grp[grp["variant"].str.startswith("cusparse")]
+        if len(cs):
+            best = cs.loc[cs["t"].idxmin()]
+            r.update(t_cusparse_best=best["t"], cusparse_best=best["variant"], cv_cusparse=best["cv"])
+        r["t_cusparse_default"] = t.get("cusparse_default", np.nan)
+        for v in ("legacy0", "legacy1", "legacy2", "legacy3", "legacy4"):
+            r[f"t_{v}"] = t.get(v, np.nan)
+        r["t_paper_ours"] = t.get(PAPER_OURS, np.nan)
+        r["t_naive_ours"] = t.get(NAIVE_OURS, np.nan)
+        r["t_crc1_ours"] = t.get(PAPER_OURS_BY_CF[1], np.nan)
+        ours = grp[grp["variant"].map(is_ours)]
+        if len(ours):
+            best = ours.loc[ours["t"].idxmin()]
+            r.update(t_tuned=best["t"], tuned=best["variant"], tuned_cf=best["cf"], tuned_rpb=best["rpb"],
+                     tuned_vec=best["vec"], tuned_sw=best["swizzle"], cv_tuned=best["cv"], n_configs=len(ours))
+            ns = ours[ours["swizzle"] != 1]
+            if len(ns):
+                r["t_tuned_nosw"] = ns["t"].min()
+            sw = ours[ours["swizzle"] == 1]
+            if len(sw):
+                r["t_tuned_sw"] = sw["t"].min()
+                r["swizzle_preprocess_ms"] = sw["preprocess_ms"].median()
+            crc = ours[(ours["kernel"] == "crc") & (ours["swizzle"] != 1)]
+            if len(crc):
+                r["t_best_vec1"] = crc[crc["vec"] == 1]["t"].min()
+                for cf in (1, 2, 4, 8):
+                    r[f"t_best_cf{cf}"] = crc[crc["cf"] == cf]["t"].min() if (crc["cf"] == cf).any() else np.nan
+        r["cv_paper"] = cv.get(PAPER_OURS, np.nan)
+        rows.append(r)
+    out = pd.DataFrame(rows)
+    if out.empty:
+        return out
+    fl = lambda col: 2.0 * out["nnz"] * out["N"] / (out[col] * 1e6)  # noqa: E731
+    for col in ("t_cusparse_best", "t_legacy2", "t_paper_ours", "t_tuned"):
+        if col in out:
+            out["gflops_" + col[2:]] = fl(col)
+    sp = lambda a, b: out[b] / out[a] if a in out and b in out else np.nan  # noqa: E731  speedup of a over b
+    out["sp_tuned_vs_cusparse"] = sp("t_tuned", "t_cusparse_best")
+    out["sp_legacy2_vs_cusparse"] = sp("t_legacy2", "t_cusparse_best")
+    out["sp_paper_vs_cusparse"] = sp("t_paper_ours", "t_cusparse_best")
+    out["sp_tuned_vs_legacy2"] = sp("t_tuned", "t_legacy2")
+    out["sp_tuned_vs_paper"] = sp("t_tuned", "t_paper_ours")
+    out["sp_ours_vs_legacy_same_cfg"] = sp("t_paper_ours", "t_legacy2")
+    out["sp_crc_vs_naive"] = sp("t_crc1_ours", "t_naive_ours")
+    out["sp_legacy_crc_vs_naive"] = sp("t_legacy1", "t_legacy0")
+    out["sp_swizzle"] = sp("t_tuned_sw", "t_tuned_nosw")
+    return out
+
+
+def cpu_table(df: pd.DataFrame, threads: int = 16) -> pd.DataFrame:
+    """One row per (matrix, N): serial, best OpenMP, MKL, per-schedule times at `threads`."""
+    c = pooled(df, "cpu", "wall")
+    rows = []
+    for (m, n), grp in c.groupby(["matrix", "N"]):
+        r = {"matrix": m, "N": n, "nnz": grp["nnz"].iloc[0]}
+        ser = grp[grp["variant"] == "serial"]
+        r["t_serial"] = ser["t"].min() if len(ser) else np.nan
+        at = grp[grp["threads"] == threads]
+        omp = at[at["kernel"].isin(["omp", "blocked"]) & at["simd"].fillna(512).eq(512)]
+        if len(omp):
+            b = omp.loc[omp["t"].idxmin()]
+            r.update(t_omp_best=b["t"], omp_best=b["variant"])
+        for label, v in (("static", "omp:static:0"), ("dynamic", "omp:dynamic:64"), ("guided", "omp:guided:0")):
+            row = at[at["variant"] == v]
+            r[f"t_{label}"] = row["t"].min() if len(row) else np.nan
+            r[f"imb_{label}"] = row["imbalance"].min() if len(row) else np.nan
+        mkl = at[at["variant"] == "mkl"]
+        r["t_mkl"] = mkl["t"].min() if len(mkl) else np.nan
+        r["mkl_preprocess_ms"] = mkl["preprocess_ms"].median() if len(mkl) else np.nan
+        cands = [x for x in (r.get("t_omp_best", np.nan), r["t_mkl"]) if np.isfinite(x)]
+        r["t_cpu_best"] = min(cands) if cands else np.nan
+        for simd in (256, 0):
+            row = at[at["variant"] == f"omp:dynamic:64@{simd}"]
+            r[f"t_simd{simd}"] = row["t"].min() if len(row) else np.nan
+        blk = at[at["kernel"] == "blocked"]
+        r["t_blocked_best"] = blk["t"].min() if len(blk) else np.nan
+        rows.append(r)
+    return pd.DataFrame(rows)
+
+
+def config_landscape(df: pd.DataFrame, matrix: str, n: int) -> pd.DataFrame:
+    """Best time per (CF, RPB) over VEC for one matrix and N (crc, LDG on, no swizzle)."""
+    g = pooled(df, "gpu", "warm")
+    g = g[(g["matrix"] == matrix) & (g["N"] == n) & (g["kernel"] == "crc") & (g["swizzle"] != 1)]
+    if g.empty:
+        return pd.DataFrame()
+    return g.groupby(["cf", "rpb"])["t"].min().unstack("rpb")

@@ -9,7 +9,9 @@
 #   mkdir -p logs
 #   sbatch --array=0-$(($(wc -l < ~/gespmm-data/manifest.txt) - 1))%7 scripts/slurm/gpu_array.sbatch
 #
-# Environment overrides (sbatch --export=ALL,VAR=...):
+# Environment overrides: set them in the shell, then submit with --export=ALL, e.g.
+#   EXP=X2 NS=16,128,512 EXTRA="--autotune" sbatch --array=... --export=ALL <this script>
+# (never --export=ALL,NS=16,128: sbatch splits --export on commas and keeps only NS=16)
 #   EXP         experiment id, also the results subdirectory   (default: X1)
 #   VARIANTS    bench_gpu --variants                          (default: legacy,paper,cusparse)
 #   NS          bench_gpu --N                                 (default: 16,32,64,128,256,512)

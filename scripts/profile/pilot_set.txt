@@ -1,0 +1,18 @@
+# Pilot / dress-rehearsal matrix set (16): spans origin, size, mean degree and skew.
+# Used to build and test the analysis pipeline before the full campaign.
+gnn/cora
+gnn/citeseer
+gnn/pubmed
+snap/web-Google
+snap/amazon0601
+snap/roadNet-CA
+snap/wiki-Talk
+snap/ca-HepPh
+synth/paper_er_m16_d10
+synth/grid_d4_cov0
+synth/grid_d4_cov4
+synth/grid_d16_cov1
+synth/grid_d64_cov2
+synth/grid_d128_cov4
+synth/rmat_m18_d16
+synth/size_m20_d16_cov1

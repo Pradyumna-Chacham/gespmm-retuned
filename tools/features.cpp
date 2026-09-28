@@ -16,7 +16,7 @@ int main(int argc, char** argv) {
   for (int a = 1; a < argc; ++a) {
     try {
       gespmm::Csr A = gespmm::load_csrbin(argv[a]);
-      std::printf("%s\n", gespmm::features_csv_row(gespmm::matrix_name(argv[a]), gespmm::compute_features(A)).c_str());
+      std::printf("%s\n", gespmm::features_csv_row(gespmm::matrix_name(argv[a]), gespmm::compute_features_full(A)).c_str());
     } catch (const std::exception& e) {
       std::fprintf(stderr, "features: %s\n", e.what());
       rc = 1;

@@ -11,7 +11,9 @@
 # Output per matrix: results/raw/$EXP/ncu_<matrix>.ncu-rep (open in Nsight Compute) and
 # ncu_<matrix>.csv (raw page, one row per kernel; the kernel name starts with "variant@N/").
 #
-# Environment overrides:
+# Environment overrides: set them in the shell, then submit with --export=ALL, e.g.
+#   EXP=X6 NS=128,512 sbatch --array=0-17%3 --export=ALL scripts/slurm/ncu_array.sbatch
+# (never --export=ALL,NS=128,512: sbatch splits --export on commas)
 #   EXP        results subdirectory (default X6)
 #   VARIANTS   default: legacy,paper,cusparse; plus the per-matrix best configs from
 #              results/best_configs/<matrix>.txt when present (written by the analysis after X2)
