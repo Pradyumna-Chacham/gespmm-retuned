@@ -1,7 +1,7 @@
 // Shared by bench_gpu and bench_cpu: result rows in the project CSV schema, timing statistics,
 // run provenance.
 //
-// Schema v2 = v1's 31 columns (unchanged order) + 30 appended columns. Never reorder; the
+// Schema v2 = v1's 31 columns (unchanged order) + 31 appended columns. Never reorder; the
 // analysis scripts and both tracks depend on it. Fields that don't apply are left empty.
 // status: ok | oom | unsupported | skipped_overflow | failed | wrong. Rows with correct != 1 are
 // never plotted.
@@ -37,12 +37,12 @@ inline const std::vector<std::string>& csv_columns() {
       "ts", "host", "device", "backend", "kernel", "cf", "rpb", "vec", "ldg", "swizzle", "sched", "chunk", "nb",
       "threads", "simd", "matrix", "M", "K", "nnz", "mean_deg", "cov", "max_deg", "frac_lt32", "N", "time_ms_med",
       "time_ms_min", "gflops", "correct", "max_err", "preprocess_ms", "status",
-      // ---- v2 (30)
+      // ---- v2 (31)
       "run_id", "exp_id", "git_commit", "timing_mode", "trials", "iters", "time_ms_mean", "time_ms_std",
       "time_ms_max", "time_ms_cv", "t_first_ms", "grid_x", "grid_y", "block_x", "block_y", "regs_per_thread",
       "smem_static_b", "blocks_per_sm", "occ_theoretical", "waves", "sm_clock_mhz_avg", "mem_clock_mhz",
       "temp_c_max", "power_w_avg", "energy_mj_per_launch", "throttle_reasons", "gbps_ideal", "frac_peak_bw",
-      "gflops_per_w", "variant"};
+      "gflops_per_w", "variant", "imbalance"};
   return cols;
 }
 
@@ -75,6 +75,7 @@ struct ResultRow {
          energy_mj_per_launch = kNaN;
   long long throttle_reasons = -1;
   double gbps_ideal = kNaN, frac_peak_bw = kNaN, gflops_per_w = kNaN;
+  double imbalance = kNaN;  // CPU: max/mean per-thread work time; GPU: from ncu (sm__cycles_active max/avg)
 };
 
 inline std::string now_iso() {
@@ -167,7 +168,7 @@ class CsvWriter {
         i(r.regs_per_thread), i(r.smem_static_b), i(r.blocks_per_sm), d(r.occ_theoretical), d(r.waves),
         d(r.sm_clock_mhz_avg), d(r.mem_clock_mhz), d(r.temp_c_max), d(r.power_w_avg), d(r.energy_mj_per_launch),
         r.throttle_reasons < 0 ? "" : std::to_string(r.throttle_reasons), d(r.gbps_ideal), d(r.frac_peak_bw),
-        d(r.gflops_per_w), r.variant};
+        d(r.gflops_per_w), r.variant, d(r.imbalance)};
     std::string line;
     for (size_t k = 0; k < cells.size(); ++k) line += (k ? "," : "") + cells[k];
     std::fprintf(fp_, "%s\n", line.c_str());

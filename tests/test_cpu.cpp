@@ -1,0 +1,98 @@
+// Every CPU variant (3 SIMD flavours x serial / omp schedules / blocked, and MKL when compiled in)
+// on edge-case matrices, validated against the reference. Also label parsing.
+#include <cstdio>
+#include <limits>
+#include <string>
+#include <vector>
+
+#include <omp.h>
+
+#include "check.hpp"
+#include "csr.hpp"
+#include "generator.hpp"
+#include "reference.hpp"
+#include "rng.hpp"
+#include "spmm_cpu.hpp"
+
+using namespace gespmm;
+using namespace gespmm::cpu;
+
+static Csr small_edge_matrix() {
+  // Rows of length 0, 1, 31, 32, 33 and 300 over 400 columns, plus empty rows at both ends.
+  Coo c;
+  c.M = 8;
+  c.K = 400;
+  const int len[8] = {0, 1, 31, 32, 33, 300, 5, 0};
+  SplitMix64 rng(3);
+  for (int i = 0; i < c.M; ++i)
+    for (int t = 0; t < len[i]; ++t) {
+      c.row.push_back(i);
+      c.col.push_back(int((t * 7 + rng.below(3)) % c.K));  // duplicates possible: merged by coo_to_csr
+    }
+  Csr A = coo_to_csr(c);
+  assign_random_values(A);
+  return A;
+}
+
+static void test_parse() {
+  CHECK(parse_cpu_config("serial").algo == Algo::Serial);
+  CpuConfig c = parse_cpu_config("blk64:dynamic:16@256");
+  CHECK(c.algo == Algo::Blocked && c.nb == 64 && c.sched == "dynamic" && c.chunk == 16 && c.simd == 256);
+  CHECK(parse_cpu_config("omp:guided:0").label() == "omp:guided:0");
+  CHECK(parse_cpu_config("omp:static:64@0").label() == "omp:static:64@0");
+  CHECK_THROWS(parse_cpu_config("omp:fifo:0"));
+  CHECK_THROWS(parse_cpu_config("omp:static"));
+  CHECK_THROWS(parse_cpu_config("blk0:static:0"));
+  CHECK_THROWS(parse_cpu_config("omp:static:0@128"));
+}
+
+static void test_all_variants() {
+  std::vector<std::pair<std::string, Csr>> mats;
+  mats.push_back({"edge", small_edge_matrix()});
+  GenParams p;
+  p.M = 3000; p.K = 2500; p.deg = 12; p.dist = Dist::Lognormal; p.cov = 2.0;
+  mats.push_back({"skewed", generate(p)});
+
+  std::vector<std::string> labels = {"serial"};
+  for (const char* s : {"static:0", "static:64", "dynamic:16", "guided:0"}) labels.push_back(std::string("omp:") + s);
+  for (const char* s : {"blk16:static:0", "blk32:dynamic:64", "blk7:guided:0"}) labels.push_back(s);
+  if (mkl_available()) labels.push_back("mkl");
+
+  std::vector<double> busy(size_t(omp_get_num_procs()) + 8, 0.0);
+  int runs = 0;
+  for (auto& [name, A] : mats) {
+    for (int N : {1, 7, 16, 33, 64}) {
+      const std::vector<float> B = make_dense(size_t(A.K), size_t(N));
+      std::vector<float> C(size_t(A.M) * N);
+      for (const auto& l : labels)
+        for (int simd : {512, 256, 0}) {
+          CpuConfig c = parse_cpu_config(l);
+          if (c.algo == Algo::Mkl && simd != 512) continue;
+          c.simd = simd;
+          for (int threads : {1, 4}) {
+            omp_set_num_threads(threads);
+            if (c.algo == Algo::Mkl) {
+              double pre = 0;
+              CHECK(mkl_prepare(A, N, &pre));
+            }
+            std::fill(C.begin(), C.end(), std::numeric_limits<float>::quiet_NaN());
+            run_config(c, A, B.data(), C.data(), N, busy.data());
+            if (c.algo == Algo::Mkl) mkl_release();
+            Validation v = validate_spmm(A, B.data(), C.data(), N);
+            CHECK(v.ok);
+            if (!v.ok)
+              std::fprintf(stderr, "  %s N=%d %s T=%d: %s\n", name.c_str(), N, c.label().c_str(), threads,
+                           v.first_bad.c_str());
+            ++runs;
+          }
+        }
+    }
+  }
+  std::printf("%d validated CPU runs (MKL %s)\n", runs, mkl_available() ? "included" : "not compiled in");
+}
+
+int main() {
+  test_parse();
+  test_all_variants();
+  return test_exit();
+}

@@ -19,3 +19,7 @@ if [ -f "$HOME/miniforge3/etc/profile.d/conda.sh" ]; then
   source "$HOME/miniforge3/etc/profile.d/conda.sh"
   conda activate gespmm 2>/dev/null || echo "env_arc: conda env 'gespmm' not created yet (run scripts/arc/setup_miniforge.sh)"
 fi
+
+# MKL (CPU baseline): use GNU OpenMP like our own kernels, pin threads to cores.
+export MKL_THREADING_LAYER=GNU
+export OMP_PROC_BIND=close OMP_PLACES=cores

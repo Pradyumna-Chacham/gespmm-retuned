@@ -56,6 +56,40 @@ foreach(tool mtx2csr features gen_synth)
   target_link_libraries(${tool} PRIVATE gespmm_common)
 endforeach()
 
+# ---------------------------------------------------------------- CPU (OpenMP + MKL)
+set(GESPMM_CPU_MARCH "native" CACHE STRING "-march for the CPU kernels (ARC turin nodes: znver4)")
+option(GESPMM_ENABLE_MKL "Build the MKL baseline when MKL is found" ON)
+
+add_library(gespmm_cpu STATIC cpu/spmm_cpu.cpp cpu/spmm_avx512.cpp cpu/spmm_avx2.cpp cpu/spmm_scalar.cpp)
+target_include_directories(gespmm_cpu PUBLIC cpu)
+target_link_libraries(gespmm_cpu PUBLIC gespmm_common)
+target_compile_options(gespmm_cpu PRIVATE -march=${GESPMM_CPU_MARCH})
+# Same source, three vectorisation flavours (the SIMD ablation). x86-only flags are guarded so the
+# code still builds (and tests) on other hosts.
+set_source_files_properties(cpu/spmm_scalar.cpp PROPERTIES COMPILE_OPTIONS "-fno-tree-vectorize;-fno-tree-slp-vectorize")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+  set_source_files_properties(cpu/spmm_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mprefer-vector-width=512")
+  set_source_files_properties(cpu/spmm_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mno-avx512f")
+endif()
+
+if(GESPMM_ENABLE_MKL)
+  find_path(MKL_INCLUDE_DIR mkl.h HINTS $ENV{CONDA_PREFIX}/include $ENV{MKLROOT}/include)
+  find_library(MKL_RT_LIB mkl_rt HINTS $ENV{CONDA_PREFIX}/lib $ENV{MKLROOT}/lib)
+  if(MKL_INCLUDE_DIR AND MKL_RT_LIB)
+    target_include_directories(gespmm_cpu PUBLIC ${MKL_INCLUDE_DIR})
+    target_link_libraries(gespmm_cpu PUBLIC ${MKL_RT_LIB})
+    target_compile_definitions(gespmm_cpu PUBLIC GESPMM_HAVE_MKL)
+    message(STATUS "MKL baseline enabled (${MKL_RT_LIB})")
+  else()
+    message(STATUS "MKL not found: CPU MKL baseline disabled")
+  endif()
+endif()
+
+add_executable(bench_cpu cpu/bench_cpu.cpp)
+target_link_libraries(bench_cpu PRIVATE gespmm_cpu)
+target_compile_options(bench_cpu PRIVATE -march=${GESPMM_CPU_MARCH})
+target_compile_definitions(bench_cpu PRIVATE GESPMM_CPU_MARCH="${GESPMM_CPU_MARCH}")
+
 # ---------------------------------------------------------------- GPU
 if(GESPMM_HAVE_CUDA)
   add_executable(hello_gpu gpu/hello_gpu.cu)
@@ -82,6 +116,12 @@ foreach(t smoke csr reference generator)
   target_link_libraries(test_${t} PRIVATE gespmm_common)
   add_test(NAME ${t} COMMAND test_${t})
 endforeach()
+# CPU kernels are built with -march=${GESPMM_CPU_MARCH}: label "cpu" so hosts that can't run that ISA
+# (e.g. the ARC login node when building for znver4) can skip them with -LE cpu.
+add_executable(test_cpu tests/test_cpu.cpp)
+target_link_libraries(test_cpu PRIVATE gespmm_cpu)
+add_test(NAME cpu COMMAND test_cpu)
+set_tests_properties(cpu PROPERTIES LABELS cpu TIMEOUT 600)
 if(GESPMM_HAVE_CUDA)
   add_test(NAME kernels COMMAND test_kernels)
   set_tests_properties(kernels PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 1800)
