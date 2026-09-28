@@ -24,3 +24,8 @@ logs/
 .venv/
 results/analysis/figures/
 results/analysis/tables/
+# dress-rehearsal outputs (run_all.sh --mini) stay on ARC
+results/raw/mini_*/
+results/campaign/mini-*/
+results/campaign/CURRENT_mini
+results/analysis_mini/

@@ -32,7 +32,16 @@ def main() -> int:
     ap.add_argument("--model", choices=["all", "train"], default="all",
                     help="deploy the tree trained on all matrices (final) or on the training split only "
                          "(so X10 measures held-out matrices honestly)")
+    ap.add_argument("--header", default=os.path.join(repo, "include", "selector_generated.hpp"),
+                    help="where to write the generated C++ (phase 2 writes the train-split model elsewhere "
+                         "and builds X10 against it with -DGESPMM_SELECTOR_DIR)")
+    ap.add_argument("--cases", default=None, help="generated test cases (default: tests/selector_cases.inc, "
+                                                  "or next to --header when that is not the default)")
     a = ap.parse_args()
+    if a.cases is None:
+        default_header = os.path.join(repo, "include", "selector_generated.hpp")
+        a.cases = (os.path.join(repo, "tests", "selector_cases.inc") if os.path.abspath(a.header) == default_header
+                   else os.path.join(os.path.dirname(os.path.abspath(a.header)), "selector_cases.inc"))
 
     df = load.load_bench(a.raw)
     if a.exp_prefix:
@@ -51,15 +60,18 @@ def main() -> int:
                               f"trained on {'all ' + str(len(all_mats)) + ' matrices' if a.model == 'all' else 'the ' + str(len(seen)) + ' training-split matrices'}")
     meta["portfolio (train split)"] = ", ".join(selector.cfg_name(c) for c in ev["portfolio"])
 
-    with open(os.path.join(repo, "include", "selector_generated.hpp"), "w") as f:
+    os.makedirs(os.path.dirname(os.path.abspath(a.header)), exist_ok=True)
+    with open(a.header, "w") as f:
         f.write(selector.to_cpp(final, meta, sorted(seen), a.model))
-    with open(os.path.join(repo, "tests", "selector_cases.inc"), "w") as f:
+    with open(a.cases, "w") as f:
         f.write(selector.test_cases_cpp(final, ds.samples))
 
     os.makedirs(a.out, exist_ok=True)
     import json
     with open(os.path.join(a.out, "deployed.json"), "w") as f:  # which matrices the deployed tree has seen
         json.dump({"model": a.model, "depth": ev["depth"], "trained_on": sorted(seen)}, f, indent=1)
+    with open(os.path.join(a.out, "test_matrices.txt"), "w") as f:  # the X10 manifest (phase 2)
+        f.write("\n".join(ev["test"]) + "\n")
     ev["held"].to_csv(os.path.join(a.out, "held_out.csv"), index=False)
     ev["lomo"].to_csv(os.path.join(a.out, "lomo.csv"), index=False)
     with open(os.path.join(a.out, "tree.txt"), "w") as f:

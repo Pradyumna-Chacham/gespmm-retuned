@@ -41,5 +41,5 @@ mkdir -p "$OUTDIR"
 
 echo "task $TASK: $EXP $NAME on $(hostname), $(lscpu | sed -n 's/^Model name: *//p')"
 # shellcheck disable=SC2086
-./build-arc/bench_cpu --matrix "$MATRIX" --N "$NS" --variants "$VARIANTS" --threads "$THREADS" \
+"./${BUILD:-build-arc}/bench_cpu" --matrix "$MATRIX" --N "$NS" --variants "$VARIANTS" --threads "$THREADS" \
   --exp "$EXP" --skip-existing $EXTRA --out "$OUTDIR/cpu_${NAME}.csv"

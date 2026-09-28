@@ -16,7 +16,8 @@
 # (never --export=ALL,NS=128,512: sbatch splits --export on commas)
 #   EXP        results subdirectory (default X6)
 #   VARIANTS   default: legacy,paper,cusparse; plus the per-matrix best configs from
-#              results/best_configs/<matrix>.txt when present (written by the analysis after X2)
+#              $BEST_DIR/<matrix>.txt when present (default results/best_configs; written by
+#              scripts/analysis/best_configs.py after X2)
 #   NS         default: 16,128,512
 #   MODE       counters (default): metrics.txt, caches flushed between replay passes
 #              warm: same metrics, --cache-control none (L2 keeps data from the validation launch)
@@ -38,7 +39,8 @@ TASK="${SLURM_ARRAY_TASK_ID:-0}"
 MATRIX="$(sed -n "$((TASK + 1))p" "$MANIFEST")"
 [ -n "$MATRIX" ] || { echo "no manifest line $((TASK + 1))"; exit 1; }
 NAME="$(basename "$MATRIX" .csrbin)"
-BEST="results/best_configs/$NAME.txt"
+BEST="${BEST_DIR:-results/best_configs}/$NAME.txt"
+if [ -n "${BEST_DIR:-}" ] && [ ! -e "$BEST" ]; then echo "no $BEST yet"; exit 1; fi
 [ -s "$BEST" ] && VARIANTS="$VARIANTS,$(paste -sd, "$BEST")"
 OUTDIR="results/raw/$EXP"
 mkdir -p "$OUTDIR"

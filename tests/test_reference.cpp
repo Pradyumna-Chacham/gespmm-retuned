@@ -111,7 +111,35 @@ static void test_dense_generation_is_deterministic() {
   for (float x : a) CHECK(x >= -1.0f && x < 1.0f);
 }
 
+// The cached reference must reach exactly the same verdicts as the direct validator.
+static void test_cache_matches_direct() {
+  for (int N : {1, 7, 33, 128}) {
+    Csr A = random_csr(400, 300, 50, 900 + N);
+    auto B = make_dense(size_t(A.K), size_t(N));
+    auto C = spmm_float(A, B, N);
+    const CheckRows cr = select_check_rows(A, N);
+    ReferenceCache cache(A, B.data(), N, cr);
+    CHECK(cache.ok());
+    Validation d = validate_spmm(A, B.data(), C.data(), N, cr), c = cache.validate(C.data());
+    CHECK(d.ok && c.ok && c.n_checked == d.n_checked);
+    auto C1 = C;
+    C1[size_t(A.M / 2) * N] += 0.25f;
+    d = validate_spmm(A, B.data(), C1.data(), N, cr);
+    c = cache.validate(C1.data());
+    CHECK(!d.ok && !c.ok && c.n_bad == d.n_bad && !c.first_bad.empty());
+    auto C2 = C;
+    C2[size_t(N) * 3] = std::nanf("");
+    CHECK(!cache.validate(C2.data()).ok);
+  }
+  // Over the size cap the cache declines, so callers fall back.
+  Csr A = random_csr(100, 100, 10, 5);
+  auto B = make_dense(100, 64);
+  const CheckRows cr = select_check_rows(A, 64);
+  CHECK(!ReferenceCache(A, B.data(), 64, cr, 1024).ok());
+}
+
 int main() {
+  test_cache_matches_direct();
   test_accepts_correct_and_rejects_wrong();
   test_empty_rows_expect_zero();
   test_sampling_for_large_problems();

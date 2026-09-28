@@ -25,6 +25,20 @@ CPU-only: `-DGESPMM_ENABLE_CUDA=OFF`. Default CUDA archs: `61;75;86;89;120`.
 
 On NCSU ARC: `source scripts/env_arc.sh` first (loads `nvhpc/25.5` = CUDA 12.9).
 
+## Running the benchmark campaign (Slurm)
+
+```bash
+bash scripts/sync_arc.sh                  # from the Mac: code + .git to ARC (never touches results)
+bash scripts/run_all.sh phase1 --mini     # on ARC: 30-minute dress rehearsal on 5 small matrices
+bash scripts/run_all.sh phase1            # the full campaign: X1 X2 X4 X6 X7 X8 X12 with dependencies
+bash scripts/status.sh                    # progress, failures, flagged (noisy / throttled) rows
+bash scripts/resubmit_failed.sh           # re-queue only what is missing (idempotent)
+bash scripts/run_all.sh phase2            # selector: held-out X10, then deployed model + GCN (X11)
+bash scripts/analyze.sh                   # every figure and table -> results/analysis/SUMMARY.md
+```
+
+Settings live in `scripts/campaign.env`; every design choice is logged in [`docs/DECISIONS.md`](docs/DECISIONS.md).
+
 ## Credits
 
 Based on [hgyhungry/ge-spmm](https://github.com/hgyhungry/ge-spmm) (MIT). Row-swizzle and vector-load ideas from Sputnik (Gale et al., SC'20).

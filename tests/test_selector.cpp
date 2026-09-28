@@ -4,7 +4,7 @@
 
 #include "check.hpp"
 #include "features.hpp"
-#include "selector_generated.hpp"
+#include <selector_generated.hpp>
 
 using namespace gespmm;
 
@@ -15,7 +15,7 @@ struct Case {
 };
 
 static const Case kCases[] = {
-#include "selector_cases.inc"
+#include <selector_cases.inc>  // <>: a GESPMM_SELECTOR_DIR copy wins over tests/
 };
 
 int main() {

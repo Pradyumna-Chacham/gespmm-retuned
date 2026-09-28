@@ -135,4 +135,87 @@ inline Validation validate_spmm(const Csr& A, const float* B, const float* C, in
   return validate_spmm(A, B, C, N, select_check_rows(A, N));
 }
 
+// The reference for one (matrix, N), computed once and reused for every variant (autotune checks
+// 150+ variants per N). Stored as float: its rounding (~6e-8 relative) is far below the tolerance.
+// Too large (> max_bytes) -> ok() is false and callers fall back to validate_spmm.
+class ReferenceCache {
+ public:
+  ReferenceCache(const Csr& A, const float* B, int N, const CheckRows& cr, size_t max_bytes = size_t(8) << 30)
+      : A_(A), N_(N), cr_(cr) {
+    const size_t cells = cr.rows.size() * size_t(N);
+    if (cells * 2 * sizeof(float) > max_bytes) return;
+    ref_.resize(cells);
+    abs_.resize(cells);
+    const int nrows = int(cr.rows.size());
+#pragma omp parallel
+    {
+      std::vector<double> r(static_cast<size_t>(N)), ra(static_cast<size_t>(N));
+#pragma omp for schedule(dynamic, 16)
+      for (int k = 0; k < nrows; ++k) {
+        const int i = cr.rows[k];
+        std::fill(r.begin(), r.end(), 0.0);
+        std::fill(ra.begin(), ra.end(), 0.0);
+        for (int p = A.rowptr[i]; p < A.rowptr[i + 1]; ++p) {
+          const double a = A.val[p];
+          const float* b = B + size_t(A.colind[p]) * N;
+          for (int j = 0; j < N; ++j) {
+            r[j] += a * b[j];
+            ra[j] += std::fabs(a * b[j]);
+          }
+        }
+        for (int j = 0; j < N; ++j) {
+          ref_[size_t(k) * N + j] = float(r[j]);
+          abs_[size_t(k) * N + j] = float(ra[j]);
+        }
+      }
+    }
+    ok_ = true;
+  }
+  bool ok() const { return ok_; }
+
+  Validation validate(const float* C) const {
+    Validation v;
+    const int nrows = int(cr_.rows.size());
+    int64_t bad = 0;
+    double worst = 0;
+    int first_bad_k = -1, first_bad_j = -1;
+#pragma omp parallel for schedule(dynamic, 64) reduction(+ : bad) reduction(max : worst)
+    for (int k = 0; k < nrows; ++k) {
+      const int i = cr_.rows[k];
+      const float* c = C + size_t(i) * N_;
+      for (int j = 0; j < N_; ++j) {
+        const double ref = ref_[size_t(k) * N_ + j], ra = abs_[size_t(k) * N_ + j];
+        const double err = std::fabs(double(c[j]) - ref);
+        if (!(err <= spmm_tolerance(A_.row_len(i), ra) + 1e-7 * std::fabs(ref))) {  // + float storage of ref
+          ++bad;
+#pragma omp critical(gespmm_cache_first_bad)
+          if (first_bad_k < 0 || k < first_bad_k || (k == first_bad_k && j < first_bad_j)) {
+            first_bad_k = k;
+            first_bad_j = j;
+          }
+        }
+        worst = std::isnan(err) ? INFINITY : std::max(worst, err / std::max(ra, 1e-30));
+      }
+    }
+    v.n_checked = int64_t(nrows) * N_;
+    v.n_bad = bad;
+    v.max_rel_err = worst;
+    v.ok = bad == 0;
+    if (first_bad_k >= 0) {
+      const size_t idx = size_t(first_bad_k) * N_ + first_bad_j;
+      v.first_bad = "row " + std::to_string(cr_.rows[first_bad_k]) + " col " + std::to_string(first_bad_j) + ": got " +
+                    std::to_string(C[size_t(cr_.rows[first_bad_k]) * N_ + first_bad_j]) + " ref " +
+                    std::to_string(ref_[idx]);
+    }
+    return v;
+  }
+
+ private:
+  const Csr& A_;
+  int N_;
+  const CheckRows& cr_;
+  std::vector<float> ref_, abs_;
+  bool ok_ = false;
+};
+
 }  // namespace gespmm

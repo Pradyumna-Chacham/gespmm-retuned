@@ -230,6 +230,7 @@ def evaluate(ds: Dataset, df: pd.DataFrame, depth: int | None = None, method: st
     fixed = best_fixed(ds, train)
     port = portfolio(ds, train) if method == "portfolio" else []
     gt = derive.gpu_table(df).set_index(["matrix", "N"])
+    csb = gt["t_cusparse_best"] if "t_cusparse_best" in gt else pd.Series(dtype=float)  # absent without X1/X4 rows
     rows = []
     te = ds.samples[ds.samples["matrix"].isin(test)]
     for (_, r), cfg in zip(te.iterrows(), predict(clf, te)):
@@ -237,7 +238,7 @@ def evaluate(ds: Dataset, df: pd.DataFrame, depth: int | None = None, method: st
         rec = {"matrix": m, "N": n, "family": r["family"], "chosen": cfg_name(cfg), "t_oracle": to,
                "t_selector": time_of(ds, m, n, cfg), "t_paper": time_of(ds, m, n, clamp(*PAPER_DEFAULT, n)),
                "t_fixed": time_of(ds, m, n, clamp(*fixed, n)) if fixed else np.nan,
-               "t_cusparse_best": gt["t_cusparse_best"].get((m, n), np.nan)}
+               "t_cusparse_best": csb.get((m, n), np.nan)}
         rows.append(rec)
     held = pd.DataFrame(rows)
     for k in ("selector", "paper", "fixed", "cusparse_best"):

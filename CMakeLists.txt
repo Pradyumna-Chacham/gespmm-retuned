@@ -10,7 +10,10 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # CUDA is optional so the CPU side (and CI tests) builds on machines without nvcc.
 option(GESPMM_ENABLE_CUDA "Build GPU targets" ON)
-option(GESPMM_LDG_ABLATION "Also instantiate LDG=false kernels" OFF)
+# A directory with another selector_generated.hpp (and selector_cases.inc) that takes precedence
+# over include/: phase 2 builds the held-out X10 binary against the train-split model this way,
+# without touching the tree.
+set(GESPMM_SELECTOR_DIR "" CACHE PATH "Directory overriding include/selector_generated.hpp")
 
 include(CheckLanguage)
 if(GESPMM_ENABLE_CUDA)
@@ -97,10 +100,11 @@ if(GESPMM_HAVE_CUDA)
 
   add_executable(bench_gpu gpu/bench_gpu.cu)
   target_include_directories(bench_gpu PRIVATE gpu)
-  target_link_libraries(bench_gpu PRIVATE gespmm_common CUDA::cudart CUDA::cusparse)
+  target_link_libraries(bench_gpu PRIVATE gespmm_common CUDA::cudart CUDA::cusparse CUDA::nvml)
   # OpenMP::OpenMP_CXX only adds -fopenmp for C++ sources; the host-side validator in this .cu
-  # file needs it too.
-  target_compile_options(bench_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fopenmp>)
+  # file needs it too. Per-thread default stream: every launch (including the authors' verbatim
+  # stream-0 launches) goes to cudaStreamPerThread, which can be captured into a CUDA graph.
+  target_compile_options(bench_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fopenmp --default-stream per-thread>)
 
   # GPU correctness sweep over every kernel configuration (label "gpu": CI has no GPU, runs ctest -LE gpu)
   add_executable(test_kernels tests/test_kernels.cu)
@@ -117,6 +121,13 @@ foreach(t smoke csr reference generator selector)
   add_test(NAME ${t} COMMAND test_${t})
 endforeach()
 target_include_directories(test_selector PRIVATE tests)  # selector_cases.inc
+if(GESPMM_SELECTOR_DIR)
+  message(STATUS "Selector header from ${GESPMM_SELECTOR_DIR}")
+  target_include_directories(test_selector BEFORE PRIVATE ${GESPMM_SELECTOR_DIR})
+  if(TARGET bench_gpu)
+    target_include_directories(bench_gpu BEFORE PRIVATE ${GESPMM_SELECTOR_DIR})
+  endif()
+endif()
 # CPU kernels are built with -march=${GESPMM_CPU_MARCH}: label "cpu" so hosts that can't run that ISA
 # (e.g. the ARC login node when building for znver4) can skip them with -LE cpu.
 add_executable(test_cpu tests/test_cpu.cpp)

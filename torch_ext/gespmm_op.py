@@ -33,13 +33,17 @@ def ext():
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", f"{major}.{minor}")
         # torch's JIT cache keys on the .cu source and flags only, not on included headers: fold a
         # hash of the headers into the flags so a retrained selector or kernel change rebuilds.
+        # GESPMM_SELECTOR_DIR (as in CMake) puts another selector_generated.hpp ahead of include/.
+        sel_dir = os.environ.get("GESPMM_SELECTOR_DIR", "")
+        incs = ([sel_dir] if sel_dir else []) + [os.path.join(_REPO, "include"), os.path.join(_REPO, "gpu")]
         h = hashlib.sha1()
-        for rel in ("include/selector_generated.hpp", "include/features.hpp", "include/csr.hpp", "gpu/gespmm.cuh"):
-            with open(os.path.join(_REPO, rel), "rb") as f:
+        sel = os.path.join(sel_dir, "selector_generated.hpp") if sel_dir else os.path.join(_REPO, "include/selector_generated.hpp")
+        for path in (sel, *(os.path.join(_REPO, r) for r in ("include/features.hpp", "include/csr.hpp", "gpu/gespmm.cuh"))):
+            with open(path, "rb") as f:
                 h.update(f.read())
         stamp = f"-DGESPMM_HEADERS_SHA1={h.hexdigest()[:16]}"
         _ext = load(name="gespmm_torch", sources=[os.path.join(_HERE, "gespmm_torch.cu")],
-                    extra_include_paths=[os.path.join(_REPO, "include"), os.path.join(_REPO, "gpu")],
+                    extra_include_paths=incs,
                     extra_cuda_cflags=["-O3", "-std=c++17", "-Wno-deprecated-gpu-targets", stamp],
                     extra_cflags=["-O3", "-std=c++17"], verbose=False)
     return _ext

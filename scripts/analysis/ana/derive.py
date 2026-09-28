@@ -18,6 +18,10 @@ NAIVE_OURS = "naive_cf1_rpb8"
 CRC_RE = re.compile(r"crc_cf(\d+)_rpb(\d+)_v(\d+)_ldg(\d)_sw(\d)")
 
 
+POOLED_EXTRA = ["energy_mj_per_launch", "gflops_per_w", "power_w_avg", "sm_clock_mhz_avg", "regs_per_thread",
+                "occ_theoretical", "blocks_per_sm", "waves"]
+
+
 def is_ours(v: str) -> bool:
     return v.startswith("crc_") or v.startswith("naive_")
 
@@ -27,12 +31,20 @@ def pooled(df: pd.DataFrame, backend: str, timing_mode: str | None = None) -> pd
     d = df[df["valid"] & (df["backend"] == backend)]
     if timing_mode:
         d = d[d["timing_mode"] == timing_mode]
+    d = d.copy()
+    for c in POOLED_EXTRA:  # schema-v1 rows lack them
+        if c not in d:
+            d[c] = np.nan
     agg = d.groupby(["matrix", "N", "variant", "threads"], as_index=False).agg(
         t=("time_ms_med", "median"), cv=("time_ms_cv", "max"), gflops=("gflops", "median"),
         cf=("cf", "first"), rpb=("rpb", "first"), vec=("vec", "first"), ldg=("ldg", "first"),
         swizzle=("swizzle", "first"), kernel=("kernel", "first"), preprocess_ms=("preprocess_ms", "median"),
         imbalance=("imbalance", "median"), sched=("sched", "first"), nb=("nb", "first"), simd=("simd", "first"),
-        nnz=("nnz", "first"), n_exp=("exp", "nunique"))
+        nnz=("nnz", "first"), n_exp=("exp", "nunique"),
+        energy_mj=("energy_mj_per_launch", "median"), gflops_per_w=("gflops_per_w", "median"),
+        power_w=("power_w_avg", "median"), sm_clock=("sm_clock_mhz_avg", "median"),
+        regs=("regs_per_thread", "first"), occ=("occ_theoretical", "first"), blocks_per_sm=("blocks_per_sm", "first"),
+        waves=("waves", "median"))
     return agg
 
 

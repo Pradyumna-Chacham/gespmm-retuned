@@ -13,6 +13,12 @@
 //   --profile              no timing: after validation, one launch per variant inside
 //                          cudaProfilerStart/Stop and an NVTX range "variant@N" (for ncu
 //                          --profile-from-start off --print-nvtx-rename kernel)
+//   --timing LIST          warm (always) plus any of: cold (L2 flushed before every launch,
+//                          launches timed one by one), graph (launches captured in a CUDA graph:
+//                          kernel time without CPU launch overhead). One row per mode.
+//   --energy-ms T          after timing, one extra window of >= T ms of back-to-back launches for
+//                          energy per launch (NVML's energy counter is too coarse for the ~250 ms
+//                          timing window; without it energy = instantaneous power x time)
 //   --device D --device-name SUBSTR --warmup 10 --trials 5 --target-ms 50
 //
 // Variants
@@ -28,7 +34,10 @@
 // Protocol per (variant, N): C poisoned with NaN, 1 launch (t_first_ms), validation against the
 // double-precision reference (a failing variant gets correct=0, status=wrong and is not timed),
 // `warmup` launches, then `trials` timed trials of clamp(target_ms / t_single, 3, 100)
-// back-to-back launches (warm L2, like the paper). Output: CSV schema v2 (bench_common.hpp),
+// back-to-back launches (warm L2, like the paper), with NVML telemetry (clocks, power, energy,
+// throttle reasons) and the kernel's resource usage (registers, occupancy, waves) in the row.
+// Built with --default-stream per-thread so every launch, including the authors' verbatim
+// "stream 0" launches, can be captured into a CUDA graph. Output: CSV schema v2 (bench_common.hpp),
 // device/toolkit metadata in <out>.meta.jsonl, and <out>.done when the matrix is finished.
 #include <algorithm>
 #include <cmath>
@@ -57,6 +66,7 @@
 #include "reference.hpp"
 #include "rng.hpp"
 #include "selector_generated.hpp"
+#include "telemetry.hpp"
 
 using namespace gespmm;
 
@@ -77,6 +87,8 @@ struct Options {
   int device = 0, warmup = 10, trials = 5, swizzle_top = -1;
   double target_ms = 50;
   bool autotune = false, ldg_ablation = false, skip_existing = false, profile = false;
+  bool cold = false, graph = false;
+  double energy_ms = 0;
 };
 
 enum class Kind { Legacy, Ours, Cusparse, Selector };
@@ -194,6 +206,14 @@ Options parse_args(int argc, char** argv) {
     else if (k == "--exp") o.exp = val();
     else if (k == "--skip-existing") o.skip_existing = true;
     else if (k == "--profile") o.profile = true;
+    else if (k == "--energy-ms") o.energy_ms = std::stod(val());
+    else if (k == "--timing") {
+      for (const auto& m : split(val())) {
+        if (m == "cold") o.cold = true;
+        else if (m == "graph") o.graph = true;
+        else if (m != "warm") throw std::runtime_error("unknown timing mode " + m);
+      }
+    }
     else if (k == "--device") o.device = std::atoi(val().c_str());
     else if (k == "--device-name") o.device_name = val();
     else if (k == "--warmup") o.warmup = std::atoi(val().c_str());
@@ -212,7 +232,7 @@ struct Timing {
 };
 
 template <typename F>
-Timing time_launches(F&& launch, const Options& o) {
+Timing time_launches(F&& launch, const Options& o, Telemetry* tel = nullptr, TelemetryResult* tr_out = nullptr) {
   cudaEvent_t e0, e1;
   CUDA_OK(cudaEventCreate(&e0));
   CUDA_OK(cudaEventCreate(&e1));
@@ -226,6 +246,7 @@ Timing time_launches(F&& launch, const Options& o) {
   Timing t;
   t.iters = std::clamp(int(std::ceil(o.target_ms / std::max(single, 1e-3f))), 3, 100);
   std::vector<double> per_launch;
+  if (tel) tel->start();
   for (int tr = 0; tr < o.trials; ++tr) {
     CUDA_OK(cudaEventRecord(e0));
     for (int i = 0; i < t.iters; ++i) launch();
@@ -236,14 +257,115 @@ Timing time_launches(F&& launch, const Options& o) {
     CUDA_OK(cudaEventElapsedTime(&ms, e0, e1));
     per_launch.push_back(double(ms) / t.iters);
   }
+  if (tel && tr_out) *tr_out = tel->stop();
   cudaEventDestroy(e0);
   cudaEventDestroy(e1);
   t.st = stats_of(per_launch);
   return t;
 }
 
+constexpr int kColdReps = 20;
+
+// Evicts L2 by reading a buffer twice its size. Read-only, so it leaves clean lines behind and the
+// timed kernel pays no write-back of flush data; the conditional store keeps the loads alive.
+__global__ void flush_l2(const int* buf, size_t n, int* sink) {
+  int acc = 0;
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
+    acc ^= __ldcg(buf + i);
+  if (acc == 0x7fffffff) *sink = acc;
+}
+
+// Cold-cache timing (Must item I-1): flush L2, then time one launch with its own event pair; `reps`
+// of those per trial. Event timestamps on this GPU come in 2.048 us steps (5-15% of a small
+// kernel), so a trial reports the MEAN of its reps: the launch start has a random phase against the
+// tick (the flush before it ends with jitter far above 2 us), so the rounding averages out. Timing
+// a batch of (flush, launch) pairs instead was tried and rejected: it also charges the write-back
+// of C, which the next flush evicts, to the kernel (+12 us for Cora at N = 512). Here that
+// write-back happens before the launch's start event. The flush is read-only, so it leaves no dirty lines.
+template <typename F>
+Stats time_cold(F&& launch, int reps, int trials, int* flush, size_t flush_n, double* flush_ms) {
+  std::vector<cudaEvent_t> ev(size_t(3) * reps);
+  for (auto& e : ev) CUDA_OK(cudaEventCreate(&e));
+  std::vector<double> ts, fs;
+  for (int t = 0; t < trials; ++t) {
+    for (int k = 0; k < reps; ++k) {
+      CUDA_OK(cudaEventRecord(ev[3 * k]));
+      flush_l2<<<1024, 256>>>(flush, flush_n, flush + flush_n);
+      CUDA_OK(cudaEventRecord(ev[3 * k + 1]));
+      launch();
+      CUDA_OK(cudaEventRecord(ev[3 * k + 2]));
+    }
+    CUDA_OK(cudaEventSynchronize(ev[3 * reps - 1]));
+    double sum = 0, fsum = 0;
+    for (int k = 0; k < reps; ++k) {
+      float f = 0, ms = 0;
+      CUDA_OK(cudaEventElapsedTime(&f, ev[3 * k], ev[3 * k + 1]));
+      CUDA_OK(cudaEventElapsedTime(&ms, ev[3 * k + 1], ev[3 * k + 2]));
+      fsum += f;
+      sum += ms;
+    }
+    ts.push_back(sum / reps);
+    fs.push_back(fsum / reps);
+  }
+  for (auto& e : ev) cudaEventDestroy(e);
+  *flush_ms = stats_of(fs).median;
+  return stats_of(ts);
+}
+
+// CUDA-graph timing (Must item I-4): `iters` launches captured once, the graph replayed `trials`
+// times. Removes CPU launch overhead, so tiny kernels show their real GPU time. *ok = false if the
+// launches can't be captured.
+template <typename F>
+Stats time_graph(F&& launch, int iters, int trials, bool* ok) {
+  *ok = false;
+  cudaStream_t s = cudaStreamPerThread;
+  cudaGraph_t g = nullptr;
+  cudaGraphExec_t ge = nullptr;
+  if (cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+    cudaGetLastError();
+    return {};
+  }
+  for (int i = 0; i < iters; ++i) launch();
+  if (cudaStreamEndCapture(s, &g) != cudaSuccess || cudaGraphInstantiate(&ge, g, 0) != cudaSuccess) {
+    cudaGetLastError();
+    if (g) cudaGraphDestroy(g);
+    return {};
+  }
+  CUDA_OK(cudaGraphLaunch(ge, s));
+  CUDA_OK(cudaStreamSynchronize(s));
+  cudaEvent_t e0, e1;
+  CUDA_OK(cudaEventCreate(&e0));
+  CUDA_OK(cudaEventCreate(&e1));
+  std::vector<double> per_launch;
+  for (int t = 0; t < trials; ++t) {
+    CUDA_OK(cudaEventRecord(e0, s));
+    CUDA_OK(cudaGraphLaunch(ge, s));
+    CUDA_OK(cudaEventRecord(e1, s));
+    CUDA_OK(cudaEventSynchronize(e1));
+    float ms = 0;
+    CUDA_OK(cudaEventElapsedTime(&ms, e0, e1));
+    per_launch.push_back(double(ms) / iters);
+  }
+  cudaEventDestroy(e0);
+  cudaEventDestroy(e1);
+  cudaGraphExecDestroy(ge);
+  cudaGraphDestroy(g);
+  *ok = true;
+  return stats_of(per_launch);
+}
+
+const void* legacy_fn(int m) {
+  switch (m) {
+    case 0: return reinterpret_cast<const void*>(legacy::spmm_test0<float>);
+    case 1: return reinterpret_cast<const void*>(legacy::spmm_test1<float>);
+    case 2: return reinterpret_cast<const void*>(legacy::spmm_test2<float>);
+    case 3: return reinterpret_cast<const void*>(legacy::spmm_test3<float>);
+    default: return reinterpret_cast<const void*>(legacy::spmm_test4<float>);
+  }
+}
+
 void write_meta(const Options& o, const cudaDeviceProp& p, const std::string& matrix, const std::string& run_id,
-                cusparseHandle_t h, bool truncate) {
+                cusparseHandle_t h, bool truncate, bool nvml) {
   int driver = 0, runtime = 0, csp = 0, clock_khz = 0, mem_khz = 0, bus = 0;
   cudaDriverGetVersion(&driver);
   cudaRuntimeGetVersion(&runtime);
@@ -261,13 +383,15 @@ void write_meta(const Options& o, const cudaDeviceProp& p, const std::string& ma
                "\"cc\":\"%d.%d\",\"sms\":%d,\"l2_mib\":%.1f,\"mem_gib\":%.1f,\"max_sm_clock_mhz\":%d,"
                "\"mem_clock_mhz\":%d,\"bus_bits\":%d,\"driver\":%d,\"runtime\":%d,\"cusparse\":%d,"
                "\"warmup\":%d,\"trials\":%d,\"target_ms\":%g,\"variants\":\"%s\",\"autotune\":%d,"
-               "\"selector_model\":\"%s\",\"selector_trained_on\":\"%s\"}\n",
+               "\"selector_model\":\"%s\",\"selector_trained_on\":\"%s\",\"timing\":\"warm%s%s\",\"cold_reps\":%d,"
+               "\"energy_ms\":%g,\"nvml\":%d}\n",
                now_iso().c_str(), run_id.c_str(), o.exp.c_str(), git_commit(), hostname().c_str(),
                std::getenv("SLURM_ARRAY_JOB_ID") ? std::getenv("SLURM_ARRAY_JOB_ID") : "",
                std::getenv("SLURM_ARRAY_TASK_ID") ? std::getenv("SLURM_ARRAY_TASK_ID") : "", matrix.c_str(), p.name,
                uuid, p.major, p.minor, p.multiProcessorCount, p.l2CacheSize / 1048576.0,
                p.totalGlobalMem / 1073741824.0, clock_khz / 1000, mem_khz / 1000, bus, driver, runtime, csp, o.warmup,
-               o.trials, o.target_ms, o.variants.c_str(), int(o.autotune), kSelectorModel, kSelectorTrainedOn);
+               o.trials, o.target_ms, o.variants.c_str(), int(o.autotune), kSelectorModel, kSelectorTrainedOn,
+               o.cold ? ",cold" : "", o.graph ? ",graph" : "", kColdReps, o.energy_ms, int(nvml));
   std::fclose(f);
 }
 
@@ -296,6 +420,48 @@ struct Bench {
   float perm_ms = 0;
   CsvWriter* csv = nullptr;
   int wrong = 0;
+  Telemetry tel;
+  int* d_flush = nullptr;
+  size_t flush_n = 0;
+  double peak_gbs = 0;
+  const ReferenceCache* cache = nullptr;
+
+  // Registers, shared memory, resident blocks per SM, theoretical occupancy, waves (Must item I-3).
+  void fill_resources(ResultRow& r, const void* fn, size_t dyn_smem) const {
+    cudaFuncAttributes at{};
+    if (!fn || cudaFuncGetAttributes(&at, fn) != cudaSuccess) {
+      cudaGetLastError();
+      return;
+    }
+    const int threads = r.block_x * r.block_y;
+    r.regs_per_thread = at.numRegs;
+    r.smem_static_b = int(at.sharedSizeBytes + dyn_smem);
+    int nb = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, fn, threads, dyn_smem) == cudaSuccess) {
+      r.blocks_per_sm = nb;
+      r.occ_theoretical = double(nb) * threads / prop.maxThreadsPerMultiProcessor;
+      if (nb > 0) r.waves = double(r.grid_x) * r.grid_y / (double(nb) * prop.multiProcessorCount);
+    } else {
+      cudaGetLastError();
+    }
+  }
+
+  void finish(ResultRow& r, int N) const {
+    r.gflops = gflops(A.nnz, N, r.time_ms_med);
+    r.gbps_ideal = ideal_bytes(feat, N) / (r.time_ms_med * 1e6);
+    if (peak_gbs > 0) r.frac_peak_bw = r.gbps_ideal / peak_gbs;
+  }
+
+  // A row for another timing mode of the same validated variant: keeps identity and resources.
+  static ResultRow timing_copy(const ResultRow& r, const char* mode) {
+    ResultRow c = r;
+    c.timing_mode = mode;
+    c.time_ms_med = c.time_ms_min = c.time_ms_mean = c.time_ms_std = c.time_ms_max = c.time_ms_cv = kNaN;
+    c.sm_clock_mhz_avg = c.mem_clock_mhz = c.temp_c_max = c.power_w_avg = c.energy_mj_per_launch = kNaN;
+    c.gflops = c.gbps_ideal = c.frac_peak_bw = c.gflops_per_w = kNaN;
+    c.throttle_reasons = -1;
+    return c;
+  }
 
   ResultRow base_row(const Variant& v, int N) const {
     ResultRow r;
@@ -337,6 +503,7 @@ struct Bench {
       r.grid_y = (N + 32 * r.cf - 1) / (32 * r.cf);
       r.block_x = (m == 0 && N <= 32) ? N : 32;
       r.block_y = legacy::kPaperTileRow;
+      fill_resources(r, legacy_fn(m), m == 0 ? 0 : size_t(32) * legacy::kPaperTileRow * (sizeof(int) + sizeof(float)));
     } else if (v.kind == Kind::Ours) {
       const KernelConfig cfg = v.cfg;
       if (!config_valid(cfg, N)) {
@@ -349,6 +516,7 @@ struct Bench {
       launch = [=] { launch_gespmm(cfg, A.M, N, d_rowptr, d_colind, d_val, d_B, d_C, p); };
       const dim3 g = grid_of(cfg, A.M, N), b = block_of(cfg);
       r.grid_x = int(g.x); r.grid_y = int(g.y); r.block_x = int(b.x); r.block_y = int(b.y);
+      fill_resources(r, kernel_ptr(cfg), 0);
     } else {
       csp.reset(new CusparseSpmm(handle));
       float pre_ms = 0;
@@ -390,7 +558,7 @@ struct Bench {
     r.t_first_ms = first;
 
     fetch_checked_rows(d_C, hC, A.M, N, cr);
-    const Validation val = validate_spmm(A, B.data(), hC, N, cr);
+    const Validation val = cache && cache->ok() ? cache->validate(hC) : validate_spmm(A, B.data(), hC, N, cr);
     r.correct = val.ok ? 1 : 0;
     r.max_err = val.max_rel_err;
     if (!val.ok) {
@@ -416,15 +584,62 @@ struct Bench {
       return r;
     }
 
-    const Timing t = time_launches(launch, o);
+    TelemetryResult tr;
+    const Timing t = time_launches(launch, o, &tel, &tr);
     apply_stats(r, t.st);
     r.trials = o.trials;
     r.iters = t.iters;
-    r.gflops = gflops(A.nnz, N, t.st.median);
-    r.gbps_ideal = ideal_bytes(feat, N) / (t.st.median * 1e6);
+    finish(r, N);
+    r.sm_clock_mhz_avg = tr.sm_clock_mhz_avg;
+    r.mem_clock_mhz = tr.mem_clock_mhz;
+    r.temp_c_max = tr.temp_c_max;
+    r.power_w_avg = tr.power_w_avg;
+    r.throttle_reasons = tr.reasons;
+    if (o.energy_ms > 0 && tel.ok()) {  // a window long enough for the coarse energy counter
+      const int n = int(std::clamp(std::ceil(o.energy_ms / std::max(t.st.median, 1e-4)), 1.0, 2e6));
+      tel.start();
+      for (int k = 0; k < n; ++k) launch();
+      CUDA_OK(cudaDeviceSynchronize());
+      const TelemetryResult te = tel.stop();
+      r.power_w_avg = te.power_w_avg;
+      r.temp_c_max = std::fmax(r.temp_c_max, te.temp_c_max);
+      if (te.reasons >= 0) r.throttle_reasons = std::max<long long>(r.throttle_reasons, 0) | te.reasons;
+      if (std::isfinite(te.energy_mj)) r.energy_mj_per_launch = te.energy_mj / n;
+    }
+    if (!std::isfinite(r.energy_mj_per_launch) && std::isfinite(r.power_w_avg))
+      r.energy_mj_per_launch = r.power_w_avg * t.st.median;  // W * ms = mJ
+    if (r.energy_mj_per_launch > 0)  // GFLOP per joule = GFLOPS per watt
+      r.gflops_per_w = 2.0 * double(A.nnz) * N / 1e9 / (r.energy_mj_per_launch * 1e-3);
     csv->write(r);
-    std::fprintf(stderr, "N=%-4d %-28s %9.4f ms %8.1f GFLOPS cv %4.1f%%\n", N, v.label.c_str(), t.st.median,
-                 r.gflops, 100 * t.st.cv);
+    std::fprintf(stderr, "N=%-4d %-28s %9.4f ms %8.1f GFLOPS cv %4.1f%% %5.0f MHz %5.1f W\n", N, v.label.c_str(),
+                 t.st.median, r.gflops, 100 * t.st.cv, r.sm_clock_mhz_avg, r.power_w_avg);
+
+    if (o.cold) {  // same variant, L2 flushed before each launch
+      ResultRow c = timing_copy(r, "cold");
+      double flush_ms = 0;
+      apply_stats(c, time_cold(launch, kColdReps, o.trials, d_flush, flush_n, &flush_ms));
+      c.trials = o.trials;
+      c.iters = kColdReps;
+      c.preprocess_ms = flush_ms;  // cold rows: time of one flush, for judging the subtraction's noise
+      finish(c, N);
+      csv->write(c);
+      std::fprintf(stderr, "N=%-4d %-28s %9.4f ms %8.1f GFLOPS (cold L2)\n", N, v.label.c_str(), c.time_ms_med, c.gflops);
+    }
+    if (o.graph) {  // same variant, launches replayed from a CUDA graph
+      ResultRow g = timing_copy(r, "graph");
+      bool ok = false;
+      const Stats st = time_graph(launch, t.iters, o.trials, &ok);
+      if (ok) {
+        apply_stats(g, st);
+        g.trials = o.trials;
+        g.iters = t.iters;
+        finish(g, N);
+      } else {
+        g.status = "unsupported";
+      }
+      csv->write(g);
+      std::fprintf(stderr, "N=%-4d %-28s %9.4f ms (graph%s)\n", N, v.label.c_str(), g.time_ms_med, ok ? "" : ": capture failed");
+    }
     return r;
   }
 };
@@ -470,9 +685,22 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "bench_gpu: cusparseCreate failed\n");
     return 3;
   }
+  cusparseSetStream(b.handle, cudaStreamPerThread);  // same stream as every other launch (graph capture)
+  if (!b.tel.init(b.prop)) std::fprintf(stderr, "bench_gpu: NVML unavailable, telemetry columns stay empty\n");
+  {
+    int mem_khz = 0, bus = 0;
+    cudaDeviceGetAttribute(&mem_khz, cudaDevAttrMemoryClockRate, o.device);
+    cudaDeviceGetAttribute(&bus, cudaDevAttrGlobalMemoryBusWidth, o.device);
+    b.peak_gbs = 2.0 * mem_khz * 1e3 * (bus / 8.0) / 1e9;  // DDR: two transfers per clock
+  }
+  if (o.cold) {
+    b.flush_n = size_t(2) * std::max(b.prop.l2CacheSize, 1 << 20) / sizeof(int);
+    CUDA_OK(cudaMalloc(&b.d_flush, (b.flush_n + 1) * sizeof(int)));  // + the sink word
+    CUDA_OK(cudaMemset(b.d_flush, 0, (b.flush_n + 1) * sizeof(int)));
+  }
   const std::string run_id = make_run_id();
   std::remove(done_path(o.out).c_str());  // this output is being (re)built
-  write_meta(o, b.prop, b.name, run_id, b.handle, /*truncate=*/true);
+  write_meta(o, b.prop, b.name, run_id, b.handle, /*truncate=*/true, b.tel.ok());
   CsvWriter csv(o.out, b.prop.name, b.name, b.feat, run_id, o.exp, /*truncate=*/true);
   b.csv = &csv;
 
@@ -521,6 +749,8 @@ int main(int argc, char** argv) {
     CUDA_OK(cudaMemcpy(d_B, B.data(), B.size() * sizeof(float), cudaMemcpyHostToDevice));
     const CheckRows cr = select_check_rows(A, N);
     std::unique_ptr<float[]> hC(new float[size_t(A.M) * N]);
+    const ReferenceCache cache(A, B.data(), N, cr);  // computed once, reused by every variant (I-5)
+    b.cache = &cache;
 
     std::vector<std::pair<double, KernelConfig>> crc_times;  // for the follow-up passes
     for (const auto& v : vs) {
@@ -546,6 +776,7 @@ int main(int argc, char** argv) {
     cudaFree(d_C);
   }
 
+  if (b.d_flush) cudaFree(b.d_flush);
   cudaFree(b.d_rowptr);
   cudaFree(b.d_colind);
   cudaFree(b.d_val);

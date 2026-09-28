@@ -413,7 +413,7 @@ def f10_size(gt: pd.DataFrame, ct: pd.DataFrame, feats, fw: FigureWriter) -> Fin
 
 def t3_cpu(ct: pd.DataFrame, fw: FigureWriter) -> Finding:
     f = Finding("T3", "CPU variants at N = 512, 16 threads")
-    d = ct[ct["N"] == 512].copy()
+    d = ct[ct["N"] == 512].copy() if not ct.empty else ct
     if d.empty:
         f.skipped = "no CPU rows at N = 512"
         return f
@@ -450,6 +450,155 @@ def f17_noise(df: pd.DataFrame, fw: FigureWriter) -> Finding:
     noisy = d[d["time_ms_cv"] > 0.05]
     f.text = f"{len(noisy)} of {len(d)} measurements have CV > 5% (flagged for re-runs); GPU median CV {d[d['backend'] == 'gpu']['time_ms_cv'].median() * 100:.2f}%."
     f.noisy = noisy
+    return f
+
+
+# ------------------------------------------------------------------ timing modes, energy, resources
+L2_BYTES = 32 * 2**20  # RTX 5060 Ti
+
+
+def _modes(df: pd.DataFrame) -> pd.DataFrame:
+    """Warm, cold and graph times of the same (matrix, N, variant), side by side."""
+    parts = []
+    for mode in ("warm", "cold", "graph"):
+        p = derive.pooled(df, "gpu", mode)
+        if not p.empty:
+            parts.append(p[["matrix", "N", "variant", "t"]].rename(columns={"t": f"t_{mode}"}))
+    if len(parts) < 2:
+        return pd.DataFrame()
+    out = parts[0]
+    for p in parts[1:]:
+        out = out.merge(p, on=["matrix", "N", "variant"], how="outer")
+    return out
+
+
+def _role(v: str, best: dict, key) -> str:
+    if v == best.get(key):
+        return "ours, best"
+    if v == "legacy2":
+        return "authors CF 2"
+    if v == derive.PAPER_OURS:
+        return "ours, paper settings"
+    return "cuSPARSE" if v.startswith("cusparse") else ""
+
+
+def f18_l2_cliff(df: pd.DataFrame, gt: pd.DataFrame, feats, fw: FigureWriter) -> Finding:
+    f = Finding("F18", "L2 cliff: how much of the warm-cache speed survives a cold L2?")
+    m = _modes(df)
+    if m.empty or "t_cold" not in m or m["t_cold"].notna().sum() == 0:
+        f.skipped = "no cold-L2 rows (X4)"
+        return f
+    d = m.dropna(subset=["t_warm", "t_cold"]).copy()
+    d["K"] = d["matrix"].map(feats["K"])
+    d["b_over_l2"] = d["K"] * d["N"] * 4.0 / L2_BYTES   # dense input B vs the 32 MB L2
+    d["cold_over_warm"] = d["t_cold"] / d["t_warm"]
+    best = gt.set_index(["matrix", "N"])["tuned"].to_dict() if "tuned" in gt else {}
+    d["role"] = [_role(v, best, (mm, n)) for v, mm, n in zip(d["variant"], d["matrix"], d["N"])]
+    fig, ax = plt.subplots(figsize=(3.8, 2.8))
+    for role, color in (("cuSPARSE", CUSPARSE), ("authors CF 2", PAPER), ("ours, best", OURS)):
+        s = d[d["role"] == role]
+        if len(s):
+            ax.scatter(s["b_over_l2"], s["cold_over_warm"], s=10, color=color, alpha=0.6, label=role, edgecolors="none")
+    ax.axvline(1, color=INK2, lw=1, ls="--")
+    ax.axhline(1, color=INK2, lw=0.8)
+    ax.set_xscale("log")
+    ax.set_xlabel("size of B ÷ L2 (32 MB)")
+    ax.set_ylabel("cold ÷ warm time")
+    ax.legend(fontsize=7)
+    f.files.append(fw.save(fig, "F18_l2_cliff", d))
+    fits = d[d["b_over_l2"] < 1]["cold_over_warm"]
+    big = d[d["b_over_l2"] > 4]["cold_over_warm"]
+    # does the headline (ours best vs best cuSPARSE) change when every call starts cold?
+    t = d.pivot_table(index=["matrix", "N"], columns="role", values=["t_warm", "t_cold"], aggfunc="min")
+    sp = ""
+    if ("t_cold", "ours, best") in t and ("t_cold", "cuSPARSE") in t:
+        w = (t[("t_warm", "cuSPARSE")] / t[("t_warm", "ours, best")]).dropna()
+        c = (t[("t_cold", "cuSPARSE")] / t[("t_cold", "ours, best")]).dropna()
+        gw, gc = stats.geomean(w), stats.geomean(c)
+        sp = f" Ours-best vs best cuSPARSE: {gw:.2f}× warm, {gc:.2f}× cold."
+        f.table = pd.DataFrame({"warm": w, "cold": c}).reset_index()
+    f.text = (f"When B fits in L2 a cold start costs {stats.geomean(fits):.2f}× (geomean, {len(fits)} calls); "
+              f"when B is > 4× L2 {stats.geomean(big) if len(big) else float('nan'):.2f}× ({len(big)} calls).{sp}")
+    return f
+
+
+def f19_launch(df: pd.DataFrame, fw: FigureWriter) -> Finding:
+    f = Finding("F19", "Launch overhead: stream launches vs a CUDA graph")
+    m = _modes(df)
+    if m.empty or "t_graph" not in m or m["t_graph"].notna().sum() == 0:
+        f.skipped = "no CUDA-graph rows (X4)"
+        return f
+    d = m.dropna(subset=["t_warm", "t_graph"]).copy()
+    d["overhead_us"] = (d["t_warm"] - d["t_graph"]) * 1e3
+    d["share"] = d["overhead_us"] / (d["t_warm"] * 1e3)
+    fig, ax = plt.subplots(figsize=(3.6, 2.8))
+    ax.scatter(d["t_graph"] * 1e3, d["share"] * 100, s=8, color=OURS, alpha=0.5, edgecolors="none")
+    ax.axhline(0, color=INK2, lw=0.8)
+    ax.set_xscale("log")
+    ax.set_xlabel("kernel time in a graph (µs)")
+    ax.set_ylabel("stream-launch overhead (% of time)")
+    f.files.append(fw.save(fig, "F19_launch_overhead", d))
+    small = d[d["t_graph"] < 0.02]
+    f.text = (f"Back-to-back stream launches cost {d['overhead_us'].median():.2f} µs more per call than graph replay "
+              f"(median over {len(d)} calls); for kernels under 20 µs that is {small['share'].median() * 100 if len(small) else float('nan'):.1f}% "
+              f"of the time ({len(small)} calls).")
+    return f
+
+
+def f20_energy(df: pd.DataFrame, gt: pd.DataFrame, fw: FigureWriter) -> Finding:
+    f = Finding("F20", "Energy efficiency (GFLOP per joule) by implementation")
+    g = derive.pooled(df, "gpu", "warm")
+    g = g[g["gflops_per_w"].notna()] if "gflops_per_w" in g else g.iloc[0:0]
+    if g.empty:
+        f.skipped = "no energy measurements (X1/X4 with --energy-ms)"
+        return f
+    best = gt.set_index(["matrix", "N"])["tuned"].to_dict() if "tuned" in gt else {}
+    g["role"] = [_role(v, best, (m, n)) for v, m, n in zip(g["variant"], g["matrix"], g["N"])]
+    g = g[g["role"] != ""]
+    per = g.groupby(["matrix", "N", "role"])["gflops_per_w"].max().unstack("role")
+    fig, ax = plt.subplots(figsize=(3.6, 2.8))
+    for role, color in (("ours, best", OURS), ("authors CF 2", PAPER), ("cuSPARSE", CUSPARSE)):
+        if role in per:
+            gm = per[role].groupby(level="N").apply(stats.geomean)
+            ax.plot(gm.index, gm.values, marker="o", color=color, label=role)
+    ax.set_xscale("log", base=2)
+    ax.set_xlabel("N (feature width)")
+    ax.set_ylabel("GFLOP / J (geomean)")
+    ax.legend(fontsize=7)
+    f.files.append(fw.save(fig, "F20_energy", per.reset_index()))
+    txt = []
+    if "ours, best" in per and "cuSPARSE" in per:
+        r = (per["ours, best"] / per["cuSPARSE"]).dropna()
+        txt.append(f"ours-best vs best cuSPARSE: {stats.geomean(r):.2f}× the work per joule ({len(r)} (matrix, N))")
+    pw = g["power_w"].dropna()
+    clk = g["sm_clock"].dropna()
+    txt.append(f"board power {pw.median():.0f} W median (max {pw.max():.0f}), SM clock {clk.median():.0f} MHz median (min {clk.min():.0f})")
+    th = df[(df["backend"] == "gpu") & df["throttle_reasons"].fillna(0).astype("int64").apply(lambda x: bool(x & 0xEC))]
+    txt.append(f"{len(th)} GPU rows saw a power/thermal slowdown reason")
+    f.text = "; ".join(txt) + "."
+    return f
+
+
+def t6_resources(df: pd.DataFrame, gt: pd.DataFrame, fw: FigureWriter) -> Finding:
+    f = Finding("T6", "Registers, occupancy and waves per kernel configuration")
+    d = df[df["valid"] & (df["backend"] == "gpu") & df["regs_per_thread"].notna()] if "regs_per_thread" in df else df.iloc[0:0]
+    if d.empty:
+        f.skipped = "no resource columns (bench_gpu before I-3)"
+        return f
+    d = d[d["kernel"].isin(["crc", "naive", "legacy_crc", "legacy_naive"])]
+    t = d.groupby(["kernel", "cf", "rpb", "vec"], as_index=False).agg(
+        regs=("regs_per_thread", "median"), smem_b=("smem_static_b", "median"), blocks_per_sm=("blocks_per_sm", "median"),
+        occupancy=("occ_theoretical", "median"), rows=("variant", "size"))
+    f.files.append(fw.table(t, "T6_resources", caption="Per-configuration resources (cudaFuncGetAttributes + occupancy API)"))
+    txt = f"{len(t)} configurations: registers {int(t['regs'].min())}–{int(t['regs'].max())} per thread, theoretical occupancy {t['occupancy'].min():.2f}–{t['occupancy'].max():.2f}."
+    if "tuned" in gt:
+        occ = d.drop_duplicates("variant").set_index("variant")["occ_theoretical"]
+        o = gt["tuned"].map(occ).dropna()
+        if len(o):
+            low = (o < 0.75).mean()
+            txt += (f" The per-(matrix, N) winners run at {o.median():.2f} median theoretical occupancy "
+                    f"({low * 100:.0f}% of them below 0.75" + ("; maximum occupancy is usually not what wins)." if low > 0.5 else ")."))
+    f.text = txt
     return f
 
 

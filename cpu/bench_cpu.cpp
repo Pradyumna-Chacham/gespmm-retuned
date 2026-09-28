@@ -12,14 +12,15 @@
 //                          simd     omp:dynamic:64 at AVX2 (@256) and scalar (@0)
 //   --threads LIST       OpenMP thread counts (default: all cores); serial always runs once, 1 thread
 //   --warmup W           warm-up runs (default 3; 1 when a single run takes > 1 s)
-//   --reps R             max timed runs (default 10); fewer when slow: clamp(target_s / t_single, 3, R)
+//   --reps R             max timed reps (default 10); fewer when slow: clamp(target_s / t_rep, 3, R).
+//                        A rep is enough back-to-back calls to last >= 5 ms (iters column); time = rep / iters
 //   --target-s S         time budget per variant for choosing the rep count (default 2)
 //   --exp ID  --skip-existing
 //
 // Protocol per (variant, threads, N): C poisoned with NaN, 1 run (t_first_ms) validated against the
 // double-precision reference (failing variants get status=wrong and are not timed), warm-up, then
-// timed runs measured individually with omp_get_wtime. Per-thread work time gives `imbalance`
-// (max/mean, median over the timed runs).
+// timed reps (omp_get_wtime around `iters` calls, >= 5 ms). Per-thread work time of a rep's last
+// call gives `imbalance` (max/mean, median over the reps).
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -54,6 +55,8 @@ using cpu::Algo;
 using cpu::CpuConfig;
 
 namespace {
+
+constexpr double kMinRepS = 0.005;  // shortest timed rep (seconds)
 
 struct Options {
   std::string matrix, out, variants = "default", exp = "adhoc";
@@ -220,6 +223,7 @@ int main(int argc, char** argv) {
     const std::vector<float> B = make_dense(size_t(A.K), size_t(N));
     std::unique_ptr<float[]> C(new float[size_t(A.M) * N]);
     const CheckRows cr = select_check_rows(A, N);
+    const ReferenceCache cache(A, B.data(), N, cr);  // once per N, reused by every config
     bool serial_done = false;
 
     for (int T : o.threads) {
@@ -259,7 +263,7 @@ int main(int argc, char** argv) {
         cpu::run_config(c, A, B.data(), C.get(), N, busy.data());
         const double first = omp_get_wtime() - t0;
         r.t_first_ms = first * 1e3;
-        const Validation v = validate_spmm(A, B.data(), C.get(), N, cr);
+        const Validation v = cache.ok() ? cache.validate(C.get()) : validate_spmm(A, B.data(), C.get(), N, cr);
         r.correct = v.ok ? 1 : 0;
         r.max_err = v.max_rel_err;
         if (!v.ok) {
@@ -272,13 +276,17 @@ int main(int argc, char** argv) {
 
         const int warm = first > 1.0 ? std::min(o.warmup, 1) : o.warmup;
         for (int w = 0; w < warm; ++w) cpu::run_config(c, A, B.data(), C.get(), N, busy.data());
-        const int reps = std::clamp(int(std::ceil(o.target_s / std::max(first, 1e-6))), 3, std::max(3, o.reps));
+        // A timed rep is `iters` back-to-back calls lasting >= kMinRepS: a single 10 us call (Cora at
+        // 16 threads) is at the mercy of OS jitter (the rehearsal saw CVs up to 76%).
+        const int iters = first >= kMinRepS ? 1 : std::clamp(int(std::ceil(kMinRepS / std::max(first, 1e-7))), 1, 10000);
+        const int reps =
+            std::clamp(int(std::ceil(o.target_s / std::max(first * iters, 1e-6))), 3, std::max(3, o.reps));
         std::vector<double> times, imbal;
         for (int k = 0; k < reps; ++k) {
           std::fill(busy.begin(), busy.end(), 0.0);
           t0 = omp_get_wtime();
-          cpu::run_config(c, A, B.data(), C.get(), N, busy.data());
-          times.push_back((omp_get_wtime() - t0) * 1e3);
+          for (int it = 0; it < iters; ++it) cpu::run_config(c, A, B.data(), C.get(), N, busy.data());
+          times.push_back((omp_get_wtime() - t0) * 1e3 / iters);  // busy[] holds the last call's times
           if (c.algo == Algo::OmpRows || c.algo == Algo::Blocked) {
             double mx = 0, sum = 0;
             for (int t = 0; t < threads; ++t) {
@@ -292,7 +300,7 @@ int main(int argc, char** argv) {
         const Stats st = stats_of(times);
         apply_stats(r, st);
         r.trials = reps;
-        r.iters = 1;
+        r.iters = iters;
         r.gflops = gflops(A.nnz, N, st.median);
         r.gbps_ideal = ideal_bytes(feat, N) / (st.median * 1e6);
         if (!imbal.empty()) r.imbalance = stats_of(imbal).median;
