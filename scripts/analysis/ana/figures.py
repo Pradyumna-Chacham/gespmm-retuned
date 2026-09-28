@@ -2,6 +2,7 @@
 data-derived statement, or a skip reason when its inputs are missing."""
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -573,4 +574,48 @@ def f3_best_cf(gt: pd.DataFrame, fw: FigureWriter) -> Finding:
     f.files.append(fw.save(fig, "F3_best_cf_counts", tab.reset_index()))
     total = tab.sum()
     f.text = "Best CF across all (matrix, N): " + ", ".join(f"CF {int(c)} ×{int(v)}" for c, v in total.items()) + "."
+    return f
+
+
+def f13_selector(df: pd.DataFrame, feats, fw: FigureWriter) -> Finding:
+    from . import selector as S
+    f = Finding("F13", "Learned configuration selector: how close to the best configuration?")
+    ds = S.build(df, feats)
+    if ds.samples["matrix"].nunique() < 6:
+        f.skipped = "needs autotune (X2) data on at least 6 matrices"
+        return f
+    ev = S.evaluate(ds, df)
+    h = ev["held"]
+    fig, ax = plt.subplots(figsize=(3.8, 2.9))
+    for k, color, lab in (("selector", OURS, "learned selector"), ("paper", PAPER, "paper default"),
+                          ("fixed", EXTRA, f"best fixed {ev['fixed']}"), ("cusparse_best", CUSPARSE, "best cuSPARSE")):
+        v = np.sort(h[f"q_{k}"].dropna().values)
+        if len(v):
+            ax.step(v, np.arange(1, len(v) + 1) / len(v), where="post", color=color, lw=1.6,
+                    label=f"{lab} ({stats.geomean(v):.2f})")
+    ax.axvline(ev["ceiling_test"], color=INK2, ls="--", lw=1)
+    ax.text(ev["ceiling_test"], 0.02, " portfolio ceiling", fontsize=7, color=INK2, rotation=90, va="bottom")
+    ax.set_xlabel("t_best ÷ t_chosen (1 = optimal)")
+    ax.set_ylabel("share of held-out (matrix, N)")
+    ax.legend(fontsize=7, loc="upper left")
+    f.files.append(fw.save(fig, "F13_selector", h))
+    fw.table(ev["lomo"], "T4_selector_lomo")
+    with open(os.path.join(fw.tables, "selector_tree.txt"), "w") as fh:
+        fh.write(ev["tree_text"])
+    online = ""
+    sel = df[df["valid"] & (df["variant"] == "selector")]
+    if len(sel):
+        import json
+        dep = os.path.join(os.path.dirname(fw.dir), "selector", "deployed.json")
+        seen = set(json.load(open(dep))["trained_on"]) if os.path.exists(dep) else None
+        q = [ds.oracle.get((m, int(n)), np.nan) / t for m, n, t in zip(sel["matrix"], sel["N"], sel["time_ms_med"])]
+        kind = ("unknown provenance" if seen is None else
+                "in-sample: the deployed tree was trained on these matrices" if set(sel["matrix"]) & seen else
+                "held-out: the deployed tree never saw these matrices")
+        online = (f" Measured in the kernel launcher (X10, {len(sel)} runs): {stats.geomean([x for x in q if np.isfinite(x)]):.3f} "
+                  f"of the X2 oracle ({kind}" + ("; re-run X10 with train_selector.py --model train for a held-out number)." if "in-sample" in kind else ")."))
+    f.text = (f"Held-out ({len(ev['test'])} matrices, {len(h)} samples), geomean t_best ÷ t_chosen: selector {stats.geomean(h['q_selector']):.3f}, "
+              f"paper default {stats.geomean(h['q_paper']):.3f}, best fixed {stats.geomean(h['q_fixed']):.3f}, perfect choice within the "
+              f"{len(ev['portfolio'])}-config portfolio {ev['ceiling_test']:.3f}. Leave-one-matrix-out: {stats.geomean(ev['lomo']['q_selector']):.3f}. "
+              f"Depth {ev['depth']} chosen by CV on training matrices.{online}")
     return f

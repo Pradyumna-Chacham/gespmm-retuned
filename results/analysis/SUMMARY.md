@@ -1,12 +1,13 @@
 # Analysis summary
 
-Generated 2026-09-27 20:34 by `scripts/analysis/analyze.py`.
+Generated 2026-09-27 21:02 by `scripts/analysis/analyze.py`.
 
 ## Data coverage
 
 | experiment | backend | rows | valid | matrices | not ok |
 |---|---|---|---|---|---|
 | pilot_X1 | gpu | 1344 | 1344 | 16 | 0 |
+| pilot_X10 | gpu | 36 | 36 | 6 | 0 |
 | pilot_X2 | gpu | 3487 | 3487 | 16 | 0 |
 | pilot_X7 | cpu | 704 | 704 | 16 | 0 |
 | pilot_X8 | cpu | 64 | 64 | 4 | 0 |
@@ -17,10 +18,11 @@ Wrong results: **0**
 
 ## Provenance
 
-- **commits:** `940f296a63b4` (5599)
-- **run ids:** `pilot-20260927` (5599)
-- **devices:** `NVIDIA GeForce RTX 5060 Ti` (4831), `AMD EPYC 9115 16-Core Processor` (768)
-- **hosts:** `c10` (1134), `c5` (906), `c4` (776), `c6` (650), `c27` (630), `c8` (551), `c9` (520), `c7` (432)
+- **commits:** `940f296a63b4` (5599), `6151f2c384c4-dirty` (36)
+- **run ids:** `pilot-20260927` (5635)
+- **devices:** `NVIDIA GeForce RTX 5060 Ti` (4867), `AMD EPYC 9115 16-Core Processor` (768)
+- **hosts:** `c10` (1134), `c5` (912), `c4` (776), `c6` (656), `c27` (636), `c8` (557), `c9` (526), `c7` (438)
+- ⚠ 36 rows come from uncommitted code (`-dirty`); final runs must use a clean, tagged build.
 
 ## Reproduction
 
@@ -48,6 +50,7 @@ Wrong results: **0**
 ## Tuning and ablations
 
 - **F11 · How much does per-matrix tuning buy over the paper's fixed settings?** Tuning gains 1.34× [1.28, 1.41] over the paper's fixed CF 2 / RPB 8 across all (matrix, N); max 2.69×. [F11_tuning_gain_ecdf.png](figures/F11_tuning_gain_ecdf.png)
+- **F13 · Learned configuration selector: how close to the best configuration?** Held-out (6 matrices, 36 samples), geomean t_best ÷ t_chosen: selector 0.796, paper default 0.884, best fixed 0.761, perfect choice within the 3-config portfolio 0.912. Leave-one-matrix-out: 0.902. Depth 4 chosen by CV on training matrices. Measured in the kernel launcher (X10, 36 runs): 0.801 of the X2 oracle (held-out: the deployed tree never saw these matrices). [F13_selector.png](figures/F13_selector.png)
 - **F12 · Ablations at N = 512: vector width, read-only path, row swizzle.** Geomean at N = 512: vector loads 1.020×, read-only path 1.001×, row swizzle 0.944× (swizzle only re-runs each matrix's 3 fastest configs). [F12_ablations.png](figures/F12_ablations.png)
 ## Scaling
 
@@ -62,4 +65,4 @@ Wrong results: **0**
 - **F15 · Why warps wait: stall reasons per variant.** Dominant stall on paper_er_m16_d10 at N = 512: long scoreboard (memory-latency bound, as expected for SpMM). [F15_stalls.png](figures/F15_stalls.png)
 ## Measurement quality
 
-- **F17 · Measurement noise: trial-to-trial coefficient of variation.** 44 of 5599 measurements have CV > 5% (flagged for re-runs); GPU median CV 0.05%. [F17_noise.png](figures/F17_noise.png)
+- **F17 · Measurement noise: trial-to-trial coefficient of variation.** 44 of 5635 measurements have CV > 5% (flagged for re-runs); GPU median CV 0.06%. [F17_noise.png](figures/F17_noise.png)

@@ -1,0 +1,25 @@
+|--- log2_deg <= 6.50
+|   |--- log2_M <= 19.90
+|   |   |--- log2_M <= 17.00
+|   |   |   |--- log2_N <= 6.50
+|   |   |   |   |--- class: crc_cf1_rpb4_v1_ldg1_sw0
+|   |   |   |--- log2_N >  6.50
+|   |   |   |   |--- class: crc_cf2_rpb8_v1_ldg1_sw0
+|   |   |--- log2_M >  17.00
+|   |   |   |--- log2_deg <= 5.00
+|   |   |   |   |--- class: crc_cf1_rpb4_v1_ldg1_sw0
+|   |   |   |--- log2_deg >  5.00
+|   |   |   |   |--- class: crc_cf1_rpb4_v1_ldg1_sw0
+|   |--- log2_M >  19.90
+|   |   |--- log2_deg <= 2.53
+|   |   |   |--- log2_N <= 6.50
+|   |   |   |   |--- class: crc_cf1_rpb1_v1_ldg1_sw0
+|   |   |   |--- log2_N >  6.50
+|   |   |   |   |--- class: crc_cf1_rpb4_v1_ldg1_sw0
+|   |   |--- log2_deg >  2.53
+|   |   |   |--- log2_N <= 6.50
+|   |   |   |   |--- class: crc_cf1_rpb1_v1_ldg1_sw0
+|   |   |   |--- log2_N >  6.50
+|   |   |   |   |--- class: crc_cf1_rpb1_v1_ldg1_sw0
+|--- log2_deg >  6.50
+|   |--- class: crc_cf1_rpb1_v1_ldg1_sw0

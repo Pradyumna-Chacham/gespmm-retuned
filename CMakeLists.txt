@@ -111,11 +111,12 @@ endif()
 
 # ---------------------------------------------------------------- tests
 enable_testing()
-foreach(t smoke csr reference generator)
+foreach(t smoke csr reference generator selector)
   add_executable(test_${t} tests/test_${t}.cpp)
   target_link_libraries(test_${t} PRIVATE gespmm_common)
   add_test(NAME ${t} COMMAND test_${t})
 endforeach()
+target_include_directories(test_selector PRIVATE tests)  # selector_cases.inc
 # CPU kernels are built with -march=${GESPMM_CPU_MARCH}: label "cpu" so hosts that can't run that ISA
 # (e.g. the ARC login node when building for znver4) can skip them with -LE cpu.
 add_executable(test_cpu tests/test_cpu.cpp)

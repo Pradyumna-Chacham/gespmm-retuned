@@ -22,6 +22,8 @@
 //   naive_cfX_rpbY                         our Algorithm 1
 //   crc_cfX_rpbY[_vV][_ldgL][_swS]         our Algorithms 2+3 (defaults v1, ldg1, sw0)
 //   cusparse | cusparse_default | cusparse_csr_alg{1,2,3}
+//   selector                               the learned selector's choice for this matrix and N
+//                                          (include/selector_generated.hpp); row variant = "selector"
 //
 // Protocol per (variant, N): C poisoned with NaN, 1 launch (t_first_ms), validation against the
 // double-precision reference (a failing variant gets correct=0, status=wrong and is not timed),
@@ -54,6 +56,7 @@
 #include "legacy_kernels.cuh"
 #include "reference.hpp"
 #include "rng.hpp"
+#include "selector_generated.hpp"
 
 using namespace gespmm;
 
@@ -76,7 +79,7 @@ struct Options {
   bool autotune = false, ldg_ablation = false, skip_existing = false, profile = false;
 };
 
-enum class Kind { Legacy, Ours, Cusparse };
+enum class Kind { Legacy, Ours, Cusparse, Selector };
 
 struct Variant {
   Kind kind;
@@ -136,6 +139,8 @@ std::vector<Variant> parse_variants(const std::string& spec) {
       out.push_back(ours({false, a, b, 1, false, false}));
     } else if (parse_crc(t, c)) {
       out.push_back(ours(c));
+    } else if (t == "selector") {
+      out.push_back({Kind::Selector, 0, {}, 0, "selector"});
     } else if (t == "cusparse") {
       for (int k = 0; k < 4; ++k) out.push_back({Kind::Cusparse, 0, {}, k, kCusparseAlgs[k].name});
     } else {
@@ -486,7 +491,15 @@ int main(int argc, char** argv) {
     auto add = [&](const Variant& v) {
       if (seen.insert(v.label).second) vs.push_back(v);
     };
-    for (const auto& v : base) add(v);
+    for (const auto& v : base) {
+      if (v.kind != Kind::Selector) {
+        add(v);
+        continue;
+      }
+      const SelectedConfig sc = select_config(b.feat, N);  // resolved per N from cheap features
+      Variant sv{Kind::Ours, 0, KernelConfig{true, sc.cf, sc.rpb, sc.vec, true, false}, 0, "selector"};
+      add(sv);
+    }
     if (o.autotune)
       for (const auto& v : autotune_grid(N)) add(v);
 

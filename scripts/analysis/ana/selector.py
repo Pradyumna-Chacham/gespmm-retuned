@@ -1,0 +1,341 @@
+"""Learned kernel-configuration selector (experiment X10, decision log D-093..).
+
+Given cheap matrix features and N, predict the (CF, RPB, VEC) of our crc kernel. Trained on the
+autotune sweep (X2), exported as plain C++ (include/selector_generated.hpp) and scored by how close
+the chosen configuration's measured time is to the best measured one (the oracle).
+"""
+from __future__ import annotations
+
+import datetime as dt
+import re
+from dataclasses import dataclass
+
+import numpy as np
+import pandas as pd
+from sklearn.tree import DecisionTreeClassifier, export_text
+
+from . import derive, stats
+
+FEATURES = ["log2_deg", "cov", "log2_N", "frac_lt32", "log2_M"]
+FEATURE_EXPR = {  # C++ expressions over (const Features& f, int N); must match make_X below
+    "log2_deg": "std::log2(std::max(f.mean_deg, 1e-9))",
+    "cov": "f.cov",
+    "log2_N": "std::log2(double(N))",
+    "frac_lt32": "f.frac_lt32",
+    "log2_M": "std::log2(double(std::max(f.M, 1)))",
+}
+NEAR = 0.02          # configs within 2% of the best count as near-optimal (about the noise band)
+PAPER_DEFAULT = (2, 8, 1)
+CFG_RE = re.compile(r"crc_cf(\d+)_rpb(\d+)_v(\d+)_ldg1_sw0$")
+
+
+def clamp(cf: int, rpb: int, vec: int, n: int) -> tuple[int, int, int]:
+    """Same rule as the C++ header: never wider than N, VEC must divide N."""
+    while 32 * cf * vec > n and (cf > 1 or vec > 1):
+        if vec > 1:
+            vec //= 2
+        else:
+            cf //= 2
+    if n % vec:
+        vec = 1
+    return cf, rpb, vec
+
+
+def cfg_name(c) -> str:
+    return f"crc_cf{c[0]}_rpb{c[1]}_v{c[2]}_ldg1_sw0"
+
+
+def candidates(df: pd.DataFrame) -> pd.DataFrame:
+    """Measured time of every autotune candidate: one row per (matrix, N, cf, rpb, vec)."""
+    g = derive.pooled(df, "gpu", "warm")
+    g = g[g["variant"].str.match(CFG_RE)].copy()
+    m = g["variant"].str.extract(CFG_RE).astype(int)
+    g["cf"], g["rpb"], g["vec"] = m[0], m[1], m[2]
+    return g[["matrix", "N", "cf", "rpb", "vec", "t"]]
+
+
+def make_X(rows: pd.DataFrame) -> np.ndarray:
+    return np.column_stack([
+        np.log2(np.maximum(rows["mean_deg"].values, 1e-9)), rows["cov"].values, np.log2(rows["N"].values.astype(float)),
+        rows["frac_lt32"].values, np.log2(np.maximum(rows["M"].values, 1).astype(float))])
+
+
+@dataclass
+class Dataset:
+    samples: pd.DataFrame      # one row per (matrix, N): features, oracle time, label
+    cand: pd.DataFrame         # all candidate timings
+    tmap: dict                 # (matrix, N, cf, rpb, vec) -> time, for O(1) lookups
+    oracle: dict               # (matrix, N) -> best candidate time
+
+
+def build(df: pd.DataFrame, feats: pd.DataFrame) -> Dataset:
+    cand = candidates(df)
+    best = cand.groupby(["matrix", "N"])["t"].min().rename("t_oracle")
+    cand = cand.join(best, on=["matrix", "N"])
+    cand["near"] = cand["t"] <= cand["t_oracle"] * (1 + NEAR)
+    s = best.reset_index().join(feats[["mean_deg", "cov", "frac_lt32", "M", "family"]], on="matrix")
+    tmap = {(m, int(n), int(a), int(b), int(c)): t for m, n, a, b, c, t in
+            cand[["matrix", "N", "cf", "rpb", "vec", "t"]].itertuples(index=False)}
+    return Dataset(s.dropna(subset=["mean_deg"]), cand, tmap, {(m, int(n)): t for (m, n), t in best.items()})
+
+
+def split(samples: pd.DataFrame) -> tuple[set, set]:
+    """Held-out split by matrix: test = GNN + R-MAT + every third SNAP graph by mean degree."""
+    mats = samples.drop_duplicates("matrix").set_index("matrix")
+    snap = mats[mats["family"] == "snap"].sort_values("mean_deg").index.tolist()
+    test = set(mats[mats["family"].isin(["gnn", "rmat"])].index) | set(snap[1::3])
+    return set(mats.index) - test, test
+
+
+def portfolio(ds: Dataset, train_mats: set, k: int = 4, min_gain: float = 0.005, seed: tuple | None = PAPER_DEFAULT) -> list:
+    """Greedy algorithm portfolio: the k configs whose per-sample best comes closest to the oracle
+    on the training matrices (geomean of t_oracle / t_best_in_portfolio)."""
+    c = ds.cand[ds.cand["matrix"].isin(train_mats)]
+    samples = [(m, int(n)) for m, n in c.groupby(["matrix", "N"]).size().index]
+    configs = [tuple(int(v) for v in x) for x in c[["cf", "rpb", "vec"]].drop_duplicates().values]
+    chosen, cur = [], {s: np.inf for s in samples}
+    if seed is not None:  # start from the paper's configuration so the tree can always fall back to it
+        chosen = [seed]
+        cur = {s: time_of(ds, s[0], s[1], clamp(*seed, s[1])) for s in samples}
+        cur = {s: (v if np.isfinite(v) else np.inf) for s, v in cur.items()}
+
+    def score(best):
+        return stats.geomean([ds.oracle[s] / best[s] for s in samples if np.isfinite(best[s])])
+
+    base = score(cur) if chosen else 0.0
+    for _ in range(k - len(chosen)):
+        cand_scores = []
+        for cfg in configs:
+            if cfg in chosen:
+                continue
+            nb = {s: min(cur[s], time_of(ds, s[0], s[1], clamp(*cfg, s[1])) if np.isfinite(time_of(ds, s[0], s[1], clamp(*cfg, s[1]))) else np.inf) for s in samples}
+            cand_scores.append((score(nb), cfg, nb))
+        if not cand_scores:
+            break
+        sc, cfg, nb = max(cand_scores, key=lambda x: x[0])
+        if chosen and sc - base < min_gain:
+            break
+        chosen.append(cfg)
+        cur, base = nb, sc
+    return chosen
+
+
+def labels_portfolio(ds: Dataset, train_mats: set, port: list) -> pd.Series:
+    """Label = the portfolio member that is fastest for this sample."""
+    out = {}
+    for (m, n) in ds.cand[ds.cand["matrix"].isin(train_mats)].groupby(["matrix", "N"]).size().index:
+        times = [(time_of(ds, m, int(n), clamp(*c, int(n))), c) for c in port]
+        times = [x for x in times if np.isfinite(x[0])]
+        if times:
+            out[(m, n)] = cfg_name(min(times)[1])
+    return pd.Series(out)
+
+
+def labels(ds: Dataset, train_mats: set) -> pd.Series:
+    """Canonical label per training sample: among its near-optimal configs, the one that is
+    near-optimal most often across the training set (reduces label noise from ties)."""
+    c = ds.cand[ds.cand["matrix"].isin(train_mats)]
+    popularity = c[c["near"]].groupby(["cf", "rpb", "vec"]).size()
+    out = {}
+    for key, g in c[c["near"]].groupby(["matrix", "N"]):
+        opts = [tuple(x) for x in g[["cf", "rpb", "vec"]].values]
+        out[key] = cfg_name(max(opts, key=lambda o: (popularity.get(o, 0), -o[0], -o[2])))
+    return pd.Series(out)
+
+
+def time_of(ds: Dataset, matrix: str, n: int, cfg) -> float:
+    return ds.tmap.get((matrix, int(n), int(cfg[0]), int(cfg[1]), int(cfg[2])), np.nan)
+
+
+def fit(ds: Dataset, train_mats: set, depth: int = 3, method: str = "portfolio", weighted: bool = False):
+    port = portfolio(ds, train_mats) if method == "portfolio" else None
+    y = labels_portfolio(ds, train_mats, port) if method == "portfolio" else labels(ds, train_mats)
+    tr = ds.samples[ds.samples["matrix"].isin(train_mats)].copy()
+    tr["label"] = [y.get((m, n)) for m, n in zip(tr["matrix"], tr["N"])]
+    tr = tr.dropna(subset=["label"])
+    w = None
+    if weighted and port:  # cost-sensitive: weight = log(worst / best time among portfolio members)
+        w = []
+        for m, n in zip(tr["matrix"], tr["N"]):
+            ts = [time_of(ds, m, int(n), clamp(*c, int(n))) for c in port]
+            ts = [t for t in ts if np.isfinite(t)]
+            w.append(np.log(max(ts) / min(ts)) + 1e-3 if ts else 1e-3)
+        w = np.asarray(w)
+    clf = DecisionTreeClassifier(max_depth=depth, min_samples_leaf=3, random_state=0)
+    clf.fit(make_X(tr), tr["label"].values, sample_weight=w)
+    return clf, tr
+
+
+def predict(clf, rows: pd.DataFrame) -> list[tuple[int, int, int]]:
+    out = []
+    for lab, n in zip(clf.predict(make_X(rows)), rows["N"].values):
+        m = re.match(r"crc_cf(\d+)_rpb(\d+)_v(\d+)", lab)
+        out.append(clamp(int(m[1]), int(m[2]), int(m[3]), int(n)))
+    return out
+
+
+def best_fixed(ds: Dataset, train_mats: set):
+    """The single configuration with the best geomean regret on the training matrices."""
+    c = ds.cand[ds.cand["matrix"].isin(train_mats)]
+    samples = c.groupby(["matrix", "N"]).size().index
+    best, best_score = None, np.inf
+    for cfg, g in c.groupby(["cf", "rpb", "vec"]):
+        reg = []
+        for m, n in samples:
+            t = time_of(ds, m, n, clamp(*cfg, n))
+            reg.append(t / ds.oracle[(m, int(n))] if np.isfinite(t) else np.nan)
+        reg = np.array(reg)
+        if np.isfinite(reg).mean() < 0.9:
+            continue
+        score = stats.geomean(reg[np.isfinite(reg)])
+        if score < best_score:
+            best, best_score = cfg, score
+    return best
+
+
+def choose_depth(ds: Dataset, train_mats: set, depths=(2, 3, 4), method: str = "portfolio") -> tuple[int, dict]:
+    """Pick the tree depth by leave-one-matrix-out CV on the training matrices only."""
+    scores = {}
+    for d in depths:
+        q = []
+        for m in sorted(train_mats):
+            clf, _ = fit(ds, train_mats - {m}, d, method)
+            rows = ds.samples[ds.samples["matrix"] == m]
+            for (_, r), cfg in zip(rows.iterrows(), predict(clf, rows)):
+                t = time_of(ds, m, int(r["N"]), cfg)
+                q.append(r["t_oracle"] / t if np.isfinite(t) else np.nan)
+        scores[d] = stats.geomean([x for x in q if np.isfinite(x)])
+    return max(scores, key=scores.get), scores
+
+
+def ceiling(ds: Dataset, mats: set, port: list) -> float:
+    """Geomean t_oracle / t_best_in_portfolio: the score of a perfect chooser."""
+    q = []
+    for m, n in zip(ds.samples["matrix"], ds.samples["N"]):
+        if m in mats:
+            ts = [time_of(ds, m, int(n), clamp(*c, int(n))) for c in port]
+            ts = [t for t in ts if np.isfinite(t)]
+            if ts:
+                q.append(ds.oracle[(m, int(n))] / min(ts))
+    return stats.geomean(q)
+
+
+def evaluate(ds: Dataset, df: pd.DataFrame, depth: int | None = None, method: str = "portfolio", weighted: bool = False) -> dict:
+    """Held-out and leave-one-matrix-out scores, as t_oracle / t_chosen (1 = perfect)."""
+    train, test = split(ds.samples)
+    depth_scores = {}
+    if depth is None:
+        depth, depth_scores = choose_depth(ds, train, method=method)
+    clf, tr = fit(ds, train, depth, method, weighted)
+    fixed = best_fixed(ds, train)
+    port = portfolio(ds, train) if method == "portfolio" else []
+    gt = derive.gpu_table(df).set_index(["matrix", "N"])
+    rows = []
+    te = ds.samples[ds.samples["matrix"].isin(test)]
+    for (_, r), cfg in zip(te.iterrows(), predict(clf, te)):
+        m, n, to = r["matrix"], int(r["N"]), r["t_oracle"]
+        rec = {"matrix": m, "N": n, "family": r["family"], "chosen": cfg_name(cfg), "t_oracle": to,
+               "t_selector": time_of(ds, m, n, cfg), "t_paper": time_of(ds, m, n, clamp(*PAPER_DEFAULT, n)),
+               "t_fixed": time_of(ds, m, n, clamp(*fixed, n)) if fixed else np.nan,
+               "t_cusparse_best": gt["t_cusparse_best"].get((m, n), np.nan)}
+        rows.append(rec)
+    held = pd.DataFrame(rows)
+    for k in ("selector", "paper", "fixed", "cusparse_best"):
+        held[f"q_{k}"] = held["t_oracle"] / held[f"t_{k}"]
+    # leave-one-matrix-out cross-validation over every matrix
+    lomo = []
+    for m in sorted(ds.samples["matrix"].unique()):
+        others = set(ds.samples["matrix"]) - {m}
+        c2, _ = fit(ds, others, depth, method, weighted)
+        rows_m = ds.samples[ds.samples["matrix"] == m]
+        for (_, r), cfg in zip(rows_m.iterrows(), predict(c2, rows_m)):
+            lomo.append({"matrix": m, "N": int(r["N"]), "q_selector": r["t_oracle"] / time_of(ds, m, int(r["N"]), cfg)})
+    lomo = pd.DataFrame(lomo)
+    imp = dict(zip(FEATURES, clf.feature_importances_))
+    return {"clf": clf, "train": sorted(train), "test": sorted(test), "held": held, "lomo": lomo, "fixed": fixed,
+            "importance": imp, "tree_text": export_text(clf, feature_names=FEATURES), "n_train": len(tr),
+            "classes": list(clf.classes_), "portfolio": port, "method": method, "depth": depth,
+            "depth_scores": depth_scores, "ceiling_test": ceiling(ds, test, port) if port else np.nan}
+
+
+# ------------------------------------------------------------------ C++ export
+def to_cpp(clf, meta: dict) -> str:
+    t = clf.tree_
+    lines = []
+
+    def node(i, ind):
+        pad = "  " * ind
+        if t.children_left[i] == -1:
+            lab = clf.classes_[int(np.argmax(t.value[i][0]))]
+            m = re.match(r"crc_cf(\d+)_rpb(\d+)_v(\d+)", lab)
+            lines.append(f"{pad}return clamp_config({{{m[1]}, {m[2]}, {m[3]}}}, N);  // {lab}, {int(t.n_node_samples[i])} samples")
+            return
+        feat = FEATURES[t.feature[i]]
+        lines.append(f"{pad}if ({feat} <= {float(t.threshold[i])!r}) {{")
+        node(t.children_left[i], ind + 1)
+        lines.append(f"{pad}}} else {{")
+        node(t.children_right[i], ind + 1)
+        lines.append(f"{pad}}}")
+
+    node(0, 2)
+    body = "\n".join(lines)
+    decl = "\n".join(f"  const double {k} = {v};" for k, v in FEATURE_EXPR.items())
+    info = "\n".join(f"//   {k}: {v}" for k, v in meta.items())
+    return f"""// GENERATED by scripts/analysis/train_selector.py. Do not edit by hand; re-run the script.
+//
+// Decision tree (depth <= {clf.get_depth()}, {clf.get_n_leaves()} leaves) that picks our crc kernel's
+// (CF, RPB, VEC) from cheap matrix features. LDG is on and swizzle off, like the autotune grid it
+// was trained on (decision log D-093..D-097).
+{info}
+#pragma once
+#include <algorithm>
+#include <cmath>
+
+#include "features.hpp"
+
+namespace gespmm {{
+
+struct SelectedConfig {{
+  int cf, rpb, vec;
+}};
+
+// Never wider than N; VEC must divide N (same rule as scripts/analysis/ana/selector.py::clamp).
+inline SelectedConfig clamp_config(SelectedConfig c, int N) {{
+  while (32 * c.cf * c.vec > N && (c.cf > 1 || c.vec > 1)) {{
+    if (c.vec > 1) c.vec /= 2;
+    else c.cf /= 2;
+  }}
+  if (N % c.vec) c.vec = 1;
+  return c;
+}}
+
+inline SelectedConfig select_config(const Features& f, int N) {{
+{decl}
+  (void)log2_deg; (void)cov; (void)log2_N; (void)frac_lt32; (void)log2_M;
+{body}
+}}
+
+}}  // namespace gespmm
+"""
+
+
+def test_cases_cpp(clf, rows: pd.DataFrame) -> str:
+    """C++ initializer list of (features, N, expected cfg) for tests/test_selector.cpp."""
+    lines = []
+    for (_, r), cfg in zip(rows.iterrows(), predict(clf, rows)):
+        lines.append(f"    {{{float(r['mean_deg'])!r}, {float(r['cov'])!r}, {float(r['frac_lt32'])!r}, {int(r['M'])}, {int(r['N'])}, "
+                     f"{{{cfg[0]}, {cfg[1]}, {cfg[2]}}}}},  // {r['matrix']}")
+    return ("// GENERATED by scripts/analysis/train_selector.py: Python's predictions, which the C++ tree must match.\n"
+            "// {mean_deg, cov, frac_lt32, M, N, {cf, rpb, vec}}\n" + "\n".join(lines) + "\n")
+
+
+def meta_dict(ev: dict, df: pd.DataFrame) -> dict:
+    h = ev["held"]
+    return {
+        "generated": f"{dt.datetime.now():%Y-%m-%d %H:%M}",
+        "training run ids": ", ".join(sorted(df["run_id"].dropna().astype(str).unique())[:4]),
+        "training commit(s)": ", ".join(sorted(df["git_commit"].dropna().astype(str).unique())[:4]),
+        "training samples": f"{ev['n_train']} (matrix, N) from {len(ev['train'])} matrices",
+        "held-out geomean t_oracle/t_selected": f"{stats.geomean(h['q_selector']):.3f} on {len(h)} samples from {len(ev['test'])} matrices",
+        "features": ", ".join(FEATURES),
+    }

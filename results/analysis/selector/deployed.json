@@ -1,0 +1,22 @@
+{
+ "model": "all",
+ "depth": 4,
+ "trained_on": [
+  "amazon0601",
+  "ca-HepPh",
+  "citeseer",
+  "cora",
+  "grid_d128_cov4",
+  "grid_d16_cov1",
+  "grid_d4_cov0",
+  "grid_d4_cov4",
+  "grid_d64_cov2",
+  "paper_er_m16_d10",
+  "pubmed",
+  "rmat_m18_d16",
+  "roadNet-CA",
+  "size_m20_d16_cov1",
+  "web-Google",
+  "wiki-Talk"
+ ]
+}

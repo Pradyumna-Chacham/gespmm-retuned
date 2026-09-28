@@ -57,7 +57,7 @@ def main() -> int:
         ("reproduction", lambda: F.t2_ncu(nc, fw)),
         ("hypotheses", lambda: F.f5_h1(gt, fw)), ("hypotheses", lambda: F.f6_h2(gt, fw)),
         ("hypotheses", lambda: F.f7_h3(gt, ct, fw)), ("hypotheses", lambda: F.f8_h4(gt, ct, fw)),
-        ("tuning and ablations", lambda: F.f11_tuning(gt, fw)), ("tuning and ablations", lambda: F.f12_ablations(pg, gt, fw)),
+        ("tuning and ablations", lambda: F.f11_tuning(gt, fw)), ("tuning and ablations", lambda: F.f13_selector(df, feats, fw)), ("tuning and ablations", lambda: F.f12_ablations(pg, gt, fw)),
         ("scaling", lambda: F.f9_cpu_scaling(df, fw)), ("scaling", lambda: F.f10_size(gt, ct, feats, fw)),
         ("CPU variants", lambda: F.t3_cpu(ct, fw)),
         ("profiling", lambda: F.f14_roofline(nc, fw)), ("profiling", lambda: F.f15_stalls(nc, fw)),
