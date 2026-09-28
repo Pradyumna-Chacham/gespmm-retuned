@@ -17,6 +17,10 @@
 #   X7   CPU: serial, OpenMP schedules, blocking, SIMD width, MKL; 16 threads            all
 #   X8   CPU strong scaling, threads 1..16                                         scaling12
 #   X12  repeatability: X1 again, replicas r1..r3 pinned to 3 different nodes  sub20 [after X1]
+#   X13  cross-generation on P4000 / 2080 SUPER / A4000 / 4060 Ti: X1 variants warm+cold, and the
+#        autotune sweep (X13a), on each GPU's own partition                       sub20
+#   X14  vertex order (locality): autotune + references, 15 graphs x 4 numberings   [data prep]
+#   X16  per-warp timelines of the best configs, rows unsorted and swizzled     trace6 [BEST]
 # phase2 (after phase1 finished; checks): on the login node train the selector on the training
 #   split, build build-arc-seltrain against it and submit X10 (selector on the held-out
 #   matrices); then train on all matrices, install into include/, rebuild build-arc and submit
@@ -72,6 +76,18 @@ phase1() {
   fi
   mkdir -p "$CDIR"
   touch "$CDIR/jobs.tsv"
+  if [ "$MINI" = 1 ] && [ "$DRY" = 0 ]; then
+    # A rehearsal must run everything again: the previous one's .done files would make
+    # --skip-existing skip every matrix. Its outputs move to results/archive/<its run id>/.
+    local prev old
+    prev=$(cat results/campaign/CURRENT_mini 2>/dev/null || echo mini-unknown)
+    old=$(ls -d results/raw/mini_* 2>/dev/null || true)
+    if [ -n "$old" ]; then
+      mkdir -p "results/archive/$prev"
+      mv $old "results/archive/$prev/"
+      echo "archived the previous rehearsal's outputs to results/archive/$prev/"
+    fi
+  fi
 
   say "build ($RUN_ID)"
   if [ "$DRY" = 0 ]; then
@@ -87,11 +103,12 @@ phase1() {
   fi
 
   say "manifests"
-  local M_ALL M_SUB M_SCAL M_PROF
+  local M_ALL M_SUB M_SCAL M_PROF M_TRACE
   M_ALL=$(manifest "$SET_ALL" all)
   M_SUB=$(manifest "$SET_SUB20" sub20)
   M_SCAL=$(manifest "$SET_SCALING" scaling)
   M_PROF=$(manifest "$SET_PROFILE" profile)
+  M_TRACE=$(manifest "$SET_TRACE" trace)
 
   local nodes  # X12 pins one array per node: prefer idle, then partly used, then busy nodes
   nodes=$(sinfo -h -p "$PARTITION" -N -o '%N %t' 2>/dev/null | awk '$2 !~ /down|drain|fail|maint/ {
@@ -128,6 +145,24 @@ EOF
     VARIANTS="default,sched,blocked,simd" NS="$NS" THREADS=16
   submit X8 cpu "${P}X8" "$M_SCAL" "" "$CPU_CAP" "" \
     VARIANTS="default" NS="$NS" THREADS="$CPU_THREADS_SCALING"
+  submit X16 gpu "${P}X16" "$M_TRACE" "afterok:BEST" "$GPU_CAP" "" \
+    VARIANTS="crc_cf1_rpb4_v1" NS=128 BEST_DIR="$BEST" EXTRA="--trace results/raw/${P}X16"
+  if [ -s "$LOCALITY_MANIFEST" ]; then  # vertex order: autotune + references on each relabeling
+    local M_LOC="$GESPMM_DATA/manifests/$RUN_ID/locality.txt"
+    if [ "$LOCALITY_LINES" -gt 0 ]; then head -"$LOCALITY_LINES" "$LOCALITY_MANIFEST" > "$M_LOC"; else cp "$LOCALITY_MANIFEST" "$M_LOC"; fi
+    submit X14 gpu "${P}X14" "$M_LOC" "" "$GPU_CAP" "" \
+      VARIANTS="legacy2,cusparse" NS="$NS" EXTRA="--autotune"
+  else
+    echo "no $LOCALITY_MANIFEST: X14 skipped (run scripts/data/gen_locality.sh first)"
+  fi
+  local g part dev cap
+  for g in $X13_GPUS; do  # cross-generation: X1 variants (warm + cold) and the autotune sweep per GPU
+    IFS=: read -r part dev cap <<< "$g"
+    submit "X13_$part" gpu "${P}X13_$part" "$M_SUB" "" "$cap" "-p $part" \
+      VARIANTS="$base" NS="$NS" DEVICE_NAME="$dev" EXTRA="--timing warm,cold"
+    submit "X13a_$part" gpu "${P}X13a_$part" "$M_SUB" "" "$cap" "-p $part" \
+      VARIANTS="paper" NS="$NS" DEVICE_NAME="$dev" EXTRA="--autotune"
+  done
   local n r=0
   for n in $nodes; do  # the same X1 variants, one replica pinned to each node, after X1
     r=$((r + 1))       # (rows carry the host; resubmit_failed.sh --repin moves a stuck replica)

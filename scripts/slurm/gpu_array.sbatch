@@ -26,6 +26,7 @@
 set -uo pipefail
 cd "${SLURM_SUBMIT_DIR:-$(pwd)}"
 source scripts/env_arc.sh >/dev/null 2>&1
+source scripts/slurm/gpu_check.sh
 
 MANIFEST="${MANIFEST:-$HOME/gespmm-data/manifest.txt}"
 EXP="${EXP:-X1}"

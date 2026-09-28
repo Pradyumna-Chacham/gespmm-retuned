@@ -16,10 +16,14 @@
 //   --timing LIST          warm (always) plus any of: cold (L2 flushed before every launch,
 //                          launches timed one by one), graph (launches captured in a CUDA graph:
 //                          kernel time without CPU launch overhead). One row per mode.
+//   --trace DIR            no timing: each crc variant is launched once instrumented (per-warp
+//                          %globaltimer start/end and SM id for column block 0), rows unsorted and
+//                          swizzled, into DIR/<matrix>__<variant>_sw{0,1}_N<N>.trace (ana/trace.py)
 //   --energy-ms T          after timing, one extra window of >= T ms of back-to-back launches for
 //                          energy per launch (NVML's energy counter is too coarse for the ~250 ms
 //                          timing window; without it energy = instantaneous power x time)
 //   --device D --device-name SUBSTR --warmup 10 --trials 5 --target-ms 50
+//                          (--device-name alone picks the first GPU whose name contains SUBSTR)
 //
 // Variants
 //   legacy | legacyK                       the authors' kernels (K = 0..4), paper launch config
@@ -40,6 +44,8 @@
 // "stream 0" launches, can be captured into a CUDA graph. Output: CSV schema v2 (bench_common.hpp),
 // device/toolkit metadata in <out>.meta.jsonl, and <out>.done when the matrix is finished.
 #include <algorithm>
+#include <chrono>
+#include <filesystem>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -87,8 +93,9 @@ struct Options {
   int device = 0, warmup = 10, trials = 5, swizzle_top = -1;
   double target_ms = 50;
   bool autotune = false, ldg_ablation = false, skip_existing = false, profile = false;
-  bool cold = false, graph = false;
+  bool cold = false, graph = false, device_set = false;
   double energy_ms = 0;
+  std::string trace;  // --trace DIR: per-warp timelines instead of timing
 };
 
 enum class Kind { Legacy, Ours, Cusparse, Selector };
@@ -99,6 +106,7 @@ struct Variant {
   KernelConfig cfg;       // Ours
   int alg = 0;            // Cusparse: index into kCusparseAlgs
   std::string label;
+  double pre_ms = kNaN;   // selector: host time to compute the features and walk the tree
 };
 
 Variant ours(const KernelConfig& c) { return {Kind::Ours, 0, c, 0, c.name()}; }
@@ -206,6 +214,7 @@ Options parse_args(int argc, char** argv) {
     else if (k == "--exp") o.exp = val();
     else if (k == "--skip-existing") o.skip_existing = true;
     else if (k == "--profile") o.profile = true;
+    else if (k == "--trace") o.trace = val();
     else if (k == "--energy-ms") o.energy_ms = std::stod(val());
     else if (k == "--timing") {
       for (const auto& m : split(val())) {
@@ -214,7 +223,10 @@ Options parse_args(int argc, char** argv) {
         else if (m != "warm") throw std::runtime_error("unknown timing mode " + m);
       }
     }
-    else if (k == "--device") o.device = std::atoi(val().c_str());
+    else if (k == "--device") {
+      o.device = std::atoi(val().c_str());
+      o.device_set = true;
+    }
     else if (k == "--device-name") o.device_name = val();
     else if (k == "--warmup") o.warmup = std::atoi(val().c_str());
     else if (k == "--trials") o.trials = std::atoi(val().c_str());
@@ -425,6 +437,7 @@ struct Bench {
   size_t flush_n = 0;
   double peak_gbs = 0;
   const ReferenceCache* cache = nullptr;
+  double feat_ms = 0;  // host time of compute_features (the selector's input)
 
   // Registers, shared memory, resident blocks per SM, theoretical occupancy, waves (Must item I-3).
   void fill_resources(ResultRow& r, const void* fn, size_t dyn_smem) const {
@@ -444,6 +457,44 @@ struct Bench {
     } else {
       cudaGetLastError();
     }
+  }
+
+  // One instrumented launch; writes "TRC1", M, N, SM count, then M TraceRec (32 bytes each).
+  void write_trace(const Variant& v, int N, const float* d_B, float* d_C, int sw) {
+    const KernelConfig& c = v.cfg;
+    kernels::CrcFn fn = kernels::pick_crc_traced(c.cf, c.rpb, c.vec);
+    if (!fn || !config_valid(c, N)) return;
+    const int* p = sw ? perm.perm() : nullptr;
+    kernels::TraceRec* d_tr = nullptr;
+    CUDA_OK(cudaMalloc(&d_tr, sizeof(kernels::TraceRec) * size_t(A.M)));
+    CUDA_OK(cudaMemset(d_tr, 0, sizeof(kernels::TraceRec) * size_t(A.M)));
+    const dim3 g = grid_of(c, A.M, N), bl = block_of(c);
+    fn<<<g, bl>>>(A.M, N, d_rowptr, d_colind, d_val, d_B, d_C, p);  // warm-up, untraced (g_trace null)
+    CUDA_OK(cudaMemcpyToSymbol(kernels::g_trace, &d_tr, sizeof d_tr));
+    fn<<<g, bl>>>(A.M, N, d_rowptr, d_colind, d_val, d_B, d_C, p);
+    CUDA_OK(cudaDeviceSynchronize());
+    kernels::TraceRec* none = nullptr;
+    CUDA_OK(cudaMemcpyToSymbol(kernels::g_trace, &none, sizeof none));
+    std::vector<kernels::TraceRec> h(size_t(A.M));
+    CUDA_OK(cudaMemcpy(h.data(), d_tr, sizeof(kernels::TraceRec) * size_t(A.M), cudaMemcpyDeviceToHost));
+    cudaFree(d_tr);
+    std::string label = v.label;
+    const size_t at = label.rfind("_sw");
+    if (at != std::string::npos) label = label.substr(0, at);
+    const std::string path = o.trace + "/" + name + "__" + label + "_sw" + std::to_string(sw) + "_N" + std::to_string(N) + ".trace";
+    std::error_code ec;
+    std::filesystem::create_directories(o.trace, ec);
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) {
+      std::fprintf(stderr, "bench_gpu: cannot write %s\n", path.c_str());
+      return;
+    }
+    const int hdr[4] = {A.M, N, prop.multiProcessorCount, 0};
+    std::fwrite("TRC1", 1, 4, f);
+    std::fwrite(hdr, sizeof hdr, 1, f);
+    std::fwrite(h.data(), sizeof(kernels::TraceRec), h.size(), f);
+    std::fclose(f);
+    std::fprintf(stderr, "N=%-4d %-28s traced (swizzle %d) -> %s\n", N, label.c_str(), sw, path.c_str());
   }
 
   void finish(ResultRow& r, int N) const {
@@ -513,6 +564,7 @@ struct Bench {
       }
       const int* p = cfg.swizzle ? perm.perm() : nullptr;
       if (cfg.swizzle) r.preprocess_ms = perm_ms;
+      if (v.label == "selector") r.preprocess_ms = v.pre_ms;  // the selector's own cost (I-14)
       launch = [=] { launch_gespmm(cfg, A.M, N, d_rowptr, d_colind, d_val, d_B, d_C, p); };
       const dim3 g = grid_of(cfg, A.M, N), b = block_of(cfg);
       r.grid_x = int(g.x); r.grid_y = int(g.y); r.block_x = int(b.x); r.block_y = int(b.y);
@@ -570,6 +622,14 @@ struct Bench {
       return r;
     }
 
+    if (!o.trace.empty()) {  // per-warp timelines (I-10); no timing rows
+      if (v.kind == Kind::Ours && v.cfg.crc) {
+        for (int sw = 0; sw < 2; ++sw) write_trace(v, N, d_B, d_C, sw);
+        r.timing_mode = "trace";
+        csv->write(r);
+      }
+      return r;
+    }
     if (o.profile) {  // one launch for the profiler, named after the variant
       const std::string range = v.label + "@" + std::to_string(N);
       nvtxRangePushA(range.c_str());
@@ -662,6 +722,17 @@ int main(int argc, char** argv) {
     return 0;
   }
 
+  if (!o.device_name.empty() && !o.device_set) {  // nodes like c22 mix GPU models: find the one by name
+    int n = 0;
+    CUDA_OK(cudaGetDeviceCount(&n));
+    for (int d = 0; d < n; ++d) {
+      cudaDeviceProp p{};
+      if (cudaGetDeviceProperties(&p, d) == cudaSuccess && std::string(p.name).find(o.device_name) != std::string::npos) {
+        o.device = d;
+        break;
+      }
+    }
+  }
   CUDA_OK(cudaSetDevice(o.device));
   CUDA_OK(cudaGetDeviceProperties(&b.prop, o.device));
   if (!o.device_name.empty() && std::string(b.prop.name).find(o.device_name) == std::string::npos) {
@@ -677,7 +748,9 @@ int main(int argc, char** argv) {
   }
   const Csr& A = b.A;
   b.name = matrix_name(o.matrix);
+  const auto tf0 = std::chrono::steady_clock::now();
   b.feat = compute_features(A);
+  b.feat_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf0).count();
   std::fprintf(stderr, "== %s on %s: M=%d K=%d nnz=%lld mean_deg=%.2f cov=%.2f (commit %s)\n", b.name.c_str(),
                b.prop.name, A.M, A.K, (long long)A.nnz, b.feat.mean_deg, b.feat.cov, git_commit());
 
@@ -725,8 +798,10 @@ int main(int argc, char** argv) {
         add(v);
         continue;
       }
+      const auto ts0 = std::chrono::steady_clock::now();
       const SelectedConfig sc = select_config(b.feat, N);  // resolved per N from cheap features
-      Variant sv{Kind::Ours, 0, KernelConfig{true, sc.cf, sc.rpb, sc.vec, true, false}, 0, "selector"};
+      const double sel_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+      Variant sv{Kind::Ours, 0, KernelConfig{true, sc.cf, sc.rpb, sc.vec, true, false}, 0, "selector", b.feat_ms + sel_ms};
       add(sv);
     }
     if (o.autotune)

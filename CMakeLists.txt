@@ -54,7 +54,7 @@ target_link_libraries(gespmm_common INTERFACE OpenMP::OpenMP_CXX)
 add_dependencies(gespmm_common git_version)
 
 # ---------------------------------------------------------------- tools
-foreach(tool mtx2csr features gen_synth)
+foreach(tool mtx2csr features gen_synth relabel)
   add_executable(${tool} tools/${tool}.cpp)
   target_link_libraries(${tool} PRIVATE gespmm_common)
 endforeach()
@@ -115,7 +115,7 @@ endif()
 
 # ---------------------------------------------------------------- tests
 enable_testing()
-foreach(t smoke csr reference generator selector)
+foreach(t smoke csr reference generator selector relabel)
   add_executable(test_${t} tests/test_${t}.cpp)
   target_link_libraries(test_${t} PRIVATE gespmm_common)
   add_test(NAME ${t} COMMAND test_${t})

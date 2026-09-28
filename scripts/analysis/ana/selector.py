@@ -73,7 +73,7 @@ def build(df: pd.DataFrame, feats: pd.DataFrame) -> Dataset:
     best = cand.groupby(["matrix", "N"])["t"].min().rename("t_oracle")
     cand = cand.join(best, on=["matrix", "N"])
     cand["near"] = cand["t"] <= cand["t_oracle"] * (1 + NEAR)
-    s = best.reset_index().join(feats[["mean_deg", "cov", "frac_lt32", "M", "family"]], on="matrix")
+    s = best.reset_index().join(feats[["mean_deg", "cov", "frac_lt32", "M", "K", "family"]], on="matrix")
     tmap = {(m, int(n), int(a), int(b), int(c)): t for m, n, a, b, c, t in
             cand[["matrix", "N", "cf", "rpb", "vec", "t"]].itertuples(index=False)}
     return Dataset(s.dropna(subset=["mean_deg"]), cand, tmap, {(m, int(n)): t for (m, n), t in best.items()})
@@ -220,6 +220,44 @@ def ceiling(ds: Dataset, mats: set, port: list) -> float:
     return stats.geomean(q)
 
 
+L2_BYTES = 32 * 2**20
+KNN_K = 5
+
+
+def knn_choose(ds: Dataset, train_mats: set, port: list, rows: pd.DataFrame, k: int = KNN_K) -> list:
+    """k-nearest-neighbour baseline: the k training samples closest in (standardized) selector
+    feature space vote with their measured times; the portfolio member with the best geomean
+    t_oracle / t over those neighbours wins."""
+    tr = ds.samples[ds.samples["matrix"].isin(train_mats)]
+    Xtr, Xte = make_X(tr), make_X(rows)
+    mu, sd = Xtr.mean(axis=0), Xtr.std(axis=0) + 1e-9
+    Xtr, Xte = (Xtr - mu) / sd, (Xte - mu) / sd
+    out = []
+    for x, n in zip(Xte, rows["N"].values):
+        idx = np.argsort(((Xtr - x) ** 2).sum(axis=1))[:k]
+        best, best_q = None, -np.inf
+        for c in port:
+            q = []
+            for m2, n2, to in zip(tr["matrix"].values[idx], tr["N"].values[idx], tr["t_oracle"].values[idx]):
+                t = time_of(ds, m2, int(n2), clamp(*c, int(n2)))
+                q.append(to / t if np.isfinite(t) else np.nan)
+            q = [v for v in q if np.isfinite(v)]
+            if q and stats.geomean(q) > best_q:
+                best, best_q = c, stats.geomean(q)
+        out.append(clamp(*(best or PAPER_DEFAULT), int(n)))
+    return out
+
+
+def model_rule(K: int, n: int, l2: float = L2_BYTES, rpb: int = 8) -> tuple[int, int, int]:
+    """No learning: the analytical traffic model (ana/model.py, F23) says coarsening removes A
+    re-reads but widens the live B column slice (K x 32 CF VEC floats). Take the widest VEC, then
+    CF, whose slice fits in half the L2 (A, C and other blocks share it)."""
+    fits = [(cf, vec) for cf in (1, 2, 4, 8) for vec in (1, 2, 4)
+            if 32 * cf * vec <= n and K * 32 * cf * vec * 4 <= l2 / 2]
+    cf, vec = max(fits, key=lambda c: (c[0] * c[1], c[1]), default=(1, 1))
+    return clamp(cf, rpb, vec, n)
+
+
 def evaluate(ds: Dataset, df: pd.DataFrame, depth: int | None = None, method: str = "portfolio", weighted: bool = False) -> dict:
     """Held-out and leave-one-matrix-out scores, as t_oracle / t_chosen (1 = perfect)."""
     train, test = split(ds.samples)
@@ -233,15 +271,18 @@ def evaluate(ds: Dataset, df: pd.DataFrame, depth: int | None = None, method: st
     csb = gt["t_cusparse_best"] if "t_cusparse_best" in gt else pd.Series(dtype=float)  # absent without X1/X4 rows
     rows = []
     te = ds.samples[ds.samples["matrix"].isin(test)]
-    for (_, r), cfg in zip(te.iterrows(), predict(clf, te)):
+    knn = knn_choose(ds, set(train), port or [PAPER_DEFAULT], te)
+    for (_, r), cfg, kc in zip(te.iterrows(), predict(clf, te), knn):
         m, n, to = r["matrix"], int(r["N"]), r["t_oracle"]
+        mr = model_rule(int(r["K"]), n) if "K" in r and np.isfinite(r["K"]) else clamp(*PAPER_DEFAULT, n)
         rec = {"matrix": m, "N": n, "family": r["family"], "chosen": cfg_name(cfg), "t_oracle": to,
                "t_selector": time_of(ds, m, n, cfg), "t_paper": time_of(ds, m, n, clamp(*PAPER_DEFAULT, n)),
                "t_fixed": time_of(ds, m, n, clamp(*fixed, n)) if fixed else np.nan,
+               "t_knn": time_of(ds, m, n, kc), "t_model": time_of(ds, m, n, mr), "model_cfg": cfg_name(mr),
                "t_cusparse_best": csb.get((m, n), np.nan)}
         rows.append(rec)
     held = pd.DataFrame(rows)
-    for k in ("selector", "paper", "fixed", "cusparse_best"):
+    for k in ("selector", "paper", "fixed", "knn", "model", "cusparse_best"):
         held[f"q_{k}"] = held["t_oracle"] / held[f"t_{k}"]
     # leave-one-matrix-out cross-validation over every matrix
     lomo = []

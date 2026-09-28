@@ -29,11 +29,15 @@ def main() -> int:
     ap.add_argument("--datasets", default=os.path.join(repo, "results", "datasets.csv"))
     ap.add_argument("--out", default=os.path.join(repo, "results", "analysis"))
     ap.add_argument("--exp-prefix", default="", help="only experiments whose id starts with this (e.g. pilot_)")
+    ap.add_argument("--device", default=load.MAIN_DEVICE, help="GPU name substring for every main-GPU item")
+    ap.add_argument("--data", default=os.environ.get("GESPMM_DATA", os.path.expanduser("~/gespmm-data")),
+                    help="matrix files (.csrbin) for the analytical traffic model")
     a = ap.parse_args()
 
-    df = load.load_bench(a.raw)
+    df_all = load.load_bench(a.raw)
     if a.exp_prefix:
-        df = df[df["exp"].str.startswith(a.exp_prefix)]
+        df_all = df_all[df_all["exp"].str.startswith(a.exp_prefix)]
+    df = load.main_rows(df_all, a.device)  # X13 (other GPUs) and X14 (relabelings) have their own items
     feats = load.load_features(a.datasets)
     df = load.attach_features(df, feats)
     fw = FigureWriter(a.out)
@@ -66,8 +70,13 @@ def main() -> int:
         ("timing modes, energy, resources", lambda: F.f19_launch(df, fw)),
         ("timing modes, energy, resources", lambda: F.f20_energy(df, gt, fw)),
         ("timing modes, energy, resources", lambda: F.t6_resources(df, gt, fw)),
+        ("tuning and ablations", lambda: F.f22_breakeven(pg, gt, fw)),
+        ("cross-generation", lambda: F.f21_crossgen(load.attach_features(df_all, feats), fw)),
+        ("locality", lambda: F.f25_locality(load.attach_features(load.on_device(df_all, a.device), feats), feats, fw)),
         ("CPU variants", lambda: F.t3_cpu(ct, fw)),
         ("end to end (PyTorch)", lambda: F.t5_gcn(tg, fw)),
+        ("profiling", lambda: F.f23_model(nc, a.data, fw)),
+        ("profiling", lambda: F.f24_timelines(a.raw, feats, fw)),
         ("profiling", lambda: F.f14_roofline(nc, fw)), ("profiling", lambda: F.f15_stalls(nc, fw)),
         ("measurement quality", lambda: F.f17_noise(df, fw)),
     ]
@@ -80,6 +89,9 @@ def main() -> int:
             results.append((section, F.Finding(fid, "failed", skipped=f"{type(e).__name__}: {e}")))
             traceback.print_exc()
 
+    fw.macro("rowsTotal", str(len(df)))
+    fw.macro("matricesTotal", str(df["matrix"].nunique()))
+    fw.write_macros()
     write_summary(a.out, df, gt, ct, nc, results)
     print(f"analysis written to {a.out}: {sum(1 for _, r in results if not r.skipped)} items, "
           f"{sum(1 for _, r in results if r.skipped)} skipped")

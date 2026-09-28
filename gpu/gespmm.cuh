@@ -105,8 +105,28 @@ __global__ void naive(int M, int N, const int* __restrict__ rowptr, const int* _
   }
 }
 
+// ---------------------------------------------------------------- warp tracing (I-10)
+// One record per warp of column block 0, written only by the TRACE instantiations of crc (bench_gpu
+// --trace). Production kernels are TRACE = false, so this compiles out of them entirely.
+struct TraceRec {
+  unsigned long long t0, t1;  // %globaltimer (ns) when the warp started / finished its row
+  int row, len, sm, pad;
+};
+__device__ TraceRec* g_trace = nullptr;
+
+__device__ __forceinline__ unsigned long long global_ns() {
+  unsigned long long t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  return t;
+}
+__device__ __forceinline__ int sm_id() {
+  int s;
+  asm volatile("mov.u32 %0, %%smid;" : "=r"(s));
+  return s;
+}
+
 // ---------------------------------------------------------------- Algorithms 2 + 3 (+ knobs)
-template <int CF, int RPB, int VEC, bool LDG>
+template <int CF, int RPB, int VEC, bool LDG, bool TRACE = false>
 __global__ void __launch_bounds__(32 * RPB)
 crc(int M, int N, const int* __restrict__ rowptr, const int* __restrict__ colind,
     const float* __restrict__ val, const float* __restrict__ B, float* __restrict__ C,
@@ -118,6 +138,8 @@ crc(int M, int N, const int* __restrict__ rowptr, const int* __restrict__ colind
   const int lane = threadIdx.x, warp = threadIdx.y;
   const int slot = blockIdx.x * RPB + warp;
   if (slot >= M) return;  // whole warp leaves together; only warp-level sync is used below
+  unsigned long long t_start = 0;
+  if constexpr (TRACE) t_start = global_ns();
   const int row = perm ? perm[slot] : slot;
   int* tcol = tile_col + warp * 32;
   float* tval = tile_val + warp * 32;
@@ -159,6 +181,10 @@ crc(int M, int N, const int* __restrict__ rowptr, const int* __restrict__ colind
 #pragma unroll
   for (int c = 0; c < CF; ++c)
     if (full || col0 + 32 * VEC * c < N) store_vec(out + 32 * VEC * c, acc + c * VEC, static_cast<V*>(nullptr));
+  if constexpr (TRACE) {
+    __syncwarp();
+    if (lane == 0 && blockIdx.y == 0 && g_trace) g_trace[slot] = TraceRec{t_start, global_ns(), row, hi - lo, sm_id(), 0};
+  }
 }
 
 __global__ void row_lengths(int M, const int* __restrict__ rowptr, int* __restrict__ len, int* __restrict__ ids) {
@@ -174,6 +200,37 @@ using CrcFn = void (*)(int, int, const int*, const int*, const float*, const flo
 
 template <int CF, int RPB, int VEC>
 CrcFn pick_ldg(bool ldg) { return ldg ? &crc<CF, RPB, VEC, true> : &crc<CF, RPB, VEC, false>; }
+
+// Traced instantiations (LDG on only), referenced only by bench_gpu --trace.
+template <int CF, int RPB>
+CrcFn pick_traced_vec(int vec) {
+  switch (vec) {
+    case 1: return &crc<CF, RPB, 1, true, true>;
+    case 2: return &crc<CF, RPB, 2, true, true>;
+    case 4: return &crc<CF, RPB, 4, true, true>;
+  }
+  return nullptr;
+}
+template <int CF>
+CrcFn pick_traced_rpb(int rpb, int vec) {
+  switch (rpb) {
+    case 1: return pick_traced_vec<CF, 1>(vec);
+    case 2: return pick_traced_vec<CF, 2>(vec);
+    case 4: return pick_traced_vec<CF, 4>(vec);
+    case 8: return pick_traced_vec<CF, 8>(vec);
+    case 16: return pick_traced_vec<CF, 16>(vec);
+  }
+  return nullptr;
+}
+inline CrcFn pick_crc_traced(int cf, int rpb, int vec) {
+  switch (cf) {
+    case 1: return pick_traced_rpb<1>(rpb, vec);
+    case 2: return pick_traced_rpb<2>(rpb, vec);
+    case 4: return pick_traced_rpb<4>(rpb, vec);
+    case 8: return pick_traced_rpb<8>(rpb, vec);
+  }
+  return nullptr;
+}
 
 template <int CF, int RPB>
 CrcFn pick_vec(int vec, bool ldg) {

@@ -81,6 +81,14 @@ def make_sets(datasets: str, out: str) -> dict[str, list[str]]:
         # dress rehearsal: 5 small matrices of different origin and skew
         "mini": ["cora", "ca-HepPh", "grid_d4_cov4", "paper_er_m14_d10", "p2p-Gnutella31"],
         "mini_ncu": ["cora", "grid_d4_cov4"],
+        # X16 warp timelines: uniform vs skewed, small to large
+        "trace6": ["cora", "pubmed", "web-Google", "wiki-Talk", "grid_d16_cov0", "grid_d16_cov4"],
+        # X14 locality: 15 square SNAP graphs evenly spread over nnz (1e5..3e7), each also relabeled
+        # random / degree / RCM by scripts/data/gen_locality.sh
+        "locality15": [r["matrix"] for r in pick_quantiles(
+            [r for r in snap_rest + [x for x in rows if x["matrix"] in pilot and x["matrix"] not in ("cora", "citeseer", "pubmed")
+                                     and not x["matrix"].startswith(("grid_", "size_", "paper_er_", "rmat_"))]
+             if r["M"] == int(float(r.get("K", r["M"]))) and 1e5 <= r["nnz"] <= 3e7], "nnz", 15)],
     }
     missing = [n for s in sets.values() for n in s if n not in names]
     if missing:
@@ -215,7 +223,7 @@ def status(cdir: str) -> int:
         last[j["name"]] = j
     jobs = list(last.values())
     flagged: list = []
-    hdr = f"{'job':14s} {'jobid':>8s} {'kind':6s} {'done':>9s} {'run':>4s} {'pend':>4s} {'fail':>4s} {'rows':>7s} {'wrong':>5s} {'oom':>4s} {'unsup':>5s} {'pcap':>5s} {'flag':>5s}"
+    hdr = f"{'job':18s} {'jobid':>8s} {'kind':6s} {'done':>9s} {'run':>4s} {'pend':>4s} {'fail':>4s} {'rows':>7s} {'wrong':>5s} {'oom':>4s} {'unsup':>5s} {'pcap':>5s} {'flag':>5s}"
     print(hdr)
     print("-" * len(hdr))
     incomplete = 0
@@ -235,7 +243,7 @@ def status(cdir: str) -> int:
             done = "yes" if ok else "no"
             incomplete += not ok
         c = scan_rows(j, flagged)
-        print(f"{j['name']:14s} {j['jobid'] + ('+' if len(ids[j['name']]) > 1 else ''):>8s} {j['kind']:6s} {done:>9s} {run:4d} {pend:4d} {fail:4d} {c['rows']:7d} "
+        print(f"{j['name']:18s} {j['jobid'] + ('+' if len(ids[j['name']]) > 1 else ''):>8s} {j['kind']:6s} {done:>9s} {run:4d} {pend:4d} {fail:4d} {c['rows']:7d} "
               f"{c['wrong']:5d} {c['oom']:4d} {c['unsupported']:5d} {c['pcap']:5d} {c['flagged']:5d}")
     if flagged:
         path = os.path.join(cdir, "flagged.csv")

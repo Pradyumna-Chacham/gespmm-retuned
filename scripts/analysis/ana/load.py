@@ -26,6 +26,8 @@ SNAP_GNN = {"cora", "citeseer", "pubmed"}
 
 
 def family(name: str) -> str:
+    if "@" in name:  # a relabeled copy for the locality study (X14): name@random|degree|rcm
+        return "locality"
     if name in SNAP_GNN:
         return "gnn"
     for p, fam in (("grid_", "grid"), ("paper_er_", "paper_er"), ("rmat_", "rmat"), ("size_", "size")):
@@ -95,9 +97,33 @@ def load_bench(raw_root: str, exps: list[str] | None = None) -> pd.DataFrame:
 
 
 def load_features(path: str) -> pd.DataFrame:
+    """datasets.csv, plus datasets_locality.csv (the X14 relabelings) next to it when present."""
     f = pd.read_csv(path)
+    loc = os.path.join(os.path.dirname(path), "datasets_locality.csv")
+    if os.path.exists(loc):
+        extra = pd.read_csv(loc)
+        f = pd.concat([f, extra[~extra["matrix"].isin(f["matrix"])]], ignore_index=True)
     f["family"] = f["matrix"].map(family)
     return f.set_index("matrix")
+
+
+def main_rows(df: pd.DataFrame, sub: str | None = None) -> pd.DataFrame:
+    """The rows every main table uses: the main GPU (plus CPU rows), original vertex numbering only."""
+    d = on_device(df, sub or MAIN_DEVICE)
+    return d[~d["matrix"].astype(str).str.contains("@", regex=False)] if "matrix" in d else d
+
+
+MAIN_DEVICE = "5060"  # every table and figure is about this GPU unless it says otherwise
+
+
+def on_device(df: pd.DataFrame, sub: str = MAIN_DEVICE) -> pd.DataFrame:
+    """GPU rows measured on the device whose name contains `sub`, plus every CPU row. The
+    cross-generation run (X13) puts other GPUs in the same raw tree; pooling across devices would
+    average a P4000 with a 5060 Ti."""
+    if "device" not in df or df.empty:
+        return df
+    gpu = df["backend"] == "gpu"
+    return df[~gpu | df["device"].astype(str).str.contains(sub, regex=False)]
 
 
 def attach_features(df: pd.DataFrame, feats: pd.DataFrame) -> pd.DataFrame:

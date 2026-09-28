@@ -69,6 +69,9 @@ submit_env() {
   dep=$(resolve_deps "$deps") || return 1
   [ -n "$dep" ] && args+=("--dependency=$dep" "--kill-on-invalid-dep=yes")
   # shellcheck disable=SC2206  # flag lists are meant to be word-split
+  local excl="${EXCLUDE_NODES:-}${AUTO_EXCLUDE:+,$AUTO_EXCLUDE}"
+  excl="${excl#,}"
+  [ -n "$excl" ] && [[ "$sbargs" != *"-w "* ]] && args+=("--exclude=$excl")  # (a pinned job keeps its node)
   args+=(-J "gespmm-$name" $SBATCH_TIME $sbargs)  # job-specific flags last: they win
   if [ "${DRY:-0}" = 1 ]; then
     DRY_N=$(( $(wc -l < "$CDIR/jobs.tsv" 2>/dev/null || echo 0) + 1 ))
@@ -78,8 +81,9 @@ submit_env() {
     jobid=$(set -a; source "$envf"; set +a; sbatch --parsable --export=ALL "${args[@]}" "$(script_for "$kind")") || return 1
     jobid=${jobid%%;*}
   fi
-  printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$name" "$jobid" "$kind" "$exp" "${manifest:--}" "$ntasks" "$envf" \
-    "$(date -Iseconds)" >> "$CDIR/jobs.tsv"
+  # (a dry run of run_all.sh records into a throw-away directory; resubmit_failed.sh --dry-run records nothing)
+  [ "${DRY_NO_RECORD:-0}" = 1 ] || printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$name" "$jobid" "$kind" "$exp" \
+    "${manifest:--}" "$ntasks" "$envf" "$(date -Iseconds)" >> "$CDIR/jobs.tsv"
   echo "$jobid"
 }
 

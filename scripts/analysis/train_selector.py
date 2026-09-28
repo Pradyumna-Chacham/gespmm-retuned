@@ -46,6 +46,7 @@ def main() -> int:
     df = load.load_bench(a.raw)
     if a.exp_prefix:
         df = df[df["exp"].str.startswith(a.exp_prefix)]
+    df = load.main_rows(df)  # the 5060 Ti, original numbering: X13 autotunes other GPUs, X14 relabeled copies
     feats = load.load_features(a.datasets)
     ds = selector.build(df, feats)
     if ds.samples.empty:
@@ -80,7 +81,8 @@ def main() -> int:
     lines = ["# Selector report", ""] + [f"- **{k}:** {v}" for k, v in meta.items()] + ["", "## Held-out matrices", "",
              f"Test matrices: {', '.join(ev['test'])}", "", "| policy | geomean t_oracle / t_chosen [95% CI] | worst |", "|---|---|---|"]
     for k, label in (("selector", "learned selector"), ("fixed", f"best single config on train {ev['fixed']}"),
-                     ("paper", "paper default (CF 2, RPB 8, VEC 1)"), ("cusparse_best", "best cuSPARSE algorithm")):
+                     ("paper", "paper default (CF 2, RPB 8, VEC 1)"), ("knn", f"k-nearest neighbours (k = {selector.KNN_K}) over the portfolio"),
+                     ("model", "traffic-model rule (widest slice that fits half the L2)"), ("cusparse_best", "best cuSPARSE algorithm")):
         g, lo, hi = stats.geomean_ci(h[f"q_{k}"])
         lines.append(f"| {label} | {g:.3f} [{lo:.3f}, {hi:.3f}] | {h[f'q_{k}'].min():.3f} |")
     lines += [f"| perfect choice within the portfolio (ceiling) | {ev['ceiling_test']:.3f} | |", "",

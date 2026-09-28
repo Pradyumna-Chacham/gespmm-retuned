@@ -7,7 +7,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 HOST="${ARC_HOST:-arc}"
 if [ "${1:-}" = "--pull" ]; then
-  rsync -az "$HOST:gespmm-retuned/results/raw/" results/raw/
+  rsync -az --exclude '*.trace' "$HOST:gespmm-retuned/results/raw/" results/raw/   # traces stay on ARC (large)
+  rsync -az "$HOST:gespmm-retuned/results/datasets_locality.csv" results/ 2>/dev/null || true
   rsync -az "$HOST:gespmm-retuned/results/best_configs/" results/best_configs/ 2>/dev/null || true
   rsync -az "$HOST:gespmm-retuned/results/campaign/" results/campaign/ 2>/dev/null || true
   echo "pulled results from $HOST"

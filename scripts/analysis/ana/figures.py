@@ -94,6 +94,14 @@ def t1_speedups(gt: pd.DataFrame, fw: FigureWriter) -> Finding:
     fw.table(t, "T1_speedups_raw")
     f.files.append(fw.table(show, "T1_speedups", caption="Geomean speedups with 95% bootstrap CIs over matrices"))
     last = t.iloc[-1]
+    fw.macro("headlineN", str(int(last["N"])))
+    for key, m in (("tuned_vs_cusparse_best", "tunedVsCusparse"), ("authors_cf2_vs_cusparse_best", "authorsVsCusparse"),
+                   ("tuned_vs_authors_cf2", "tunedVsAuthors"), ("ours_vs_authors_same_cfg", "oursVsAuthorsSameCfg"),
+                   ("tuned_vs_ours_paper_cfg", "tunedVsPaperCfg")):
+        fw.macro(m, last[key])
+        fw.macro(m + "CI", f"[{last[key + '_lo']:.2f}, {last[key + '_hi']:.2f}]")
+    fw.macro("winTieLoss", last["win_tie_loss"])
+    fw.macro("matricesHeadline", str(int(last["matrices"])))
     f.text = (f"At N = {int(last['N'])}: tuned vs best cuSPARSE {_fmt_ci(last['tuned_vs_cusparse_best'], last['tuned_vs_cusparse_best_lo'], last['tuned_vs_cusparse_best_hi'])}; "
               f"the authors' CF 2 kernel vs best cuSPARSE {_fmt_ci(last['authors_cf2_vs_cusparse_best'], last['authors_cf2_vs_cusparse_best_lo'], last['authors_cf2_vs_cusparse_best_hi'])} "
               f"(paper, Pascal/Turing vs csrmm2: 1.37–1.43×). W/T/L {last['win_tie_loss']}.")
@@ -271,6 +279,8 @@ def f8_h4(gt: pd.DataFrame, ct: pd.DataFrame, fw: FigureWriter) -> Finding:
     ax.legend()
     f.files.append(fw.save(fig, "F8_H4_gpu_vs_cpu_by_N", d))
     rho, p, k = stats.spearman(d["N"], d["gpu_speedup"])
+    fw.macro("gpuVsCpuSmallN", gm.iloc[0], "{:.1f}")
+    fw.macro("gpuVsCpuLargeN", gm.iloc[-1], "{:.1f}")
     f.text = (f"Geomean GPU speedup over the best CPU variant: " + ", ".join(f"N={int(n)}: {v:.1f}×" for n, v in gm.items())
               + f". Spearman ρ(N, speedup) = {rho:.2f}; H4 predicts the ratio grows with N.")
     return f
@@ -293,6 +303,8 @@ def f11_tuning(gt: pd.DataFrame, fw: FigureWriter) -> Finding:
     ax.legend(fontsize=7, ncol=2)
     f.files.append(fw.save(fig, "F11_tuning_gain_ecdf", d[["matrix", "N", "sp_tuned_vs_paper", "tuned"]]))
     g, lo, hi = stats.geomean_ci(d["sp_tuned_vs_paper"])
+    fw.macro("tuningGain", g)
+    fw.macro("tuningGainMax", d["sp_tuned_vs_paper"].max())
     f.text = f"Tuning gains {_fmt_ci(g, lo, hi)} over the paper's fixed CF 2 / RPB 8 across all (matrix, N); max {d['sp_tuned_vs_paper'].max():.2f}×."
     return f
 
@@ -423,6 +435,8 @@ def t3_cpu(ct: pd.DataFrame, fw: FigureWriter) -> Finding:
     cols = ["matrix", "gf_serial", "gf_static", "gf_dynamic", "gf_guided", "gf_blocked_best", "gf_simd256", "gf_simd0",
             "gf_mkl", "imb_static", "imb_dynamic", "speedup_16t"]
     f.files.append(fw.table(d[cols].sort_values("matrix"), "T3_cpu_variants", caption="CPU GFLOPS by variant, N = 512"))
+    fw.macro("cpuSpeedupSixteen", stats.geomean(d["speedup_16t"]), "{:.1f}")
+    fw.macro("mklVsOmp", stats.geomean(d["t_omp_best"] / d["t_mkl"]))
     f.text = (f"16-thread speedup over serial: geomean {stats.geomean(d['speedup_16t']):.1f}×. MKL vs best OpenMP: "
               f"{stats.geomean(d['t_omp_best'] / d['t_mkl']):.2f}×. Blocking vs row-parallel: {stats.geomean(d['t_dynamic'] / d['t_blocked_best']):.2f}×. "
               f"AVX2 and scalar vs AVX-512: {stats.geomean(d['t_dynamic'] / d['t_simd256']):.2f}× / {stats.geomean(d['t_dynamic'] / d['t_simd0']):.2f}×.")
@@ -517,6 +531,12 @@ def f18_l2_cliff(df: pd.DataFrame, gt: pd.DataFrame, feats, fw: FigureWriter) ->
         gw, gc = stats.geomean(w), stats.geomean(c)
         sp = f" Ours-best vs best cuSPARSE: {gw:.2f}× warm, {gc:.2f}× cold."
         f.table = pd.DataFrame({"warm": w, "cold": c}).reset_index()
+    fw.macro("coldCostFits", stats.geomean(fits))
+    if len(big):
+        fw.macro("coldCostBig", stats.geomean(big))
+    if sp:
+        fw.macro("tunedVsCusparseWarmSet", gw)
+        fw.macro("tunedVsCusparseCold", gc)
     f.text = (f"When B fits in L2 a cold start costs {stats.geomean(fits):.2f}× (geomean, {len(fits)} calls); "
               f"when B is > 4× L2 {stats.geomean(big) if len(big) else float('nan'):.2f}× ({len(big)} calls).{sp}")
     return f
@@ -539,6 +559,7 @@ def f19_launch(df: pd.DataFrame, fw: FigureWriter) -> Finding:
     ax.set_ylabel("stream-launch overhead (% of time)")
     f.files.append(fw.save(fig, "F19_launch_overhead", d))
     small = d[d["t_graph"] < 0.02]
+    fw.macro("launchOverheadUs", d["overhead_us"].median())
     f.text = (f"Back-to-back stream launches cost {d['overhead_us'].median():.2f} µs more per call than graph replay "
               f"(median over {len(d)} calls); for kernels under 20 µs that is {small['share'].median() * 100 if len(small) else float('nan'):.1f}% "
               f"of the time ({len(small)} calls).")
@@ -569,6 +590,7 @@ def f20_energy(df: pd.DataFrame, gt: pd.DataFrame, fw: FigureWriter) -> Finding:
     txt = []
     if "ours, best" in per and "cuSPARSE" in per:
         r = (per["ours, best"] / per["cuSPARSE"]).dropna()
+        fw.macro("energyRatio", stats.geomean(r))
         txt.append(f"ours-best vs best cuSPARSE: {stats.geomean(r):.2f}× the work per joule ({len(r)} (matrix, N))")
     pw = g["power_w"].dropna()
     clk = g["sm_clock"].dropna()
@@ -599,6 +621,313 @@ def t6_resources(df: pd.DataFrame, gt: pd.DataFrame, fw: FigureWriter) -> Findin
             txt += (f" The per-(matrix, N) winners run at {o.median():.2f} median theoretical occupancy "
                     f"({low * 100:.0f}% of them below 0.75" + ("; maximum occupancy is usually not what wins)." if low > 0.5 else ")."))
     f.text = txt
+    return f
+
+
+# ------------------------------------------------------------------ preprocessing break-even (I-15)
+GCN_CALLS = 800  # SpMM calls in a GCN training run: 200 epochs x 2 layers x (forward + backward)
+
+
+def _breakeven(pre_ms: pd.Series, t_with: pd.Series, t_without: pd.Series) -> pd.Series:
+    """Calls after which a one-off preprocessing cost is paid back (inf if the method is not faster)."""
+    gain = t_without - t_with
+    return pd.Series(np.where(gain > 0, pre_ms / gain.where(gain > 0), np.inf), index=pre_ms.index)
+
+
+def f22_breakeven(pg: pd.DataFrame, gt: pd.DataFrame, fw: FigureWriter) -> Finding:
+    f = Finding("F22", "Preprocessing break-even: after how many calls does setup work pay off?")
+    parts = []
+    if {"t_tuned_sw", "t_tuned_nosw", "swizzle_preprocess_ms"} <= set(gt.columns):
+        d = gt.dropna(subset=["t_tuned_sw", "t_tuned_nosw", "swizzle_preprocess_ms"])
+        if len(d):
+            parts.append(pd.DataFrame({"matrix": d["matrix"], "N": d["N"], "method": "row swizzle (vs ours, unsorted)",
+                                       "pre_ms": d["swizzle_preprocess_ms"],
+                                       "calls": _breakeven(d["swizzle_preprocess_ms"], d["t_tuned_sw"], d["t_tuned_nosw"])}))
+    a3 = pg[pg["variant"] == "cusparse_csr_alg3"][["matrix", "N", "t", "preprocess_ms"]].rename(columns={"t": "t_alg3"})
+    if len(a3) and "t_tuned" in gt:
+        other = pg[pg["variant"].str.startswith("cusparse") & (pg["variant"] != "cusparse_csr_alg3")]
+        other = other.groupby(["matrix", "N"], as_index=False)["t"].min().rename(columns={"t": "t_cs_other"})
+        d = a3.merge(other, on=["matrix", "N"]).merge(gt[["matrix", "N", "t_tuned"]], on=["matrix", "N"])
+        d = d.dropna(subset=["preprocess_ms"])
+        if len(d):
+            parts.append(pd.DataFrame({"matrix": d["matrix"], "N": d["N"], "method": "cuSPARSE ALG3 (vs other cuSPARSE)",
+                                       "pre_ms": d["preprocess_ms"], "calls": _breakeven(d["preprocess_ms"], d["t_alg3"], d["t_cs_other"])}))
+            parts.append(pd.DataFrame({"matrix": d["matrix"], "N": d["N"], "method": "cuSPARSE ALG3 (vs ours, tuned)",
+                                       "pre_ms": d["preprocess_ms"], "calls": _breakeven(d["preprocess_ms"], d["t_alg3"], d["t_tuned"])}))
+    if not parts:
+        f.skipped = "needs swizzle rows (X2) or cuSPARSE ALG3 rows with preprocessing time"
+        return f
+    d = pd.concat(parts, ignore_index=True)
+    fig, ax = plt.subplots(figsize=(4.0, 2.8))
+    styles = {"row swizzle (vs ours, unsorted)": (OURS, "-"), "cuSPARSE ALG3 (vs other cuSPARSE)": (CUSPARSE, "-"),
+              "cuSPARSE ALG3 (vs ours, tuned)": (CUSPARSE, "--")}
+    for method, g in d.groupby("method", sort=False):
+        v = np.sort(g["calls"].replace(np.inf, np.nan).dropna().clip(lower=0.1).values)
+        color, ls = styles.get(method, (INK2, "-"))
+        if len(v):
+            ax.step(v, np.arange(1, len(v) + 1) / len(g), where="post", color=color, ls=ls, lw=1.6, label=method)
+    ax.axvline(GCN_CALLS, color=INK2, lw=1, ls="--")
+    ax.text(GCN_CALLS * 1.1, 0.03, "GCN training run", fontsize=6.5, color=INK2)
+    ax.set_xscale("log")
+    ax.set_ylim(0, 1)
+    ax.set_xlabel("calls to repay the preprocessing")
+    ax.set_ylabel("share of (matrix, N) repaid")
+    ax.legend(fontsize=6.5, loc="upper left")
+    f.files.append(fw.save(fig, "F22_breakeven", d))
+    txt = []
+    for method, g in d.groupby("method", sort=False):
+        never = np.isinf(g["calls"]).mean()
+        within = (g["calls"] <= GCN_CALLS).mean()
+        med = g["calls"][np.isfinite(g["calls"])].median()
+        tag = {"row swizzle (vs ours, unsorted)": "Swizzle", "cuSPARSE ALG3 (vs other cuSPARSE)": "AlgThree",
+               "cuSPARSE ALG3 (vs ours, tuned)": "AlgThreeVsOurs"}.get(method, "Other")
+        fw.macro("neverFaster" + tag, never * 100, "{:.0f}")
+        fw.macro("repaidInGcn" + tag, within * 100, "{:.0f}")
+        txt.append(f"{method}: never faster in {never * 100:.0f}% of {len(g)} cases, repaid within a {GCN_CALLS}-call GCN run in "
+                   f"{within * 100:.0f}% (median {med:.0f} calls when it pays)")
+    f.text = "; ".join(txt) + "."
+    return f
+
+
+# ------------------------------------------------------------------ analytical traffic model (I-8)
+def f23_model(nc: pd.DataFrame, data_root: str, fw: FigureWriter, l2_bytes: float = L2_BYTES) -> Finding:
+    from . import model
+    f = Finding("F23", "An analytical traffic model: load sectors exactly, DRAM from the B column slice")
+    if nc.empty:
+        f.skipped = "no ncu CSVs yet (X6)"
+        return f
+    if not data_root or not os.path.isdir(data_root):
+        f.skipped = f"matrix files not found under {data_root!r} (--data)"
+        return f
+    v = model.validate(nc, data_root)
+    v = v.dropna(subset=["meas_sectors"]) if len(v) else v
+    if v.empty:
+        f.skipped = "no profiled calls of our or the authors' kernels with matching matrix files"
+        return f
+    v["legacy"] = v["variant"].str.startswith("legacy")
+    v["dram_over_compulsory"] = v["dram_read_bytes"] / v["compulsory_read_bytes"]
+    v["slice_over_l2"] = v["slice_bytes"] / l2_bytes
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(7.0, 2.9))
+    for leg, color, lab in ((False, OURS, "ours"), (True, PAPER, "authors")):
+        s = v[v["legacy"] == leg]
+        a1.scatter(s["pred_sectors"], s["meas_sectors"], s=12, color=color, alpha=0.7, label=lab, edgecolors="none")
+        a2.scatter(s["slice_over_l2"], s["dram_over_compulsory"], s=12, color=color, alpha=0.7, label=lab, edgecolors="none")
+    lim = [v[["pred_sectors", "meas_sectors"]].min().min() * 0.8, v[["pred_sectors", "meas_sectors"]].max().max() * 1.2]
+    a1.plot(lim, lim, color=INK2, lw=1, ls="--")
+    a1.set_xscale("log"); a1.set_yscale("log")
+    a1.set_xlabel("predicted load sectors"); a1.set_ylabel("measured (Nsight Compute)")
+    a1.set_title("(a) L1→L2 sectors", fontsize=9)
+    a2.axvline(1, color=INK2, lw=1, ls="--"); a2.axhline(1, color=INK2, lw=0.8)
+    a2.set_xscale("log")
+    a2.set_xlabel("B column slice (K × 32·CF·VEC floats) ÷ L2"); a2.set_ylabel("DRAM read ÷ compulsory")
+    a2.set_title("(b) DRAM traffic", fontsize=9)
+    a1.legend(fontsize=7)
+    fig.tight_layout()
+    f.files.append(fw.save(fig, "F23_traffic_model", v))
+    err = v["rel_err"].abs()
+    fits = v[v["slice_over_l2"] <= 1]["dram_over_compulsory"]
+    spill = v[v["slice_over_l2"] > 1]["dram_over_compulsory"]
+    fw.macro("modelMaxErrPct", err.max() * 100, "{:.2f}")
+    fw.macro("modelCalls", str(len(v)))
+    f.text = (f"Predicted global-load sectors match Nsight Compute on {len(v)} profiled calls of our and the authors' kernels "
+              f"(median error {err.median() * 100:.2f}%, max {err.max() * 100:.2f}%), from the matrix structure alone. "
+              f"DRAM reads are {stats.geomean(fits):.2f}× the compulsory minimum when the B column slice fits in L2 "
+              f"({len(fits)} calls) and {stats.geomean(spill) if len(spill) else float('nan'):.2f}× when it does not ({len(spill)}): "
+              "the column blocking is an implicit L2 tiling of B, and coarsening (larger CF) widens the slice.")
+    return f
+
+
+# ------------------------------------------------------------------ warp timelines (I-10)
+def f24_timelines(raw_root: str, feats, fw: FigureWriter, max_pairs: int = 3) -> Finding:
+    from matplotlib.collections import LineCollection
+    from . import trace
+    f = Finding("F24", "Warp timelines: where the load imbalance is, and what row swizzle does to it")
+    t = trace.load_all(raw_root)
+    if t.empty:
+        f.skipped = "no .trace files (X16: bench_gpu --trace)"
+        return f
+    pairs = t.pivot_table(index=["matrix", "variant", "N"], columns="sw",
+                          values=["makespan_us", "tail_share", "longest_warp_share", "longest_row"])
+    pairs = pairs.dropna()
+    if pairs.empty:
+        f.skipped = "no unsorted/swizzled trace pairs"
+        return f
+    s = pairs.reset_index()
+    s.columns = ["_".join(str(x) for x in c if str(x) != "").replace("_share_", "_").replace("_us_", "_") for c in s.columns]
+    s = s.rename(columns={"makespan_0": "makespan_sw0", "makespan_1": "makespan_sw1", "tail_0": "tail_sw0",
+                          "tail_1": "tail_sw1", "longest_warp_0": "longest_warp_sw0", "longest_warp_1": "longest_warp_sw1",
+                          "longest_row_0": "longest_row"}).drop(columns=["longest_row_1"], errors="ignore")
+    s["cov"] = s["matrix"].map(feats["cov"]) if "cov" in feats else np.nan
+    s["swizzle_speedup"] = s["makespan_sw0"] / s["makespan_sw1"]
+    s = s.sort_values("cov")
+    show = pd.concat([s.head(1), s.tail(max_pairs - 1)]).drop_duplicates(["matrix"]).head(max_pairs)
+    fig, axes = plt.subplots(len(show), 2, figsize=(7.0, 1.9 * len(show)), squeeze=False, sharey="row")
+    cmap = plt.get_cmap(SEQ)
+    for i, r in enumerate(show.itertuples()):
+        paths = t[(t["matrix"] == r.matrix) & (t["variant"] == r.variant) & (t["N"] == r.N)].set_index("sw")["path"]
+        spans = [trace.read(paths[sw])[1] for sw in (0, 1)]
+        tmax = max(int(x["t1"].max()) - int(x["t0"].min()) for x in spans)  # same axis for both panels
+        lmax = max(int(x["len"].max()) for x in spans) + 1
+        for j, rec in enumerate(spans):
+            ax = axes[i][j]
+            t0 = int(rec["t0"].min())  # each launch from its own start
+            slot = pd.Series(np.arange(len(rec))).groupby(rec["sm"]).cumcount().values % 48
+            y = rec["sm"] + (slot + 0.5) / 48.0  # mid-slot: a warp at slot 0 of SM 0 must not sit on the axis
+            segs = np.stack([np.column_stack([(rec["t0"] - t0) / 1e3, y]), np.column_stack([(rec["t1"] - t0) / 1e3, y])], axis=1)
+            col = cmap(0.25 + 0.75 * np.log1p(rec["len"]) / np.log1p(lmax))
+            ax.add_collection(LineCollection(segs, colors=col, linewidths=0.6))
+            k = int(np.argmax(rec["t1"] - rec["t0"]))  # mark the longest warp: it bounds the kernel
+            ax.plot([(int(rec["t0"][k]) - t0) / 1e3, (int(rec["t1"][k]) - t0) / 1e3], [y[k], y[k]], color=PAPER, lw=1.6)
+            ax.set_xlim(0, tmax / 1e3 * 1.02)
+            ax.set_ylim(0, rec["sm"].max() + 1)
+            ax.grid(False)
+            ax.set_title(f"{r.matrix} (CoV {r.cov:.1f}), {'swizzled' if j else 'rows in order'}", fontsize=8)
+            if j == 0:
+                ax.set_ylabel("SM")
+            if i == len(show) - 1:
+                ax.set_xlabel("time (µs)")
+    fig.tight_layout(rect=(0, 0.04, 1, 1))
+    fig.text(0.5, 0.005, "one line per warp (column block 0); darker blue = longer row; orange = the longest warp",
+             ha="center", fontsize=7, color=INK2)
+    f.files.append(fw.save(fig, "F24_warp_timelines", s))
+    big = s[s["makespan_sw0"] >= 100]  # microsecond kernels are dominated by launch and ramp-up, not imbalance
+    worst = (big if len(big) else s).sort_values("tail_sw0").iloc[-1]
+    fw.macro("traceWorstTail", worst["tail_sw0"] * 100, "{:.0f}")
+    fw.macro("traceSwizzleGain", worst["swizzle_speedup"])
+    txt = (f"{len(s)} traced kernels. In the most imbalanced one of at least 100 µs ({worst['matrix']}, "
+           f"{worst['makespan_sw0'] / 1e3:.2f} ms), {worst['tail_sw0'] * 100:.0f}% of the kernel is a tail after half the SMs have "
+           f"finished; row swizzle leaves {worst['tail_sw1'] * 100:.0f}% and runs {worst['swizzle_speedup']:.2f}× as fast.")
+    if worst["longest_warp_sw1"] > 0.5:
+        fw.macro("traceLongestRow", str(int(worst["longest_row"])))
+        fw.macro("traceLongestShare", worst["longest_warp_sw1"] * 100, "{:.0f}")
+        txt += (f" Its longest row ({int(worst['longest_row'])} nonzeros) is one warp's work and alone takes "
+                f"{worst['longest_warp_sw1'] * 100:.0f}% of the swizzled kernel: no row order fixes that, only splitting long rows.")
+    f.text = txt + (f" Median tail: {s['tail_sw0'].median() * 100:.0f}% unsorted, {s['tail_sw1'].median() * 100:.0f}% swizzled.")
+    return f
+
+
+# ------------------------------------------------------------------ locality (I-9, X14)
+ORDERS = ["original", "random", "degree", "rcm"]
+
+
+def f25_locality(df_dev: pd.DataFrame, feats, fw: FigureWriter) -> Finding:
+    f = Finding("F25", "H5: does vertex order matter on a big-L2 GPU?")
+    loc = df_dev[df_dev["matrix"].astype(str).str.contains("@", regex=False)]
+    if loc.empty:
+        f.skipped = "no relabeled matrices measured (X14)"
+        return f
+    bases = sorted({m.split("@")[0] for m in loc["matrix"]})
+    d = df_dev[df_dev["matrix"].astype(str).str.split("@").str[0].isin(bases)]
+    t = derive.gpu_table(d)
+    if t.empty or "t_tuned" not in t:
+        f.skipped = "no tuned rows for the relabeled matrices"
+        return f
+    t["base"] = t["matrix"].str.split("@").str[0]
+    t["order"] = t["matrix"].map(lambda m: m.split("@")[1] if "@" in m else "original")
+    n = 512 if (t["N"] == 512).any() else int(t["N"].max())
+    t = t[t["N"] == n]
+    piv = t.pivot_table(index="base", columns="order", values=["t_tuned", "t_cusparse_best"])
+    rows = []
+    for o in ORDERS[1:]:
+        for impl in ("t_tuned", "t_cusparse_best"):
+            if (impl, o) in piv and (impl, "original") in piv:
+                sp = (piv[(impl, "original")] / piv[(impl, o)]).dropna()
+                for b, v in sp.items():
+                    rows.append({"base": b, "order": o, "impl": "ours, tuned" if impl == "t_tuned" else "best cuSPARSE", "speedup": v})
+    r = pd.DataFrame(rows)
+    if r.empty:
+        f.skipped = "no matrix measured in both original and relabeled order"
+        return f
+    if "reuse32" in feats:
+        r["d_reuse32"] = [feats["reuse32"].get(f"{b}@{o}", np.nan) - feats["reuse32"].get(b, np.nan) for b, o in zip(r["base"], r["order"])]
+    fig, ax = plt.subplots(figsize=(4.2, 2.9))
+    xs = {o: k for k, o in enumerate(ORDERS[1:])}
+    for (impl, color, dx) in (("ours, tuned", OURS, -0.12), ("best cuSPARSE", CUSPARSE, 0.12)):
+        s = r[r["impl"] == impl]
+        if s.empty:
+            continue
+        ax.scatter([xs[o] + dx for o in s["order"]], s["speedup"], s=10, color=color, alpha=0.45, edgecolors="none")
+        gm = s.groupby("order")["speedup"].apply(stats.geomean)
+        ax.scatter([xs[o] + dx for o in gm.index], gm.values, s=46, marker="D", color=color, label=f"{impl} (geomean)", edgecolors="white", linewidths=1)
+    ax.axhline(1, color=INK2, lw=1, ls="--")
+    ax.set_yscale("log")
+    ax.set_xticks(range(len(xs)))
+    ax.set_xticklabels(["random", "degree-sorted", "RCM"])
+    ax.set_ylabel(f"speedup vs original order (N = {n})")
+    ax.legend(fontsize=7)
+    f.files.append(fw.save(fig, "F25_locality", r))
+    gm = r.groupby(["impl", "order"])["speedup"].apply(stats.geomean)
+    parts = [f"{o}: ours {gm.get(('ours, tuned', o), np.nan):.2f}×, cuSPARSE {gm.get(('best cuSPARSE', o), np.nan):.2f}×" for o in ORDERS[1:]]
+    for o in ORDERS[1:]:
+        fw.macro("locality" + o.title() + "Ours", gm.get(("ours, tuned", o), np.nan))
+    txt = f"{len(bases)} graphs, geomean speedup over the original numbering at N = {n} — " + "; ".join(parts) + "."
+    if "d_reuse32" in r:
+        rho, p, k = stats.spearman(r[r["impl"] == "ours, tuned"]["d_reuse32"], r[r["impl"] == "ours, tuned"]["speedup"])
+        txt += f" Speedup vs change in 32-row B reuse: Spearman ρ = {rho:.2f} (n = {k})."
+    f.text = txt
+    return f
+
+
+# ------------------------------------------------------------------ cross-generation (X13)
+GENERATIONS = [  # name substring, label, architecture, L2 MB (datasheets)
+    ("P4000", "P4000", "Pascal", 2), ("2080", "2080 SUPER", "Turing", 4), ("A4000", "A4000", "Ampere", 4),
+    ("4060", "4060 Ti", "Ada", 32), ("5060", "5060 Ti", "Blackwell", 32)]
+
+
+def f21_crossgen(df_all: pd.DataFrame, fw: FigureWriter, n: int = 512) -> Finding:
+    f = Finding("F21", f"Across five GPU generations: do the paper's claims hold? (N = {n})")
+    if "device" not in df_all:
+        f.skipped = "no device column"
+        return f
+    g = df_all[(df_all["backend"] == "gpu") & df_all["valid"]]
+    tabs = {}
+    for sub, label, arch, l2 in GENERATIONS:
+        d = g[g["device"].astype(str).str.contains(sub, regex=False)]
+        if d.empty:
+            continue
+        t = derive.gpu_table(d)
+        if not t.empty:
+            tabs[label] = (arch, l2, t[t["N"] == n])
+    if len(tabs) < 2:
+        f.skipped = "needs rows from at least two GPU models (X13)"
+        return f
+    common = set.intersection(*(set(t["matrix"]) for _, _, t in tabs.values()))
+    if not common:
+        f.skipped = "no matrix measured on every GPU"
+        return f
+    rows = []
+    for label, (arch, l2, t) in tabs.items():
+        t = t[t["matrix"].isin(common)]
+        r = {"gpu": label, "arch": arch, "l2_mb": l2, "matrices": len(t)}
+        for col, key in (("sp_legacy2_vs_cusparse", "authors_cf2_vs_cusparse"), ("sp_tuned_vs_cusparse", "tuned_vs_cusparse"),
+                         ("sp_legacy_crc_vs_naive", "authors_crc_vs_naive"), ("sp_tuned_vs_legacy2", "tuned_vs_authors")):
+            v = t[col].dropna() if col in t else pd.Series(dtype=float)
+            g_, lo, hi = stats.geomean_ci(v) if len(v) >= 3 else (stats.geomean(v) if len(v) else np.nan, np.nan, np.nan)
+            r[key], r[key + "_lo"], r[key + "_hi"] = g_, lo, hi
+        if "tuned_cf" in t:
+            r["share_best_cf1"] = float((t["tuned_cf"] == 1).mean()) if len(t) else np.nan
+        rows.append(r)
+    d = pd.DataFrame(rows)
+    fig, ax = plt.subplots(figsize=(4.4, 2.8))
+    x = np.arange(len(d))
+    w = 0.38
+    for k, (col, color, lab) in enumerate((("authors_cf2_vs_cusparse", PAPER, "authors' CF 2"), ("tuned_vs_cusparse", OURS, "ours, tuned"))):
+        vals = d[col].values
+        ax.bar(x + (k - 0.5) * w, vals, width=w - 0.04, color=color, label=lab)
+    ax.axhline(1, color=INK2, lw=1, ls="--")
+    ax.set_xticks(x)
+    ax.set_xticklabels([f"{a}\n{b}, {c} MB L2" for a, b, c in zip(d["gpu"], d["arch"], d["l2_mb"])], fontsize=6.5)
+    ax.set_ylabel("speedup vs best cuSPARSE")
+    ax.legend(fontsize=7)
+    f.files.append(fw.save(fig, "F21_cross_generation", d))
+    f.files.append(fw.table(d, "T7_cross_generation", caption=f"Geomean speedups by GPU generation, N = {n}, {len(common)} matrices"))
+    for r in d.itertuples():
+        tag = "".join(ch for ch in r.gpu.title() if ch.isalpha())
+        fw.macro("xgenAuthors" + tag, r.authors_cf2_vs_cusparse)
+        fw.macro("xgenTuned" + tag, r.tuned_vs_cusparse)
+    parts = [f"{r.gpu}: authors' CF 2 {r.authors_cf2_vs_cusparse:.2f}×, tuned {r.tuned_vs_cusparse:.2f}×" for r in d.itertuples()]
+    f.text = (f"Geomean speedup over the best cuSPARSE algorithm on the {len(common)} matrices every GPU ran — " + "; ".join(parts)
+              + ". The paper reported 1.37–1.43× for its CF 2 kernel on Pascal/Turing (against the older csrmm2).")
     return f
 
 
@@ -722,6 +1051,8 @@ def f3_best_cf(gt: pd.DataFrame, fw: FigureWriter) -> Finding:
     ax.set_title("matrices whose best config uses each CF")
     f.files.append(fw.save(fig, "F3_best_cf_counts", tab.reset_index()))
     total = tab.sum()
+    if total.sum() > 0:
+        fw.macro("shareBestCFOne", 100.0 * total.get(1, 0) / total.sum(), "{:.0f}")
     f.text = "Best CF across all (matrix, N): " + ", ".join(f"CF {int(c)} ×{int(v)}" for c, v in total.items()) + "."
     return f
 
@@ -736,11 +1067,11 @@ def f13_selector(df: pd.DataFrame, feats, fw: FigureWriter, raw_root: str = "") 
     ev = S.evaluate(ds, df)
     h = ev["held"]
     fig, ax = plt.subplots(figsize=(3.8, 2.9))
-    for k, color, lab in (("selector", OURS, "learned selector"), ("paper", PAPER, "paper default"),
-                          ("fixed", EXTRA, f"best fixed {ev['fixed']}"), ("cusparse_best", CUSPARSE, "best cuSPARSE")):
-        v = np.sort(h[f"q_{k}"].dropna().values)
+    for k, color, ls, lab in (("selector", OURS, "-", "learned tree"), ("knn", EXTRA, "-", f"{S.KNN_K}-nearest neighbours"),
+                              ("model", INK2, "--", "traffic-model rule"), ("paper", PAPER, "-", "paper default")):
+        v = np.sort(h[f"q_{k}"].dropna().values) if f"q_{k}" in h else []
         if len(v):
-            ax.step(v, np.arange(1, len(v) + 1) / len(v), where="post", color=color, lw=1.6,
+            ax.step(v, np.arange(1, len(v) + 1) / len(v), where="post", color=color, ls=ls, lw=1.6,
                     label=f"{lab} ({stats.geomean(v):.2f})")
     ax.axvline(ev["ceiling_test"], color=INK2, ls="--", lw=1)
     ax.text(ev["ceiling_test"], 0.02, " portfolio ceiling", fontsize=7, color=INK2, rotation=90, va="bottom")
@@ -770,10 +1101,25 @@ def f13_selector(df: pd.DataFrame, feats, fw: FigureWriter, raw_root: str = "") 
                 "held-out: the deployed tree never saw these matrices")
         online = (f" Measured in the kernel launcher (X10, {len(sel)} runs): {stats.geomean([x for x in q if np.isfinite(x)]):.3f} "
                   f"of the X2 oracle ({kind}" + ("; re-run X10 with train_selector.py --model train for a held-out number)." if "in-sample" in kind else ")."))
+    cost = ""
+    if len(sel) and "preprocess_ms" in sel and sel["preprocess_ms"].notna().any():
+        c = sel["preprocess_ms"].dropna()
+        ratio = (sel["preprocess_ms"] / sel["time_ms_med"]).dropna()
+        fw.macro("selectorCostMs", c.median(), "{:.3f}")
+        cost = (f" Choosing costs {c.median():.3f} ms on the host (features + tree, median; {ratio.median():.2f}× one SpMM call), "
+                "paid once per graph.")
+    for k in ("knn", "model", "fixed"):
+        if f"q_{k}" in h:
+            fw.macro(k + "HeldOut", stats.geomean(h[f"q_{k}"].dropna()), "{:.3f}")
+    fw.macro("selectorHeldOut", stats.geomean(h["q_selector"]), "{:.3f}")
+    fw.macro("paperDefaultHeldOut", stats.geomean(h["q_paper"]), "{:.3f}")
+    fw.macro("portfolioCeiling", ev["ceiling_test"], "{:.3f}")
+    fw.macro("selectorLomo", stats.geomean(ev["lomo"]["q_selector"]), "{:.3f}")
     f.text = (f"Held-out ({len(ev['test'])} matrices, {len(h)} samples), geomean t_best ÷ t_chosen: selector {stats.geomean(h['q_selector']):.3f}, "
+              f"{S.KNN_K}-NN {stats.geomean(h['q_knn'].dropna()):.3f}, traffic-model rule {stats.geomean(h['q_model'].dropna()):.3f}, "
               f"paper default {stats.geomean(h['q_paper']):.3f}, best fixed {stats.geomean(h['q_fixed']):.3f}, perfect choice within the "
               f"{len(ev['portfolio'])}-config portfolio {ev['ceiling_test']:.3f}. Leave-one-matrix-out: {stats.geomean(ev['lomo']['q_selector']):.3f}. "
-              f"Depth {ev['depth']} chosen by CV on training matrices.{online}")
+              f"Depth {ev['depth']} chosen by CV on training matrices.{online}{cost}")
     return f
 
 
@@ -794,6 +1140,9 @@ def t5_gcn(tg: pd.DataFrame, fw: FigureWriter) -> Finding:
     out = out.reset_index()
     f.files.append(fw.table(out, "T5_gcn", caption="GCN epoch and aggregation times", fmt="{:.3g}"))
     best = out.loc[out["epoch_speedup_vs_torch"].idxmax()]
+    fw.macro("gcnEpochSpeedup", stats.geomean(out["epoch_speedup_vs_torch"]))
+    fw.macro("gcnEpochSpeedupMax", best["epoch_speedup_vs_torch"], "{:.1f}")
+    fw.macro("gcnAggSpeedup", stats.geomean(out["agg_speedup_vs_torch"]))
     f.text = (f"Training epoch vs torch.sparse (cuSPARSE, incl. its backward): geomean {stats.geomean(out['epoch_speedup_vs_torch']):.2f}× faster "
               f"(max {best['epoch_speedup_vs_torch']:.2f}× on {best['graph']}, hidden {int(best['hidden'])}); aggregation alone "
               f"{stats.geomean(out['agg_speedup_vs_torch']):.2f}×; selector vs paper config on aggregation {stats.geomean(out['selector_vs_paper_agg']):.2f}× "

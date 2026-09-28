@@ -23,6 +23,7 @@ for a in "$@"; do
   esac
 done
 export MINI DRY
+[ "$DRY" = 1 ] && export DRY_NO_RECORD=1
 source scripts/env_arc.sh >/dev/null 2>&1 || true
 source scripts/campaign.env
 source scripts/campaign_lib.sh
@@ -35,6 +36,13 @@ active() {  # any task of any job id submitted under NAME still queued or runnin
   ids=$(awk -F'\t' -v n="$1" '$1 == n { printf "%s%s", sep, $2; sep = "," }' "$CDIR/jobs.tsv")
   [ -n "$(squeue -h -j "$ids" -o %i 2>/dev/null)" ]
 }
+
+# Nodes whose GPU was unusable in this campaign (scripts/slurm/gpu_check.sh) are excluded from now on.
+ids=$(cut -f2 "$CDIR/jobs.tsv" | sort -u | tr '\n' ' ')
+AUTO_EXCLUDE=$(for id in $ids; do cat logs/*_"${id}"_*.out logs/*_"${id}".out 2>/dev/null || true; done \
+               | sed -n 's/^GPU UNAVAILABLE on \([^:]*\):.*/\1/p' | sort -u | paste -sd, -)
+export AUTO_EXCLUDE
+[ -n "$AUTO_EXCLUDE" ] && echo "excluding nodes with a broken GPU: $AUTO_EXCLUDE"
 
 declare -A redone=()
 names=$(awk -F'\t' '!seen[$1]++ { print $1 }' "$CDIR/jobs.tsv")
