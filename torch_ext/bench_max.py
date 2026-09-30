@@ -6,8 +6,9 @@ nnz x N intermediate; our kernel reduces in registers with the same CRC tiling a
 
   python torch_ext/bench_max.py --out results/raw/X11/maxagg.csv [--graphs cora,pubmed,...] [--widths 16,64,256]
 
-Every (graph, width) is checked against the baseline before timing. Output: one row per
-(graph, width, backend) with median time and peak extra GPU memory.
+Every (graph, width) is checked against the baseline before timing, forward and gradient. Two passes
+are timed: "fwd" (inference) and "fwd+bwd" (one training step's aggregation, gradient to X). Output:
+one row per (graph, width, pass, backend) with median time and peak extra GPU memory.
 """
 from __future__ import annotations
 
@@ -80,35 +81,55 @@ def main() -> int:
         v = torch.as_tensor(A.data, device="cuda", dtype=torch.float32)
         for n in (int(x) for x in a.widths.split(",")):
             X = torch.randn(A.shape[1], n, device="cuda")
+            Xg = X.clone().requires_grad_()
+            dY = torch.randn(A.shape[0], n, device="cuda")
             idx = r[:, None].expand(-1, n)
 
-            def torch_max():
-                return torch.zeros(A.shape[0], n, device="cuda").scatter_reduce(0, idx, v[:, None] * X[c], "amax", include_self=False)
+            def torch_fwd(x=X):
+                return torch.zeros(A.shape[0], n, device="cuda").scatter_reduce(0, idx, v[:, None] * x[c], "amax", include_self=False)
 
-            def ours():
-                return spmm(g, X, "selector", reduce="max")
+            def ours_fwd(x=X):
+                return spmm(g, x, "selector", reduce="max")
 
-            try:
-                ok = torch.allclose(ours(), torch_max(), rtol=1e-6, atol=1e-7)
+            def train(fwd):  # one training step's aggregation: forward, then backward to X
+                def step():
+                    Xg.grad = None
+                    fwd(Xg).backward(dY)
+                return step
+
+            try:  # check forward and gradient against the baseline before timing anything
+                ok = torch.allclose(ours_fwd(), torch_fwd(), rtol=1e-6, atol=1e-7)
+                train(ours_fwd)()
+                g_ours = Xg.grad.clone()
+                train(torch_fwd)()
+                ok = ok and torch.allclose(g_ours, Xg.grad, rtol=1e-5, atol=1e-6)
+                del g_ours
             except torch.cuda.OutOfMemoryError:
                 print(f"{name} N={n}: baseline out of memory (nnz x N intermediate), timing ours only")
                 ok = None
-                torch.cuda.empty_cache()
+            Xg.grad = None
+            torch.cuda.empty_cache()
             if ok is False:
                 bad += 1
                 print(f"{name} N={n}: MISMATCH, not timed")
                 continue
-            for backend, fn in (("ours_max", ours), ("torch_scatter_amax", torch_max)):
+            for pas, backend, fn in (("fwd", "ours_max", ours_fwd), ("fwd", "torch_scatter_amax", torch_fwd),
+                                     ("fwd+bwd", "ours_max", train(ours_fwd)), ("fwd+bwd", "torch_scatter_amax", train(torch_fwd))):
+                t, peak, status = float("nan"), float("nan"), "ok"
                 if backend == "torch_scatter_amax" and ok is None:
-                    t, peak, status = float("nan"), float("nan"), "oom"
+                    status = "oom"
                 else:
-                    t, peak = timed(fn)
-                    status = "ok"
+                    try:
+                        t, peak = timed(fn)
+                    except torch.cuda.OutOfMemoryError:
+                        status = "oom"
+                        torch.cuda.empty_cache()
                 rows.append({"ts": dt.datetime.now().isoformat(timespec="seconds"), "host": socket.gethostname(),
                              "device": torch.cuda.get_device_name(), "exp_id": a.exp, "git_commit": commit,
                              "torch": torch.__version__, "graph": name, "nodes": A.shape[0], "nnz": A.nnz, "N": n,
-                             "backend": backend, "status": status, "ms_med": t, "peak_extra_mb": peak})
-                print(f"{name:14s} N={n:4d} {backend:20s} {t:9.3f} ms  +{peak:8.1f} MB")
+                             "pass": pas, "backend": backend, "status": status, "ms_med": t, "peak_extra_mb": peak})
+                print(f"{name:14s} N={n:4d} {pas:8s} {backend:20s} {t:9.3f} ms  +{peak:8.1f} MB")
+            Xg.grad = None
             torch.cuda.empty_cache()
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     pd.DataFrame(rows).to_csv(a.out, index=False)

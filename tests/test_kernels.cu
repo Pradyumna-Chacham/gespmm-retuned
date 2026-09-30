@@ -228,6 +228,45 @@ int main() {
           ++launches;
         }
       }
+      {  // max-aggregation backward (I-16): gradient to the edge holding each maximum, vs a host reference
+        KernelConfig mc{true, 1, 4, 1, true, false};
+        mc.max = true;
+        const std::vector<float> dC = make_dense(size_t(A.M), size_t(N), 777);
+        float *d_dC, *d_dB;
+        CUDA_REQUIRE(cudaMalloc(&d_dC, std::max<size_t>(1, dC.size()) * sizeof(float)));
+        CUDA_REQUIRE(cudaMalloc(&d_dB, std::max<size_t>(1, B.size()) * sizeof(float)));
+        CUDA_REQUIRE(cudaMemcpy(d_dC, dC.data(), dC.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_REQUIRE(cudaMemset(d_dB, 0, B.size() * sizeof(float)));
+        CHECK(launch_gespmm(mc, A.M, N, d_rowptr, d_colind, d_val, d_B, d_C) == cudaSuccess);
+        CHECK(launch_max_backward(A.M, N, d_rowptr, d_colind, d_val, d_B, d_C, d_dC, d_dB) == cudaSuccess);
+        CUDA_REQUIRE(cudaDeviceSynchronize());
+        std::vector<float> dB(B.size()), dB_ref(B.size(), 0.0f);
+        CUDA_REQUIRE(cudaMemcpy(C.data(), d_C, C.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_REQUIRE(cudaMemcpy(dB.data(), d_dB, dB.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        long long unmatched = 0;  // a non-empty row whose maximum matches no edge's product exactly
+        for (int i = 0; i < A.M; ++i)
+          for (int j = 0; j < N && A.row_len(i) > 0; ++j) {
+            const float target = C[size_t(i) * N + j];
+            int hit = -1;
+            for (int p = A.rowptr[i]; p < A.rowptr[i + 1] && hit < 0; ++p)
+              if (A.val[p] * B[size_t(A.colind[p]) * N + j] == target) hit = p;
+            if (hit < 0) {
+              ++unmatched;
+              continue;
+            }
+            dB_ref[size_t(A.colind[hit]) * N + j] += A.val[hit] * dC[size_t(i) * N + j];
+          }
+        long long bad = 0;  // atomics add in a different order than the host: allow rounding
+        for (size_t k = 0; k < dB.size(); ++k)
+          bad += std::fabs(dB[k] - dB_ref[k]) > 1e-5f * std::fabs(dB_ref[k]) + 1e-6f;
+        CHECK(unmatched == 0 && bad == 0);
+        if (unmatched || bad)
+          std::fprintf(stderr, "  %s N=%d max backward: %lld unmatched maxima, %lld bad gradients\n", cs.name.c_str(), N,
+                       unmatched, bad);
+        ++launches;
+        cudaFree(d_dC);
+        cudaFree(d_dB);
+      }
       if (legacy::legacy_fits(A.M, A.K, N)) {
         for (int m = 0; m < 5; ++m) {
           CUDA_REQUIRE(cudaMemset(d_C, 0xFF, size_t(A.M) * N * sizeof(float)));

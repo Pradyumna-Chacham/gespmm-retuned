@@ -132,13 +132,29 @@ class _SpMM(torch.autograd.Function):
         return ctx.graph.AT.mm(dY.contiguous(), ctx.config), None, None  # dX = A^T dY
 
 
+class _SpMMMax(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, X, graph, config):
+        X = X.contiguous()
+        Y = graph.A.mm(X, config, "max")
+        ctx.graph = graph
+        ctx.save_for_backward(X, Y)
+        return Y
+
+    @staticmethod
+    def backward(ctx, dY):
+        X, Y = ctx.saved_tensors
+        A = ctx.graph.A  # dX[k, j] = a_ik dY[i, j] for the edge (i, k) that holds row i's maximum in column j
+        return ext().spmm_max_backward(A.rowptr, A.colind, A.val, X, Y, dY.contiguous()), None, None
+
+
 def spmm(graph: Graph, X: torch.Tensor, config="selector", reduce: str = "sum") -> torch.Tensor:
-    """reduce = "sum" (differentiable) or "max": out[i, j] = max over row i's nonzeros of a_ik * X[k, j],
-    0 for an empty row (GraphSAGE-style max pooling; forward only)."""
+    """reduce = "sum" or "max": out[i, j] = max over row i's nonzeros of a_ik * X[k, j], 0 for an empty
+    row (GraphSAGE-style max pooling). Both are differentiable w.r.t. X. For max, the gradient of each
+    output goes to the one edge that produced it (the first, if several tie), as in PyG's scatter_max;
+    PyTorch's scatter_reduce(amax) instead splits it evenly among ties."""
     if reduce == "max":
-        if X.requires_grad and torch.is_grad_enabled():
-            raise NotImplementedError("reduce='max' is forward-only (no argmax is kept for a backward pass)")
-        return graph.A.mm(X, config, "max")
+        return _SpMMMax.apply(X, graph, config)
     if reduce != "sum":
         raise ValueError(f"reduce must be 'sum' or 'max', not {reduce!r}")
     return _SpMM.apply(X, graph, config)

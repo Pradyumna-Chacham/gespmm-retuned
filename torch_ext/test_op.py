@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Correctness of the PyTorch op against torch's own sparse matmul (cuSPARSE):
-forward and backward, selector / paper / explicit configs, awkward N, empty rows, a real graph.
+forward and backward, selector / paper / explicit configs, awkward N, empty rows, a real graph;
+max aggregation against gather + scatter_reduce(amax), forward and backward.
 Run on a GPU node:  python torch_ext/test_op.py [--data ~/gespmm-data]"""
 from __future__ import annotations
 
@@ -36,14 +37,19 @@ def check(name, A: sp.csr_matrix, Ns, configs):
         want = torch.sparse.mm(ref, X)
         dY = torch.randn_like(want)
         (gx_ref,) = torch.autograd.grad(want, X, dY)
-        with torch.no_grad():  # max aggregation vs gather + scatter_reduce(amax)
-            rows = torch.repeat_interleave(torch.arange(A.shape[0], device="cuda"), torch.as_tensor(np.diff(A.indptr), device="cuda"))
-            cols = torch.as_tensor(A.indices, device="cuda", dtype=torch.long)
-            vals = torch.as_tensor(A.data, device="cuda", dtype=torch.float32)
-            msg = vals[:, None] * X.detach()[cols]
-            want_max = torch.zeros(A.shape[0], N, device="cuda").scatter_reduce(0, rows[:, None].expand(-1, N), msg, "amax", include_self=False)
-            for cfg in ("selector", "paper", (1, 4, 4)):
-                close(spmm(g, X.detach(), cfg, reduce="max"), want_max, f"N={N} {cfg} max aggregation", rtol=1e-6, atol=1e-7)
+        # max aggregation vs gather + scatter_reduce(amax), forward and backward (random X: no ties, so
+        # "first maximum gets the gradient" and PyTorch's "split among ties" agree)
+        rows = torch.repeat_interleave(torch.arange(A.shape[0], device="cuda"), torch.as_tensor(np.diff(A.indptr), device="cuda"))
+        cols = torch.as_tensor(A.indices, device="cuda", dtype=torch.long)
+        vals = torch.as_tensor(A.data, device="cuda", dtype=torch.float32)
+        want_max = torch.zeros(A.shape[0], N, device="cuda").scatter_reduce(
+            0, rows[:, None].expand(-1, N), vals[:, None] * X[cols], "amax", include_self=False)
+        (gx_max_ref,) = torch.autograd.grad(want_max, X, dY)
+        for cfg in ("selector", "paper", (1, 4, 4)):
+            got = spmm(g, X, cfg, reduce="max")
+            (gx,) = torch.autograd.grad(got, X, dY)
+            close(got, want_max.detach(), f"N={N} {cfg} max aggregation", rtol=1e-6, atol=1e-7)
+            close(gx, gx_max_ref, f"N={N} {cfg} max aggregation backward")
         for cfg in configs:
             got = spmm(g, X, cfg)
             (gx,) = torch.autograd.grad(got, X, dY)

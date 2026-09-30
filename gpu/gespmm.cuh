@@ -278,6 +278,31 @@ __global__ void reduce_chunks(int n_long, int N, const int* __restrict__ long_ro
   C[size_t(long_rows[j]) * N + col] = s;
 }
 
+// Backward of max aggregation (I-16): dB[k, j] += a_ik * dC[i, j] for the edge (i, k) that produced
+// C[i, j]. The forward keeps no argmax; this kernel recovers it by walking the row again and taking
+// the first nonzero whose product equals C[i, j] bit for bit (the forward computes the same float
+// product and fmaxf returns one of its inputs, so exactly one match is the one it kept, or the first
+// of several equal ones). Empty rows (C = 0 by convention) get no gradient. One warp covers one row
+// and 32 consecutive columns, so reads of B, C and dC are coalesced. dB must be zeroed first; the
+// scatter uses atomicAdd, so the order of the additions into one dB element varies between runs.
+__global__ void max_backward(int M, int N, const int* __restrict__ rowptr, const int* __restrict__ colind,
+                             const float* __restrict__ val, const float* __restrict__ B, const float* __restrict__ C,
+                             const float* __restrict__ dC, float* __restrict__ dB) {
+  const int row = blockIdx.x * blockDim.y + threadIdx.y;
+  const int j = blockIdx.y * 32 + threadIdx.x;
+  if (row >= M || j >= N) return;
+  const float target = C[size_t(row) * N + j];
+  const int lo = rowptr[row], hi = rowptr[row + 1];
+  for (int p = lo; p < hi; ++p) {
+    const float a = val[p];
+    const int k = colind[p];
+    if (a * B[size_t(k) * N + j] == target) {
+      atomicAdd(dB + size_t(k) * N + j, a * dC[size_t(row) * N + j]);
+      return;
+    }
+  }
+}
+
 __global__ void row_lengths(int M, const int* __restrict__ rowptr, int* __restrict__ len, int* __restrict__ ids) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < M) {
@@ -522,6 +547,18 @@ inline cudaError_t launch_gespmm(const KernelConfig& cfg, int M, int N, const in
         M, N, rowptr, colind, val, B, C, cfg.swizzle ? perm : nullptr);
   else
     kernels::pick_naive(cfg.cf)<<<grid, block, 0, stream>>>(M, N, rowptr, colind, val, B, C);
+  return cudaGetLastError();
+}
+
+// Gradient of C = max-aggregate(A, B) with respect to B (I-16), given C from the forward and dC.
+// dB must be zero-initialised (the kernel accumulates into it).
+inline cudaError_t launch_max_backward(int M, int N, const int* rowptr, const int* colind, const float* val,
+                                       const float* B, const float* C, const float* dC, float* dB,
+                                       cudaStream_t stream = 0) {
+  if (M == 0 || N == 0) return cudaSuccess;
+  constexpr int kRows = 8;  // warps (rows) per block
+  kernels::max_backward<<<dim3((M + kRows - 1) / kRows, (N + 31) / 32), dim3(32, kRows), 0, stream>>>(
+      M, N, rowptr, colind, val, B, C, dC, dB);
   return cudaGetLastError();
 }
 

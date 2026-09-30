@@ -1281,7 +1281,10 @@ def f29_maxagg(mx: pd.DataFrame, fw: FigureWriter) -> Finding:
     if mx.empty:
         f.skipped = "no maxagg results (X11)"
         return f
-    p = mx.pivot_table(index=["graph", "N"], columns="backend", values=["ms_med", "peak_extra_mb"])
+    mx = mx.assign(**{"pass": mx["pass"].fillna("fwd")}) if "pass" in mx else mx.assign(**{"pass": "fwd"})
+    tr = mx[mx["pass"] == "fwd+bwd"].pivot_table(index=["graph", "N"], columns="backend", values="ms_med")
+    tr = (tr["torch_scatter_amax"] / tr["ours_max"]).dropna() if {"ours_max", "torch_scatter_amax"} <= set(tr.columns) else pd.Series(dtype=float)
+    p = mx[mx["pass"] == "fwd"].pivot_table(index=["graph", "N"], columns="backend", values=["ms_med", "peak_extra_mb"])
     if ("ms_med", "ours_max") not in p or ("ms_med", "torch_scatter_amax") not in p:
         f.skipped = "maxagg results lack a backend"
         return f
@@ -1325,6 +1328,10 @@ def f29_maxagg(mx: pd.DataFrame, fw: FigureWriter) -> Finding:
               f"so its extra memory is only the output (geomean {mem:.0f}× less)"
               + (f"; the baseline ran out of memory on {len(oom)} (graph, N)" if len(oom) else "")
               + ". cuSPARSE has no max-SpMM, so this is the baseline a GNN library would use.")
+    if len(tr):
+        fw.macro("maxAggTrainSpeedup", stats.geomean(tr))
+        f.text += (f" A training step (forward + backward to X) is {stats.geomean(tr):.2f}× faster (geomean over {len(tr)}): our "
+                   "backward re-finds each maximum's edge instead of storing per-edge messages.")
     return f
 
 
