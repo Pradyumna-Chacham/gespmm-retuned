@@ -71,31 +71,45 @@ def checked(check, name: str, n: int, what: str) -> bool | None:
 
 
 def grads_agree(g, Xg, dY, ours_step, torch_step, v, c, r, X, name: str, n: int) -> bool:
-    """Our dX vs autograd through scatter_reduce(amax). Each dX[k, j] sums a_ik dY[i, j] over the rows
-    whose maximum edge is (i, k), in an order that differs between our atomics and PyTorch, so the
-    tolerance scales with the sum of the terms' magnitudes, bounded by (|A|^T |dY|)[k, j]."""
+    """Our dX vs autograd through scatter_reduce(amax), then (only if those differ) vs an exact reference
+    with our tie rule. Each dX[k, j] sums a_ik dY[i, j] over the rows whose maximum edge is (i, k), in
+    an order that differs between our atomics and PyTorch, so the tolerance scales with the sum of the
+    terms' magnitudes, bounded by (|A|^T |dY|)[k, j]. Where a row's maximum is shared by several edges
+    PyTorch splits the gradient among them and we give it all to the first; with tens of millions of
+    random products a few exact ties happen by chance. So the verdict is the comparison with the
+    same-rule reference; the PyTorch comparison is reported."""
     ours_step()
     mine = Xg.grad.clone()
     torch_step()
     ref = Xg.grad
     Xg.grad = None
-    at = torch.sparse_csr_tensor(g.AT.rowptr, g.AT.colind, g.AT.val.abs(), (g.AT.M, g.AT.K), check_invariants=False)
+    at = torch.sparse_csr_tensor(g.AT.rowptr, g.AT.colind, g.AT.val.abs(), (g.AT.M, g.AT.K), check_invariants=True)
     scale = torch.sparse.mm(at, dY.abs())
-    diff = (mine - ref).abs()
-    over = diff > 1e-5 * scale + 1e-6
-    if not over.any():
+    tol = 1e-5 * scale + 1e-6
+    off_torch = int(((mine - ref).abs() > tol).sum())
+    del ref
+    if off_torch == 0:
         return True
-    rel = (diff / (scale + 1e-30)).max().item()
-    msg = f"{name} N={n}: gradient: {int(over.sum())} of {over.numel()} entries off, max |diff| {diff.max().item():.3e}, max |diff| / scale {rel:.3e}"
-    try:  # outputs whose maximum is shared by 2+ edges: the two tie rules then legitimately differ
-        with torch.no_grad():
-            out = torch.zeros(g.A.M, n, device="cuda").scatter_reduce(0, r[:, None].expand(-1, n), v[:, None] * X[c], "amax", include_self=False)
-            hits = torch.zeros(g.A.M, n, device="cuda").index_add_(0, r, ((v[:, None] * X[c]) == out[r]).float())
-        msg += f", outputs with tied maxima {int((hits > 1).sum())}"
-    except torch.cuda.OutOfMemoryError:
-        msg += ", tie count skipped (out of memory)"
-    print(msg)
-    return False
+    with torch.no_grad():  # same-rule reference: the first edge (lowest index) whose product equals the maximum
+        M, nnz = g.A.M, v.numel()
+        msg = v[:, None] * X[c]
+        out = torch.zeros(M, n, device="cuda").scatter_reduce(0, r[:, None].expand(-1, n), msg, "amax", include_self=False)
+        eq = msg == out[r]
+        del msg
+        ties = int((torch.zeros(M, n, device="cuda", dtype=torch.int32).index_add_(0, r, eq.int()) > 1).sum())
+        edge = torch.where(eq, torch.arange(nnz, device="cuda", dtype=torch.int32)[:, None], torch.tensor(nnz, device="cuda", dtype=torch.int32))
+        del eq
+        first = torch.full((M, n), nnz, device="cuda", dtype=torch.int32).scatter_reduce(
+            0, r[:, None].expand(-1, n), edge, "amin", include_self=True)
+        del edge
+        i, j = (first < nnz).nonzero(as_tuple=True)  # non-empty rows
+        e = first[i, j].long()
+        same = torch.zeros_like(mine).index_put_((c[e], j), v[e] * dY[i, j], accumulate=True)
+    diff = (mine - same).abs()
+    off_same = int((diff > tol).sum())
+    print(f"{name} N={n}: gradient differs from PyTorch's in {off_torch} entries (outputs with tied maxima: {ties}); "
+          f"vs the first-maximum reference: {off_same} off" + (f", max |diff| / scale {(diff / (scale + 1e-30)).max().item():.2e}" if off_same else ""))
+    return off_same == 0
 
 
 def main() -> int:
