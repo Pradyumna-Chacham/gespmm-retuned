@@ -24,9 +24,13 @@
 // max(M,K) * N > 2^31); raw column indices in the tile; static shared memory; an unchecked fast
 // path for full column blocks.
 #pragma once
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <string>
+#include <vector>
 #include <cub/device/device_radix_sort.cuh>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 namespace gespmm {
@@ -38,14 +42,21 @@ struct KernelConfig {
   int vec = 1;   // 1, 2, 4
   bool ldg = true;
   bool swizzle = false;
+  bool split = false;  // rows longer than kSplitChunk nonzeros are cut across warps (launch_split)
+  int sub = 32;        // lanes per row: 32, or 16 / 8 to pack 2 / 4 rows into a warp at small N (I-13)
+  bool half = false;   // B and C in fp16, accumulation in fp32 (I-18; launch_gespmm_h)
+  bool max = false;    // max aggregation instead of sum (I-16; fp32, no split / sub-warp)
+  int tile = 32;       // nonzeros staged per round: 32, or 64 (I-17; fp32 sum, full warps)
 
   // Columns covered by one block column.
-  int cols_per_block() const { return 32 * cf * vec; }
+  int cols_per_block() const { return sub * cf * vec; }
+  int rows_per_block() const { return crc ? rpb * (32 / sub) : rpb; }
 
   std::string name() const {
     if (!crc) return "naive_cf" + std::to_string(cf) + "_rpb" + std::to_string(rpb);
     return "crc_cf" + std::to_string(cf) + "_rpb" + std::to_string(rpb) + "_v" + std::to_string(vec) +
-           "_ldg" + std::to_string(int(ldg)) + "_sw" + std::to_string(int(swizzle));
+           "_ldg" + std::to_string(int(ldg)) + "_sw" + std::to_string(int(swizzle)) + (split ? "_sp1" : "") +
+           (sub != 32 ? "_sub" + std::to_string(sub) : "") + (half ? "_f16" : "") + (max ? "_max" : "") + (tile != 32 ? "_t" + std::to_string(tile) : "");
   }
 };
 
@@ -74,6 +85,49 @@ __device__ __forceinline__ void store_vec(float* p, const float* acc, float2*) {
 }
 __device__ __forceinline__ void store_vec(float* p, const float* acc, float4*) {
   *reinterpret_cast<float4*>(p) = make_float4(acc[0], acc[1], acc[2], acc[3]);
+}
+
+// Max aggregation (I-16): acc = max(acc, a * b) instead of acc += a * b (fp32 only).
+__device__ __forceinline__ void max_vec(float* acc, float a, float b) { acc[0] = fmaxf(acc[0], a * b); }
+__device__ __forceinline__ void max_vec(float* acc, float a, float2 b) {
+  acc[0] = fmaxf(acc[0], a * b.x); acc[1] = fmaxf(acc[1], a * b.y);
+}
+__device__ __forceinline__ void max_vec(float* acc, float a, float4 b) {
+  acc[0] = fmaxf(acc[0], a * b.x); acc[1] = fmaxf(acc[1], a * b.y);
+  acc[2] = fmaxf(acc[2], a * b.z); acc[3] = fmaxf(acc[3], a * b.w);
+}
+
+// Half-precision features (I-18): B and C in fp16, A's values and the accumulation in fp32.
+struct alignas(8) Half4 {
+  __half2 lo, hi;
+};
+template <typename T, int VEC> struct VecTT { using type = typename VecT<VEC>::type; };  // float
+template <> struct VecTT<__half, 1> { using type = __half; };
+template <> struct VecTT<__half, 2> { using type = __half2; };
+template <> struct VecTT<__half, 4> { using type = Half4; };
+
+template <bool LDG>
+__device__ __forceinline__ Half4 load(const Half4* p) {  // 8-byte load, then reinterpret
+  const uint2 u = LDG ? __ldg(reinterpret_cast<const uint2*>(p)) : __ldca(reinterpret_cast<const uint2*>(p));
+  Half4 h;
+  memcpy(&h, &u, sizeof h);
+  return h;
+}
+__device__ __forceinline__ void fma_vec(float* acc, float a, __half b) { acc[0] += a * __half2float(b); }
+__device__ __forceinline__ void fma_vec(float* acc, float a, __half2 b) {
+  const float2 f = __half22float2(b);
+  acc[0] += a * f.x; acc[1] += a * f.y;
+}
+__device__ __forceinline__ void fma_vec(float* acc, float a, Half4 b) {
+  fma_vec(acc, a, b.lo);
+  fma_vec(acc + 2, a, b.hi);
+}
+__device__ __forceinline__ void store_vec(__half* p, const float* acc, __half*) { *p = __float2half_rn(acc[0]); }
+__device__ __forceinline__ void store_vec(__half* p, const float* acc, __half2*) {
+  *reinterpret_cast<__half2*>(p) = __floats2half2_rn(acc[0], acc[1]);
+}
+__device__ __forceinline__ void store_vec(__half* p, const float* acc, Half4*) {
+  *reinterpret_cast<Half4*>(p) = Half4{__floats2half2_rn(acc[0], acc[1]), __floats2half2_rn(acc[2], acc[3])};
 }
 
 // ---------------------------------------------------------------- Algorithm 1
@@ -126,65 +180,102 @@ __device__ __forceinline__ int sm_id() {
 }
 
 // ---------------------------------------------------------------- Algorithms 2 + 3 (+ knobs)
-template <int CF, int RPB, int VEC, bool LDG, bool TRACE = false>
+// SUB = lanes per row (I-13, sub-warp mapping). 32 is GE-SpMM's one row per warp; 16 or 8 put 32/SUB
+// rows in one warp for small N, where a full warp would leave lanes idle. Every SUB-dependent
+// expression below reduces to the original code at SUB = 32.
+// T = element type of B and C: float, or __half for fp16 features (I-18; accumulation stays fp32).
+// MAX: the reduction is max instead of sum (I-16); an empty row gives 0 (PyTorch Geometric's convention).
+// TILE: nonzeros staged per row per round (I-17): 32 (one per lane, GE-SpMM) or 64 (two per lane:
+// half the warp syncs on long rows, twice the shared memory). Full warps only.
+template <int CF, int RPB, int VEC, bool LDG, bool TRACE = false, int SUB = 32, typename T = float, bool MAX = false,
+          int TILE = 32>
 __global__ void __launch_bounds__(32 * RPB)
 crc(int M, int N, const int* __restrict__ rowptr, const int* __restrict__ colind,
-    const float* __restrict__ val, const float* __restrict__ B, float* __restrict__ C,
+    const float* __restrict__ val, const T* __restrict__ B, T* __restrict__ C,
     const int* __restrict__ perm) {
-  using V = typename VecT<VEC>::type;
-  __shared__ int tile_col[RPB * 32];
-  __shared__ float tile_val[RPB * 32];
+  static_assert(SUB == 32 || SUB == 16 || SUB == 8, "SUB must be 32, 16 or 8");
+  static_assert(TILE == 32 || (TILE == 64 && SUB == 32), "TILE 64 needs full warps");
+  constexpr int kPerRow = TILE == 32 ? SUB : TILE;  // tile slots per row
+  using V = typename VecTT<T, VEC>::type;
+  __shared__ int tile_col[RPB * (TILE == 32 ? 32 : TILE)];
+  __shared__ float tile_val[RPB * (TILE == 32 ? 32 : TILE)];
 
-  const int lane = threadIdx.x, warp = threadIdx.y;
-  const int slot = blockIdx.x * RPB + warp;
-  if (slot >= M) return;  // whole warp leaves together; only warp-level sync is used below
+  constexpr int kRowsPerWarp = 32 / SUB;
+  const int lane = threadIdx.x % SUB, sub = threadIdx.x / SUB, warp = threadIdx.y;
+  const unsigned mask = unsigned(((1ull << SUB) - 1ull) << (sub * SUB));  // this row's lanes (all 32 at SUB = 32)
+  const int slot = (blockIdx.x * RPB + warp) * kRowsPerWarp + sub;
+  if (slot >= M) return;  // a row's lanes leave together; only sync over `mask` is used below
   unsigned long long t_start = 0;
   if constexpr (TRACE) t_start = global_ns();
   const int row = perm ? perm[slot] : slot;
-  int* tcol = tile_col + warp * 32;
-  float* tval = tile_val + warp * 32;
+  int* tcol = tile_col + warp * (TILE == 32 ? 32 : TILE) + sub * kPerRow;
+  float* tval = tile_val + warp * (TILE == 32 ? 32 : TILE) + sub * kPerRow;
 
-  constexpr int kColsPerBlock = 32 * CF * VEC;
+  constexpr int kColsPerBlock = SUB * CF * VEC;
   const int col0 = blockIdx.y * kColsPerBlock + lane * VEC;  // first column of this lane's c=0 vector
   // All block columns except possibly the last are fully inside N: no bounds checks there.
   const bool full = (blockIdx.y + 1) * kColsPerBlock <= N;
 
   float acc[CF * VEC];
 #pragma unroll
-  for (int i = 0; i < CF * VEC; ++i) acc[i] = 0.0f;
+  for (int i = 0; i < CF * VEC; ++i) acc[i] = MAX ? -INFINITY : 0.0f;
 
   const int lo = load<LDG>(rowptr + row), hi = load<LDG>(rowptr + row + 1);
-  for (int base = lo; base < hi; base += 32) {
-    // Phase 1: coalesced load of up to 32 nonzeros, one per lane.
-    const int p = base + lane;
-    if (p < hi) {
-      tcol[lane] = load<LDG>(colind + p);
-      tval[lane] = load<LDG>(val + p);
+  for (int base = lo; base < hi; base += kPerRow) {
+    // Phase 1: coalesced load of up to kPerRow nonzeros (one or two per lane).
+#pragma unroll
+    for (int q = 0; q < kPerRow / SUB; ++q) {
+      const int p = base + q * SUB + lane;
+      if (p < hi) {
+        tcol[q * SUB + lane] = load<LDG>(colind + p);
+        tval[q * SUB + lane] = load<LDG>(val + p);
+      }
     }
-    __syncwarp();
+    __syncwarp(mask);
     // Phase 2: every lane walks the tile; each nonzero feeds CF*VEC output columns.
-    const int count = min(32, hi - base);
+    const int count = min(kPerRow, hi - base);
     for (int kk = 0; kk < count; ++kk) {
       const float a = tval[kk];
-      const float* b = B + size_t(tcol[kk]) * N + col0;
+      const T* b = B + size_t(tcol[kk]) * N + col0;
 #pragma unroll
       for (int c = 0; c < CF; ++c) {
         // With N % VEC == 0 and col a multiple of VEC, col < N implies the whole vector is in range.
-        if (full || col0 + 32 * VEC * c < N)
-          fma_vec(acc + c * VEC, a, load<LDG>(reinterpret_cast<const V*>(b + 32 * VEC * c)));
+        if (full || col0 + SUB * VEC * c < N)
+        {
+          if constexpr (MAX) max_vec(acc + c * VEC, a, load<LDG>(reinterpret_cast<const V*>(b + SUB * VEC * c)));
+          else fma_vec(acc + c * VEC, a, load<LDG>(reinterpret_cast<const V*>(b + SUB * VEC * c)));
+        }
       }
     }
-    __syncwarp();  // the tile is overwritten by the next iteration
+    __syncwarp(mask);  // the tile is overwritten by the next iteration
   }
 
-  float* out = C + size_t(row) * N + col0;
+  if constexpr (MAX) {
+    if (hi == lo) {
+#pragma unroll
+      for (int i = 0; i < CF * VEC; ++i) acc[i] = 0.0f;
+    }
+  }
+  T* out = C + size_t(row) * N + col0;
 #pragma unroll
   for (int c = 0; c < CF; ++c)
-    if (full || col0 + 32 * VEC * c < N) store_vec(out + 32 * VEC * c, acc + c * VEC, static_cast<V*>(nullptr));
+    if (full || col0 + SUB * VEC * c < N) store_vec(out + SUB * VEC * c, acc + c * VEC, static_cast<V*>(nullptr));
   if constexpr (TRACE) {
-    __syncwarp();
+    __syncwarp(mask);
     if (lane == 0 && blockIdx.y == 0 && g_trace) g_trace[slot] = TraceRec{t_start, global_ns(), row, hi - lo, sm_id(), 0};
   }
+}
+
+// Long-row split (I-20): sums the per-chunk partial rows of each long row, in chunk order, so the
+// result is the same on every run (no atomics).
+__global__ void reduce_chunks(int n_long, int N, const int* __restrict__ long_rows, const int* __restrict__ chunk_off,
+                              const float* __restrict__ partial, float* __restrict__ C) {
+  const int j = blockIdx.x;
+  const int col = blockIdx.y * blockDim.x + threadIdx.x;
+  if (col >= N) return;
+  float s = 0.0f;
+  for (int k = chunk_off[j]; k < chunk_off[j + 1]; ++k) s += partial[size_t(k) * N + col];
+  C[size_t(long_rows[j]) * N + col] = s;
 }
 
 __global__ void row_lengths(int M, const int* __restrict__ rowptr, int* __restrict__ len, int* __restrict__ ids) {
@@ -254,12 +345,121 @@ CrcFn pick_rpb(int rpb, int vec, bool ldg) {
   return nullptr;
 }
 
-inline CrcFn pick_crc(int cf, int rpb, int vec, bool ldg) {
+// Sub-warp instantiations (I-13): LDG on, CF and VEC 1 or 2 (enough to fill N <= 32).
+template <int SUB, int CF, int VEC>
+CrcFn pick_sub_rpb(int rpb) {
+  switch (rpb) {
+    case 1: return &crc<CF, 1, VEC, true, false, SUB>;
+    case 2: return &crc<CF, 2, VEC, true, false, SUB>;
+    case 4: return &crc<CF, 4, VEC, true, false, SUB>;
+    case 8: return &crc<CF, 8, VEC, true, false, SUB>;
+    case 16: return &crc<CF, 16, VEC, true, false, SUB>;
+  }
+  return nullptr;
+}
+template <int SUB>
+CrcFn pick_sub(int cf, int rpb, int vec) {
+  if (cf == 1 && vec == 1) return pick_sub_rpb<SUB, 1, 1>(rpb);
+  if (cf == 2 && vec == 1) return pick_sub_rpb<SUB, 2, 1>(rpb);
+  if (cf == 1 && vec == 2) return pick_sub_rpb<SUB, 1, 2>(rpb);
+  if (cf == 2 && vec == 2) return pick_sub_rpb<SUB, 2, 2>(rpb);
+  return nullptr;
+}
+
+inline CrcFn pick_crc(int cf, int rpb, int vec, bool ldg, int sub = 32) {
+  if (sub != 32) {
+    if (!ldg) return nullptr;
+    if (sub == 16) return pick_sub<16>(cf, rpb, vec);
+    if (sub == 8) return pick_sub<8>(cf, rpb, vec);
+    return nullptr;
+  }
   switch (cf) {
     case 1: return pick_rpb<1>(rpb, vec, ldg);
     case 2: return pick_rpb<2>(rpb, vec, ldg);
     case 4: return pick_rpb<4>(rpb, vec, ldg);
     case 8: return pick_rpb<8>(rpb, vec, ldg);
+  }
+  return nullptr;
+}
+
+// 64-wide tile instantiations (I-17): fp32, LDG on, full warps, CF 1-2, RPB 4 or 8, every VEC.
+template <int CF, int RPB>
+CrcFn pick_t64_vec(int vec) {
+  switch (vec) {
+    case 1: return &crc<CF, RPB, 1, true, false, 32, float, false, 64>;
+    case 2: return &crc<CF, RPB, 2, true, false, 32, float, false, 64>;
+    case 4: return &crc<CF, RPB, 4, true, false, 32, float, false, 64>;
+  }
+  return nullptr;
+}
+inline CrcFn pick_crc_t64(int cf, int rpb, int vec, bool ldg, int sub) {
+  if (!ldg || sub != 32) return nullptr;
+  if (cf == 1 && rpb == 4) return pick_t64_vec<1, 4>(vec);
+  if (cf == 1 && rpb == 8) return pick_t64_vec<1, 8>(vec);
+  if (cf == 2 && rpb == 4) return pick_t64_vec<2, 4>(vec);
+  if (cf == 2 && rpb == 8) return pick_t64_vec<2, 8>(vec);
+  return nullptr;
+}
+
+// max-aggregation instantiations (I-16): fp32, LDG on, full warps, CF 1-4, every RPB and VEC.
+template <int CF, int RPB>
+CrcFn pick_max_vec(int vec) {
+  switch (vec) {
+    case 1: return &crc<CF, RPB, 1, true, false, 32, float, true>;
+    case 2: return &crc<CF, RPB, 2, true, false, 32, float, true>;
+    case 4: return &crc<CF, RPB, 4, true, false, 32, float, true>;
+  }
+  return nullptr;
+}
+template <int CF>
+CrcFn pick_max_rpb(int rpb, int vec) {
+  switch (rpb) {
+    case 1: return pick_max_vec<CF, 1>(vec);
+    case 2: return pick_max_vec<CF, 2>(vec);
+    case 4: return pick_max_vec<CF, 4>(vec);
+    case 8: return pick_max_vec<CF, 8>(vec);
+    case 16: return pick_max_vec<CF, 16>(vec);
+  }
+  return nullptr;
+}
+inline CrcFn pick_crc_max(int cf, int rpb, int vec, bool ldg, int sub) {
+  if (!ldg || sub != 32) return nullptr;
+  switch (cf) {
+    case 1: return pick_max_rpb<1>(rpb, vec);
+    case 2: return pick_max_rpb<2>(rpb, vec);
+    case 4: return pick_max_rpb<4>(rpb, vec);
+  }
+  return nullptr;
+}
+
+// fp16 instantiations (I-18): LDG on, full warps, CF 1-4, every RPB and VEC.
+using CrcFnH = void (*)(int, int, const int*, const int*, const float*, const __half*, __half*, const int*);
+template <int CF, int RPB>
+CrcFnH pick_h_vec(int vec) {
+  switch (vec) {
+    case 1: return &crc<CF, RPB, 1, true, false, 32, __half>;
+    case 2: return &crc<CF, RPB, 2, true, false, 32, __half>;
+    case 4: return &crc<CF, RPB, 4, true, false, 32, __half>;
+  }
+  return nullptr;
+}
+template <int CF>
+CrcFnH pick_h_rpb(int rpb, int vec) {
+  switch (rpb) {
+    case 1: return pick_h_vec<CF, 1>(vec);
+    case 2: return pick_h_vec<CF, 2>(vec);
+    case 4: return pick_h_vec<CF, 4>(vec);
+    case 8: return pick_h_vec<CF, 8>(vec);
+    case 16: return pick_h_vec<CF, 16>(vec);
+  }
+  return nullptr;
+}
+inline CrcFnH pick_crc_h(int cf, int rpb, int vec, bool ldg, int sub) {
+  if (!ldg || sub != 32) return nullptr;
+  switch (cf) {
+    case 1: return pick_h_rpb<1>(rpb, vec);
+    case 2: return pick_h_rpb<2>(rpb, vec);
+    case 4: return pick_h_rpb<4>(rpb, vec);
   }
   return nullptr;
 }
@@ -279,20 +479,30 @@ inline NaiveFn pick_naive(int cf) {
 
 // Is this configuration valid for this N? (VEC must divide N; naive has no VEC/LDG/swizzle.)
 inline bool config_valid(const KernelConfig& c, int N) {
-  if (!c.crc) return kernels::pick_naive(c.cf) && c.rpb >= 1 && c.rpb <= 32 && c.vec == 1 && !c.swizzle;
-  return kernels::pick_crc(c.cf, c.rpb, c.vec, c.ldg) && N % c.vec == 0;
+  if (!c.crc)
+    return kernels::pick_naive(c.cf) && c.rpb >= 1 && c.rpb <= 32 && c.vec == 1 && !c.swizzle && c.sub == 32 && !c.half &&
+           !c.max;
+  if (c.tile != 32)
+    return c.tile == 64 && !c.max && !c.half && !c.split && kernels::pick_crc_t64(c.cf, c.rpb, c.vec, c.ldg, c.sub) && N % c.vec == 0;
+  if (c.max) return kernels::pick_crc_max(c.cf, c.rpb, c.vec, c.ldg, c.sub) && !c.half && !c.split && N % c.vec == 0;
+  if (c.half) return kernels::pick_crc_h(c.cf, c.rpb, c.vec, c.ldg, c.sub) && !c.split && N % c.vec == 0;
+  return kernels::pick_crc(c.cf, c.rpb, c.vec, c.ldg, c.sub) && N % c.vec == 0;
 }
 
 // Launch geometry, also used by the benchmark to report grid/block/waves.
 inline dim3 block_of(const KernelConfig& c) { return dim3(32, c.rpb); }
 inline dim3 grid_of(const KernelConfig& c, int M, int N) {
   const int span = c.crc ? c.cols_per_block() : 32 * c.cf;
-  return dim3((M + c.rpb - 1) / c.rpb, (N + span - 1) / span);
+  const int rows = c.rows_per_block();
+  return dim3((M + rows - 1) / rows, (N + span - 1) / span);
 }
 
 // Kernel function pointer for cudaFuncGetAttributes / occupancy queries.
 inline const void* kernel_ptr(const KernelConfig& c) {
-  return c.crc ? reinterpret_cast<const void*>(kernels::pick_crc(c.cf, c.rpb, c.vec, c.ldg))
+  if (c.crc && c.half) return reinterpret_cast<const void*>(kernels::pick_crc_h(c.cf, c.rpb, c.vec, c.ldg, c.sub));
+  if (c.crc && c.max) return reinterpret_cast<const void*>(kernels::pick_crc_max(c.cf, c.rpb, c.vec, c.ldg, c.sub));
+  if (c.crc && c.tile == 64) return reinterpret_cast<const void*>(kernels::pick_crc_t64(c.cf, c.rpb, c.vec, c.ldg, c.sub));
+  return c.crc ? reinterpret_cast<const void*>(kernels::pick_crc(c.cf, c.rpb, c.vec, c.ldg, c.sub))
                : reinterpret_cast<const void*>(kernels::pick_naive(c.cf));
 }
 
@@ -301,16 +511,124 @@ inline const void* kernel_ptr(const KernelConfig& c) {
 inline cudaError_t launch_gespmm(const KernelConfig& cfg, int M, int N, const int* rowptr, const int* colind,
                                  const float* val, const float* B, float* C, const int* perm = nullptr,
                                  cudaStream_t stream = 0) {
-  if (!config_valid(cfg, N) || (cfg.swizzle && !perm)) return cudaErrorInvalidValue;
+  if (!config_valid(cfg, N) || (cfg.swizzle && !perm) || cfg.split || cfg.half)  // split, half: own launchers
+    return cudaErrorInvalidValue;
   if (M == 0 || N == 0) return cudaSuccess;
   const dim3 grid = grid_of(cfg, M, N), block = block_of(cfg);
   if (cfg.crc)
-    kernels::pick_crc(cfg.cf, cfg.rpb, cfg.vec, cfg.ldg)<<<grid, block, 0, stream>>>(
+    (cfg.max ? kernels::pick_crc_max(cfg.cf, cfg.rpb, cfg.vec, cfg.ldg, cfg.sub)
+     : cfg.tile == 64 ? kernels::pick_crc_t64(cfg.cf, cfg.rpb, cfg.vec, cfg.ldg, cfg.sub)
+                      : kernels::pick_crc(cfg.cf, cfg.rpb, cfg.vec, cfg.ldg, cfg.sub))<<<grid, block, 0, stream>>>(
         M, N, rowptr, colind, val, B, C, cfg.swizzle ? perm : nullptr);
   else
     kernels::pick_naive(cfg.cf)<<<grid, block, 0, stream>>>(M, N, rowptr, colind, val, B, C);
   return cudaGetLastError();
 }
+
+// fp16 features (I-18): same kernel, B and C as __half.
+inline cudaError_t launch_gespmm_h(const KernelConfig& cfg, int M, int N, const int* rowptr, const int* colind,
+                                   const float* val, const __half* B, __half* C, const int* perm = nullptr,
+                                   cudaStream_t stream = 0) {
+  if (!cfg.half || !config_valid(cfg, N) || (cfg.swizzle && !perm)) return cudaErrorInvalidValue;
+  if (M == 0 || N == 0) return cudaSuccess;
+  kernels::pick_crc_h(cfg.cf, cfg.rpb, cfg.vec, cfg.ldg, cfg.sub)<<<grid_of(cfg, M, N), block_of(cfg), 0, stream>>>(
+      M, N, rowptr, colind, val, B, C, cfg.swizzle ? perm : nullptr);
+  return cudaGetLastError();
+}
+
+// ---------------------------------------------------------------- long-row split (I-20)
+// One warp owns one row, so a single very long row can outlast every other warp (wiki-Talk: one
+// 100,022-nonzero row is the whole 13.4 ms kernel, decision D-128). The plan cuts rows longer than
+// kSplitChunk nonzeros into kSplitChunk-nonzero chunks, copied into a small CSR of their own (one
+// virtual row per chunk). A split launch is three kernels on one stream, all using the unchanged
+// crc kernel: (1) the short rows, through a row list (longest first when swizzled); (2) the chunks,
+// each writing a partial row; (3) reduce_chunks, summing each long row's partials in a fixed order.
+constexpr int kSplitChunk = 512;
+
+class SplitPlan {
+ public:
+  SplitPlan() = default;
+  SplitPlan(const SplitPlan&) = delete;
+  SplitPlan& operator=(const SplitPlan&) = delete;
+  ~SplitPlan() { release(); }
+
+  // Built from the host CSR; max_n sizes the partial buffer. Returns build + upload time in ms (the
+  // preprocessing cost, reported like the swizzle's).
+  float build(int M, const int* rowptr, const int* colind, const float* val, int max_n) {
+    release();
+    const auto t0 = std::chrono::steady_clock::now();  // uploads are synchronous: this covers them
+    std::vector<int> shorts, longs, off{0}, crow{0}, ccol;
+    std::vector<float> cval;
+    for (int i = 0; i < M; ++i) {
+      const int lo = rowptr[i], hi = rowptr[i + 1];
+      if (hi - lo <= kSplitChunk) {
+        shorts.push_back(i);
+        continue;
+      }
+      longs.push_back(i);
+      for (int p = lo; p < hi; p += kSplitChunk) crow.push_back(crow.back() + std::min(kSplitChunk, hi - p));
+      ccol.insert(ccol.end(), colind + lo, colind + hi);
+      cval.insert(cval.end(), val + lo, val + hi);
+      off.push_back(int(crow.size()) - 1);
+    }
+    std::vector<int> sorted = shorts;  // longest first, for split + swizzle
+    std::stable_sort(sorted.begin(), sorted.end(),
+                     [&](int a, int b) { return rowptr[a + 1] - rowptr[a] > rowptr[b + 1] - rowptr[b]; });
+    n_short_ = int(shorts.size());
+    n_long_ = int(longs.size());
+    n_chunks_ = int(crow.size()) - 1;
+    auto up = [](auto*& d, const auto& h) {
+      if (h.empty()) return;
+      cudaMalloc(&d, sizeof(h[0]) * h.size());
+      cudaMemcpy(d, h.data(), sizeof(h[0]) * h.size(), cudaMemcpyHostToDevice);
+    };
+    up(short_, shorts);
+    up(short_sorted_, sorted);
+    if (n_long_) {
+      up(long_, longs);
+      up(off_, off);
+      up(crow_, crow);
+      up(ccol_, ccol);
+      up(cval_, cval);
+      cudaMalloc(&partial_, sizeof(float) * size_t(n_chunks_) * size_t(max_n));
+    }
+    max_n_ = max_n;
+    return float(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  }
+  int n_short() const { return n_short_; }
+  int n_long() const { return n_long_; }
+  int n_chunks() const { return n_chunks_; }
+  int max_n() const { return max_n_; }
+  const int* short_rows(bool sorted) const { return sorted ? short_sorted_ : short_; }
+
+  // Enqueues the three kernels. The caller checks config_valid(cfg, N) and N <= max_n().
+  void launch(const KernelConfig& cfg, int N, const int* rowptr, const int* colind, const float* val, const float* B,
+              float* C, cudaStream_t stream = 0) const {
+    kernels::CrcFn fn = kernels::pick_crc(cfg.cf, cfg.rpb, cfg.vec, cfg.ldg, cfg.sub);
+    const dim3 block = block_of(cfg);
+    if (n_short_)
+      fn<<<grid_of(cfg, n_short_, N), block, 0, stream>>>(n_short_, N, rowptr, colind, val, B, C,
+                                                           short_rows(cfg.swizzle));
+    if (n_chunks_) {
+      fn<<<grid_of(cfg, n_chunks_, N), block, 0, stream>>>(n_chunks_, N, crow_, ccol_, cval_, B, partial_, nullptr);
+      kernels::reduce_chunks<<<dim3(n_long_, (N + 127) / 128), 128, 0, stream>>>(n_long_, N, long_, off_, partial_, C);
+    }
+  }
+
+ private:
+  void release() {
+    for (void* p : {static_cast<void*>(short_), static_cast<void*>(short_sorted_), static_cast<void*>(long_),
+                    static_cast<void*>(off_), static_cast<void*>(crow_), static_cast<void*>(ccol_),
+                    static_cast<void*>(cval_), static_cast<void*>(partial_)})
+      if (p) cudaFree(p);
+    short_ = short_sorted_ = long_ = off_ = crow_ = ccol_ = nullptr;
+    cval_ = partial_ = nullptr;
+    n_short_ = n_long_ = n_chunks_ = 0;
+  }
+  int *short_ = nullptr, *short_sorted_ = nullptr, *long_ = nullptr, *off_ = nullptr, *crow_ = nullptr, *ccol_ = nullptr;
+  float *cval_ = nullptr, *partial_ = nullptr;
+  int n_short_ = 0, n_long_ = 0, n_chunks_ = 0, max_n_ = 0;
+};
 
 // Row swizzle (Sputnik): row ids sorted by length, longest first. Warps then take rows in that
 // order, so long rows start first and rows of similar length share a block.

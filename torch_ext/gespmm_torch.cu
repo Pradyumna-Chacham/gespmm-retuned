@@ -20,7 +20,7 @@ void check(const torch::Tensor& t, const char* name, torch::ScalarType type) {
 }
 
 torch::Tensor spmm(torch::Tensor rowptr, torch::Tensor colind, torch::Tensor val, torch::Tensor B, int64_t cf,
-                   int64_t rpb, int64_t vec) {
+                   int64_t rpb, int64_t vec, int64_t sub, bool max) {
   check(rowptr, "rowptr", torch::kInt32);
   check(colind, "colind", torch::kInt32);
   check(val, "val", torch::kFloat32);
@@ -31,7 +31,9 @@ torch::Tensor spmm(torch::Tensor rowptr, torch::Tensor colind, torch::Tensor val
   const int M = int(rowptr.numel()) - 1, N = int(B.size(1));
   auto C = torch::empty({M, N}, B.options());
   gespmm::KernelConfig cfg{true, int(cf), int(rpb), int(vec), true, false};
-  TORCH_CHECK(gespmm::config_valid(cfg, N), "invalid config cf=", cf, " rpb=", rpb, " vec=", vec, " for N=", N);
+  cfg.sub = int(sub);  // lanes per row (sub-warp mapping at small N)
+  cfg.max = max;       // max aggregation instead of sum (forward only)
+  TORCH_CHECK(gespmm::config_valid(cfg, N), "invalid config cf=", cf, " rpb=", rpb, " vec=", vec, " sub=", sub, " for N=", N);
   const cudaError_t e = gespmm::launch_gespmm(cfg, M, N, rowptr.data_ptr<int>(), colind.data_ptr<int>(),
                                               val.data_ptr<float>(), B.data_ptr<float>(), C.data_ptr<float>(),
                                               nullptr, at::cuda::getCurrentCUDAStream());
@@ -46,12 +48,12 @@ std::vector<int64_t> select_py(double mean_deg, double cov, double frac_lt32, in
   f.frac_lt32 = frac_lt32;
   f.M = int(M);
   const gespmm::SelectedConfig s = gespmm::select_config(f, int(N));
-  return {s.cf, s.rpb, s.vec};
+  return {s.cf, s.rpb, s.vec, s.sub};
 }
 
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("spmm", &spmm, "C = A (CSR) @ B with our GE-SpMM kernel");
-  m.def("select", &select_py, "learned selector: (cf, rpb, vec) for these features and N");
+  m.def("spmm", &spmm, "C = A (CSR) @ B with our GE-SpMM kernel (max = true: C[i,j] = max_k a_ik B[k,j])");
+  m.def("select", &select_py, "learned selector: (cf, rpb, vec, sub) for these features and N");
 }

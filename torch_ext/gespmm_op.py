@@ -4,7 +4,7 @@
     g = Graph.from_scipy(A_csr)          # once per graph: device CSR, its transpose, features
     Y = spmm(g, X)                       # A @ X, differentiable w.r.t. X (backward uses A^T)
     Y = spmm(g, X, config="paper")       # the paper's CF 2 / RPB 8 / VEC 1
-    Y = spmm(g, X, config=(1, 4, 1))     # an explicit (cf, rpb, vec)
+    Y = spmm(g, X, config=(1, 4, 1))     # an explicit (cf, rpb, vec[, sub])
 
 The default config is the learned selector compiled into include/selector_generated.hpp.
 The extension is built just-in-time on first use (cached under ~/.cache/torch_extensions).
@@ -49,15 +49,20 @@ def ext():
     return _ext
 
 
-def clamp(cf: int, rpb: int, vec: int, n: int) -> tuple[int, int, int]:
-    while 32 * cf * vec > n and (cf > 1 or vec > 1):
+def clamp(cf: int, rpb: int, vec: int, sub: int, n: int) -> tuple[int, int, int, int]:
+    """Same rule as include/selector_generated.hpp::clamp_config."""
+    if n > 32:
+        sub = 32
+    if sub != 32:
+        cf, vec = min(cf, 2), min(vec, 2)
+    while sub * cf * vec > n and (cf > 1 or vec > 1):
         if vec > 1:
             vec //= 2
         else:
             cf //= 2
     if n % vec:
         vec = 1
-    return cf, rpb, vec
+    return cf, rpb, vec, sub
 
 
 @dataclass
@@ -79,16 +84,19 @@ class _Csr:
         t = lambda a, dt: torch.as_tensor(np.ascontiguousarray(a), dtype=dt, device=device)  # noqa: E731
         return _Csr(t(rowptr, torch.int32), t(colind, torch.int32), t(val, torch.float32), M, K, feats)
 
-    def config(self, n: int, config) -> tuple[int, int, int]:
+    def config(self, n: int, config) -> tuple[int, int, int, int]:
         if config == "selector":
             return tuple(ext().select(*self.feats[:3], self.feats[3], n))
         if config == "paper":
-            return clamp(*PAPER, n)
-        return clamp(*config, n)
+            return clamp(*PAPER, 32, n)
+        cfg = tuple(config)
+        return clamp(*cfg, n) if len(cfg) == 4 else clamp(*cfg, 32, n)  # (cf, rpb, vec[, sub])
 
-    def mm(self, B: torch.Tensor, config) -> torch.Tensor:
-        cf, rpb, vec = self.config(B.shape[1], config)
-        return ext().spmm(self.rowptr, self.colind, self.val, B.contiguous(), cf, rpb, vec)
+    def mm(self, B: torch.Tensor, config, reduce: str = "sum") -> torch.Tensor:
+        cf, rpb, vec, sub = self.config(B.shape[1], config)
+        if reduce == "max":  # max kernels: full warps, CF <= 4 (gespmm.cuh, pick_crc_max)
+            cf, sub = min(cf, 4), 32
+        return ext().spmm(self.rowptr, self.colind, self.val, B.contiguous(), cf, rpb, vec, sub, reduce == "max")
 
 
 class Graph:
@@ -124,5 +132,13 @@ class _SpMM(torch.autograd.Function):
         return ctx.graph.AT.mm(dY.contiguous(), ctx.config), None, None  # dX = A^T dY
 
 
-def spmm(graph: Graph, X: torch.Tensor, config="selector") -> torch.Tensor:
+def spmm(graph: Graph, X: torch.Tensor, config="selector", reduce: str = "sum") -> torch.Tensor:
+    """reduce = "sum" (differentiable) or "max": out[i, j] = max over row i's nonzeros of a_ik * X[k, j],
+    0 for an empty row (GraphSAGE-style max pooling; forward only)."""
+    if reduce == "max":
+        if X.requires_grad and torch.is_grad_enabled():
+            raise NotImplementedError("reduce='max' is forward-only (no argmax is kept for a backward pass)")
+        return graph.A.mm(X, config, "max")
+    if reduce != "sum":
+        raise ValueError(f"reduce must be 'sum' or 'max', not {reduce!r}")
     return _SpMM.apply(X, graph, config)

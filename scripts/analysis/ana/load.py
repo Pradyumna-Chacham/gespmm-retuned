@@ -108,9 +108,14 @@ def load_features(path: str) -> pd.DataFrame:
 
 
 def main_rows(df: pd.DataFrame, sub: str | None = None) -> pd.DataFrame:
-    """The rows every main table uses: the main GPU (plus CPU rows), original vertex numbering only."""
+    """The rows every main table uses: the main GPU (plus CPU rows), original vertex numbering, fp32."""
     d = on_device(df, sub or MAIN_DEVICE)
-    return d[~d["matrix"].astype(str).str.contains("@", regex=False)] if "matrix" in d else d
+    if "matrix" in d:
+        d = d[~d["matrix"].astype(str).str.contains("@", regex=False)]
+    if "variant" in d:  # half-precision runs (X17, --precision f16) are compared in F27 only
+        d = d[~d["variant"].astype(str).str.contains("f16", regex=False)]
+        d = d[~d["variant"].astype(str).str.contains("_max", regex=False)]  # max aggregation (--op max) is another operation
+    return d
 
 
 MAIN_DEVICE = "5060"  # every table and figure is about this GPU unless it says otherwise
@@ -130,6 +135,12 @@ def attach_features(df: pd.DataFrame, feats: pd.DataFrame) -> pd.DataFrame:
     """Add the v2 features (datasets.csv) that benchmark rows don't carry."""
     extra = [c for c in feats.columns if c not in df.columns]
     return df.join(feats[extra], on="matrix")
+
+
+def load_maxagg(raw_root: str) -> pd.DataFrame:
+    """Max-aggregation benchmark rows (torch_ext/bench_max.py, I-16)."""
+    frames = [pd.read_csv(p) for p in glob.glob(os.path.join(raw_root, "**", "maxagg*.csv"), recursive=True)]
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
 
 def load_torch(raw_root: str) -> pd.DataFrame:

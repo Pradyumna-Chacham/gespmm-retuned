@@ -27,12 +27,14 @@ int main() {
     f.frac_lt32 = c.frac_lt32;
     f.M = c.M;
     const SelectedConfig s = select_config(f, c.N);
-    const bool same = s.cf == c.expected.cf && s.rpb == c.expected.rpb && s.vec == c.expected.vec;
+    const bool same =
+        s.cf == c.expected.cf && s.rpb == c.expected.rpb && s.vec == c.expected.vec && s.sub == c.expected.sub;
     CHECK(same);
     if (!same)
-      std::fprintf(stderr, "  case %d (N=%d): C++ {%d,%d,%d} vs Python {%d,%d,%d}\n", n, c.N, s.cf, s.rpb, s.vec,
-                   c.expected.cf, c.expected.rpb, c.expected.vec);
-    CHECK(32 * s.cf * s.vec <= c.N || (s.cf == 1 && s.vec == 1));  // never wider than N
+      std::fprintf(stderr, "  case %d (N=%d): C++ {%d,%d,%d,%d} vs Python {%d,%d,%d,%d}\n", n, c.N, s.cf, s.rpb, s.vec,
+                   s.sub, c.expected.cf, c.expected.rpb, c.expected.vec, c.expected.sub);
+    CHECK(s.sub * s.cf * s.vec <= c.N || (s.cf == 1 && s.vec == 1));  // never wider than N
+    CHECK(s.sub == 32 || c.N <= 32);                                  // sub-warp only at small N
     CHECK(c.N % s.vec == 0);
     ++n;
   }
@@ -43,6 +45,12 @@ int main() {
   CHECK(c.cf == 2 && c.vec == 4);
   c = clamp_config({1, 2, 4}, 100);  // 100 % 4 == 0 but 32*4 > 100 -> vec 2 (64 <= 100), 100 % 2 == 0
   CHECK(c.cf == 1 && c.vec == 2);
+  c = clamp_config({2, 4, 1, 8}, 16);  // sub-warp kept at small N: 8 lanes x CF 2 = 16 columns
+  CHECK(c.sub == 8 && c.cf == 2 && c.vec == 1);
+  c = clamp_config({2, 4, 1, 8}, 128);  // ... and dropped above N = 32
+  CHECK(c.sub == 32 && c.cf == 2);
+  c = clamp_config({4, 4, 4, 16}, 32);  // sub-warp instantiations cover CF, VEC <= 2
+  CHECK(c.sub == 16 && c.cf * c.vec * 16 <= 32);
   std::printf("%d selector cases match\n", n);
   return test_exit();
 }

@@ -25,33 +25,40 @@ FEATURE_EXPR = {  # C++ expressions over (const Features& f, int N); must match 
     "log2_M": "std::log2(double(std::max(f.M, 1)))",
 }
 NEAR = 0.02          # configs within 2% of the best count as near-optimal (about the noise band)
-PAPER_DEFAULT = (2, 8, 1)
-CFG_RE = re.compile(r"crc_cf(\d+)_rpb(\d+)_v(\d+)_ldg1_sw0$")
+PAPER_DEFAULT = (2, 8, 1, 32)
+# (CF, RPB, VEC, SUB): SUB = lanes per row, 32 or (sub-warp mapping, I-13, N <= 32 only) 16 / 8
+CFG_RE = re.compile(r"crc_cf(\d+)_rpb(\d+)_v(\d+)_ldg1_sw0(?:_sub(\d+))?$")
 
 
-def clamp(cf: int, rpb: int, vec: int, n: int) -> tuple[int, int, int]:
-    """Same rule as the C++ header: never wider than N, VEC must divide N."""
-    while 32 * cf * vec > n and (cf > 1 or vec > 1):
+def clamp(cf: int, rpb: int, vec: int, sub: int, n: int) -> tuple[int, int, int, int]:
+    """Same rule as the C++ header: sub-warp only for N <= 32 (and CF, VEC <= 2 there); never
+    wider than N; VEC must divide N."""
+    if n > 32:
+        sub = 32
+    if sub != 32:
+        cf, vec = min(cf, 2), min(vec, 2)
+    while sub * cf * vec > n and (cf > 1 or vec > 1):
         if vec > 1:
             vec //= 2
         else:
             cf //= 2
     if n % vec:
         vec = 1
-    return cf, rpb, vec
+    return cf, rpb, vec, sub
 
 
 def cfg_name(c) -> str:
-    return f"crc_cf{c[0]}_rpb{c[1]}_v{c[2]}_ldg1_sw0"
+    return f"crc_cf{c[0]}_rpb{c[1]}_v{c[2]}_ldg1_sw0" + (f"_sub{c[3]}" if len(c) > 3 and c[3] != 32 else "")
 
 
 def candidates(df: pd.DataFrame) -> pd.DataFrame:
     """Measured time of every autotune candidate: one row per (matrix, N, cf, rpb, vec)."""
     g = derive.pooled(df, "gpu", "warm")
     g = g[g["variant"].str.match(CFG_RE)].copy()
-    m = g["variant"].str.extract(CFG_RE).astype(int)
-    g["cf"], g["rpb"], g["vec"] = m[0], m[1], m[2]
-    return g[["matrix", "N", "cf", "rpb", "vec", "t"]]
+    m = g["variant"].str.extract(CFG_RE)
+    g["cf"], g["rpb"], g["vec"] = m[0].astype(int), m[1].astype(int), m[2].astype(int)
+    g["sub"] = m[3].fillna(32).astype(int)
+    return g[["matrix", "N", "cf", "rpb", "vec", "sub", "t"]]
 
 
 def make_X(rows: pd.DataFrame) -> np.ndarray:
@@ -64,7 +71,7 @@ def make_X(rows: pd.DataFrame) -> np.ndarray:
 class Dataset:
     samples: pd.DataFrame      # one row per (matrix, N): features, oracle time, label
     cand: pd.DataFrame         # all candidate timings
-    tmap: dict                 # (matrix, N, cf, rpb, vec) -> time, for O(1) lookups
+    tmap: dict                 # (matrix, N, cf, rpb, vec, sub) -> time, for O(1) lookups
     oracle: dict               # (matrix, N) -> best candidate time
 
 
@@ -74,8 +81,8 @@ def build(df: pd.DataFrame, feats: pd.DataFrame) -> Dataset:
     cand = cand.join(best, on=["matrix", "N"])
     cand["near"] = cand["t"] <= cand["t_oracle"] * (1 + NEAR)
     s = best.reset_index().join(feats[["mean_deg", "cov", "frac_lt32", "M", "K", "family"]], on="matrix")
-    tmap = {(m, int(n), int(a), int(b), int(c)): t for m, n, a, b, c, t in
-            cand[["matrix", "N", "cf", "rpb", "vec", "t"]].itertuples(index=False)}
+    tmap = {(m, int(n), int(a), int(b), int(c), int(d)): t for m, n, a, b, c, d, t in
+            cand[["matrix", "N", "cf", "rpb", "vec", "sub", "t"]].itertuples(index=False)}
     return Dataset(s.dropna(subset=["mean_deg"]), cand, tmap, {(m, int(n)): t for (m, n), t in best.items()})
 
 
@@ -92,7 +99,7 @@ def portfolio(ds: Dataset, train_mats: set, k: int = 4, min_gain: float = 0.005,
     on the training matrices (geomean of t_oracle / t_best_in_portfolio)."""
     c = ds.cand[ds.cand["matrix"].isin(train_mats)]
     samples = [(m, int(n)) for m, n in c.groupby(["matrix", "N"]).size().index]
-    configs = [tuple(int(v) for v in x) for x in c[["cf", "rpb", "vec"]].drop_duplicates().values]
+    configs = [tuple(int(v) for v in x) for x in c[["cf", "rpb", "vec", "sub"]].drop_duplicates().values]
     chosen, cur = [], {s: np.inf for s in samples}
     if seed is not None:  # start from the paper's configuration so the tree can always fall back to it
         chosen = [seed]
@@ -135,16 +142,17 @@ def labels(ds: Dataset, train_mats: set) -> pd.Series:
     """Canonical label per training sample: among its near-optimal configs, the one that is
     near-optimal most often across the training set (reduces label noise from ties)."""
     c = ds.cand[ds.cand["matrix"].isin(train_mats)]
-    popularity = c[c["near"]].groupby(["cf", "rpb", "vec"]).size()
+    popularity = c[c["near"]].groupby(["cf", "rpb", "vec", "sub"]).size()
     out = {}
     for key, g in c[c["near"]].groupby(["matrix", "N"]):
-        opts = [tuple(x) for x in g[["cf", "rpb", "vec"]].values]
+        opts = [tuple(x) for x in g[["cf", "rpb", "vec", "sub"]].values]
         out[key] = cfg_name(max(opts, key=lambda o: (popularity.get(o, 0), -o[0], -o[2])))
     return pd.Series(out)
 
 
 def time_of(ds: Dataset, matrix: str, n: int, cfg) -> float:
-    return ds.tmap.get((matrix, int(n), int(cfg[0]), int(cfg[1]), int(cfg[2])), np.nan)
+    sub = int(cfg[3]) if len(cfg) > 3 else 32
+    return ds.tmap.get((matrix, int(n), int(cfg[0]), int(cfg[1]), int(cfg[2]), sub), np.nan)
 
 
 def fit(ds: Dataset, train_mats: set, depth: int = 3, method: str = "portfolio", weighted: bool = False):
@@ -169,8 +177,8 @@ def fit(ds: Dataset, train_mats: set, depth: int = 3, method: str = "portfolio",
 def predict(clf, rows: pd.DataFrame) -> list[tuple[int, int, int]]:
     out = []
     for lab, n in zip(clf.predict(make_X(rows)), rows["N"].values):
-        m = re.match(r"crc_cf(\d+)_rpb(\d+)_v(\d+)", lab)
-        out.append(clamp(int(m[1]), int(m[2]), int(m[3]), int(n)))
+        m = CFG_RE.match(lab)
+        out.append(clamp(int(m[1]), int(m[2]), int(m[3]), int(m[4] or 32), int(n)))
     return out
 
 
@@ -179,7 +187,7 @@ def best_fixed(ds: Dataset, train_mats: set):
     c = ds.cand[ds.cand["matrix"].isin(train_mats)]
     samples = c.groupby(["matrix", "N"]).size().index
     best, best_score = None, np.inf
-    for cfg, g in c.groupby(["cf", "rpb", "vec"]):
+    for cfg, g in c.groupby(["cf", "rpb", "vec", "sub"]):
         reg = []
         for m, n in samples:
             t = time_of(ds, m, n, clamp(*cfg, n))
@@ -255,7 +263,7 @@ def model_rule(K: int, n: int, l2: float = L2_BYTES, rpb: int = 8) -> tuple[int,
     fits = [(cf, vec) for cf in (1, 2, 4, 8) for vec in (1, 2, 4)
             if 32 * cf * vec <= n and K * 32 * cf * vec * 4 <= l2 / 2]
     cf, vec = max(fits, key=lambda c: (c[0] * c[1], c[1]), default=(1, 1))
-    return clamp(cf, rpb, vec, n)
+    return clamp(cf, rpb, vec, 32, n)
 
 
 def evaluate(ds: Dataset, df: pd.DataFrame, depth: int | None = None, method: str = "portfolio", weighted: bool = False) -> dict:
@@ -309,8 +317,8 @@ def to_cpp(clf, meta: dict, trained_on: list | None = None, model: str = "all") 
         pad = "  " * ind
         if t.children_left[i] == -1:
             lab = clf.classes_[int(np.argmax(t.value[i][0]))]
-            m = re.match(r"crc_cf(\d+)_rpb(\d+)_v(\d+)", lab)
-            lines.append(f"{pad}return clamp_config({{{m[1]}, {m[2]}, {m[3]}}}, N);  // {lab}, {int(t.n_node_samples[i])} samples")
+            m = CFG_RE.match(lab)
+            lines.append(f"{pad}return clamp_config({{{m[1]}, {m[2]}, {m[3]}, {m[4] or 32}}}, N);  // {lab}, {int(t.n_node_samples[i])} samples")
             return
         feat = FEATURES[t.feature[i]]
         lines.append(f"{pad}if ({feat} <= {float(t.threshold[i])!r}) {{")
@@ -326,7 +334,7 @@ def to_cpp(clf, meta: dict, trained_on: list | None = None, model: str = "all") 
     return f"""// GENERATED by scripts/analysis/train_selector.py. Do not edit by hand; re-run the script.
 //
 // Decision tree (depth <= {clf.get_depth()}, {clf.get_n_leaves()} leaves) that picks our crc kernel's
-// (CF, RPB, VEC) from cheap matrix features. LDG is on and swizzle off, like the autotune grid it
+// (CF, RPB, VEC, SUB) from cheap matrix features. LDG is on and swizzle off, like the autotune grid it
 // was trained on (decision log D-093..D-097).
 {info}
 #pragma once
@@ -339,6 +347,7 @@ namespace gespmm {{
 
 struct SelectedConfig {{
   int cf, rpb, vec;
+  int sub = 32;  // lanes per row: 32, or 16 / 8 (sub-warp mapping) for N <= 32
 }};
 
 // Provenance, stamped into every benchmark run's metadata (bench_gpu), so an analysis can tell
@@ -346,9 +355,15 @@ struct SelectedConfig {{
 inline constexpr const char* kSelectorModel = "{model}";
 inline constexpr const char* kSelectorTrainedOn = "{','.join(trained_on or [])}";
 
-// Never wider than N; VEC must divide N (same rule as scripts/analysis/ana/selector.py::clamp).
+// Sub-warp only for N <= 32 (CF, VEC <= 2 there); never wider than N; VEC must divide N
+// (same rule as scripts/analysis/ana/selector.py::clamp).
 inline SelectedConfig clamp_config(SelectedConfig c, int N) {{
-  while (32 * c.cf * c.vec > N && (c.cf > 1 || c.vec > 1)) {{
+  if (N > 32) c.sub = 32;
+  if (c.sub != 32) {{
+    c.cf = std::min(c.cf, 2);
+    c.vec = std::min(c.vec, 2);
+  }}
+  while (c.sub * c.cf * c.vec > N && (c.cf > 1 || c.vec > 1)) {{
     if (c.vec > 1) c.vec /= 2;
     else c.cf /= 2;
   }}
@@ -371,9 +386,9 @@ def test_cases_cpp(clf, rows: pd.DataFrame) -> str:
     lines = []
     for (_, r), cfg in zip(rows.iterrows(), predict(clf, rows)):
         lines.append(f"    {{{float(r['mean_deg'])!r}, {float(r['cov'])!r}, {float(r['frac_lt32'])!r}, {int(r['M'])}, {int(r['N'])}, "
-                     f"{{{cfg[0]}, {cfg[1]}, {cfg[2]}}}}},  // {r['matrix']}")
+                     f"{{{cfg[0]}, {cfg[1]}, {cfg[2]}, {cfg[3]}}}}},  // {r['matrix']}")
     return ("// GENERATED by scripts/analysis/train_selector.py: Python's predictions, which the C++ tree must match.\n"
-            "// {mean_deg, cov, frac_lt32, M, N, {cf, rpb, vec}}\n" + "\n".join(lines) + "\n")
+            "// {mean_deg, cov, frac_lt32, M, N, {cf, rpb, vec, sub}}\n" + "\n".join(lines) + "\n")
 
 
 def meta_dict(ev: dict, df: pd.DataFrame) -> dict:

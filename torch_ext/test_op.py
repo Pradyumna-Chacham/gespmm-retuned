@@ -36,6 +36,14 @@ def check(name, A: sp.csr_matrix, Ns, configs):
         want = torch.sparse.mm(ref, X)
         dY = torch.randn_like(want)
         (gx_ref,) = torch.autograd.grad(want, X, dY)
+        with torch.no_grad():  # max aggregation vs gather + scatter_reduce(amax)
+            rows = torch.repeat_interleave(torch.arange(A.shape[0], device="cuda"), torch.as_tensor(np.diff(A.indptr), device="cuda"))
+            cols = torch.as_tensor(A.indices, device="cuda", dtype=torch.long)
+            vals = torch.as_tensor(A.data, device="cuda", dtype=torch.float32)
+            msg = vals[:, None] * X.detach()[cols]
+            want_max = torch.zeros(A.shape[0], N, device="cuda").scatter_reduce(0, rows[:, None].expand(-1, N), msg, "amax", include_self=False)
+            for cfg in ("selector", "paper", (1, 4, 4)):
+                close(spmm(g, X.detach(), cfg, reduce="max"), want_max, f"N={N} {cfg} max aggregation", rtol=1e-6, atol=1e-7)
         for cfg in configs:
             got = spmm(g, X, cfg)
             (gx,) = torch.autograd.grad(got, X, dY)
@@ -49,7 +57,7 @@ def main():
     a = ap.parse_args()
     torch.manual_seed(0)
     rng = np.random.default_rng(0)
-    configs = ["selector", "paper", (1, 1, 4), (4, 16, 1), (8, 2, 2)]
+    configs = ["selector", "paper", (1, 1, 4), (4, 16, 1), (8, 2, 2), (2, 4, 1, 8), (1, 2, 2, 16)]  # last two: sub-warp
     # rectangular, empty rows, one long row
     A = sp.random(300, 500, density=0.02, format="csr", random_state=1, dtype=np.float32)
     A = sp.vstack([A, sp.csr_matrix((5, 500), dtype=np.float32), sp.csr_matrix(rng.random((1, 500)).astype(np.float32))]).tocsr()

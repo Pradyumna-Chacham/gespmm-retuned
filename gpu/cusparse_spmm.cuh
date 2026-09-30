@@ -1,4 +1,5 @@
-// Vendor baseline: cuSPARSE generic SpMM (cusparseSpMM), row-major B and C, fp32.
+// Vendor baseline: cuSPARSE generic SpMM (cusparseSpMM), row-major B and C, fp32 (or fp16 data with
+// fp32 compute for the half-precision comparison, I-18: A's values, B and C all in CUDA_R_16F).
 // The paper's csrmm2 was removed in CUDA 12. Row-major output also removes the transpose the
 // paper had to discount. Each algorithm is set up separately; ALG3's preprocessing is timed apart
 // from the multiply. Algorithms that reject the problem report CUSPARSE_STATUS_NOT_SUPPORTED.
@@ -31,15 +32,15 @@ class CusparseSpmm {
   // Returns CUSPARSE_STATUS_SUCCESS when ready to run(). preprocess_ms is set for ALG3 (else 0).
   // A failed workspace allocation returns CUSPARSE_STATUS_ALLOC_FAILED.
   cusparseStatus_t setup(cusparseSpMMAlg_t alg, int M, int K, int N, int nnz, int* rowptr, int* colind,
-                         float* val, float* B, float* C, float* preprocess_ms) {
+                         void* val, void* B, void* C, float* preprocess_ms, cudaDataType data = CUDA_R_32F) {
     release();
     alg_ = alg;
     *preprocess_ms = 0;
     cusparseStatus_t s;
     if ((s = cusparseCreateCsr(&A_, M, K, nnz, rowptr, colind, val, CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I,
-                               CUSPARSE_INDEX_BASE_ZERO, CUDA_R_32F)) != CUSPARSE_STATUS_SUCCESS) return s;
-    if ((s = cusparseCreateDnMat(&B_, K, N, N, B, CUDA_R_32F, CUSPARSE_ORDER_ROW)) != CUSPARSE_STATUS_SUCCESS) return s;
-    if ((s = cusparseCreateDnMat(&C_, M, N, N, C, CUDA_R_32F, CUSPARSE_ORDER_ROW)) != CUSPARSE_STATUS_SUCCESS) return s;
+                               CUSPARSE_INDEX_BASE_ZERO, data)) != CUSPARSE_STATUS_SUCCESS) return s;
+    if ((s = cusparseCreateDnMat(&B_, K, N, N, B, data, CUSPARSE_ORDER_ROW)) != CUSPARSE_STATUS_SUCCESS) return s;
+    if ((s = cusparseCreateDnMat(&C_, M, N, N, C, data, CUSPARSE_ORDER_ROW)) != CUSPARSE_STATUS_SUCCESS) return s;
     size_t bytes = 0;
     if ((s = cusparseSpMM_bufferSize(h_, kOp, kOp, &alpha_, A_, B_, &beta_, C_, CUDA_R_32F, alg_, &bytes)) !=
         CUSPARSE_STATUS_SUCCESS) return s;

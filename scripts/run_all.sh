@@ -20,7 +20,9 @@
 #   X13  cross-generation on P4000 / 2080 SUPER / A4000 / 4060 Ti: X1 variants warm+cold, and the
 #        autotune sweep (X13a), on each GPU's own partition                       sub20
 #   X14  vertex order (locality): autotune + references, 15 graphs x 4 numberings   [data prep]
+#   X15  GPU strong scaling: best config + cuSPARSE on 8..36 SMs (green contexts) smscale8 [BEST]
 #   X16  per-warp timelines of the best configs, rows unsorted and swizzled     trace6 [BEST]
+#   X17  half precision: autotune + cuSPARSE with fp16 B and C                     sub20
 # phase2 (after phase1 finished; checks): on the login node train the selector on the training
 #   split, build build-arc-seltrain against it and submit X10 (selector on the held-out
 #   matrices); then train on all matrices, install into include/, rebuild build-arc and submit
@@ -103,12 +105,13 @@ phase1() {
   fi
 
   say "manifests"
-  local M_ALL M_SUB M_SCAL M_PROF M_TRACE
+  local M_ALL M_SUB M_SCAL M_PROF M_TRACE M_SMS
   M_ALL=$(manifest "$SET_ALL" all)
   M_SUB=$(manifest "$SET_SUB20" sub20)
   M_SCAL=$(manifest "$SET_SCALING" scaling)
   M_PROF=$(manifest "$SET_PROFILE" profile)
   M_TRACE=$(manifest "$SET_TRACE" trace)
+  M_SMS=$(manifest "$SET_SMSCALE" smscale)
 
   local nodes  # X12 pins one array per node: prefer idle, then partly used, then busy nodes
   nodes=$(sinfo -h -p "$PARTITION" -N -o '%N %t' 2>/dev/null | awk '$2 !~ /down|drain|fail|maint/ {
@@ -145,6 +148,10 @@ EOF
     VARIANTS="default,sched,blocked,simd" NS="$NS" THREADS=16
   submit X8 cpu "${P}X8" "$M_SCAL" "" "$CPU_CAP" "" \
     VARIANTS="default" NS="$NS" THREADS="$CPU_THREADS_SCALING"
+  submit X15 gpu "${P}X15" "$M_SMS" "afterok:BEST" "$GPU_CAP" "" \
+    VARIANTS="cusparse" NS="128,512" BEST_DIR="$BEST" EXTRA="--sm-counts $SM_COUNTS"
+  submit X17 gpu "${P}X17" "$M_SUB" "" "$GPU_CAP" "" \
+    VARIANTS="cusparse,paper,selector" NS="$NS" EXTRA="--autotune --precision f16"
   submit X16 gpu "${P}X16" "$M_TRACE" "afterok:BEST" "$GPU_CAP" "" \
     VARIANTS="crc_cf1_rpb4_v1" NS=128 BEST_DIR="$BEST" EXTRA="--trace results/raw/${P}X16"
   if [ -s "$LOCALITY_MANIFEST" ]; then  # vertex order: autotune + references on each relabeling

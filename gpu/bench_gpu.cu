@@ -7,6 +7,10 @@
 //   --variants LIST        comma-separated, see below (default legacy,paper,cusparse)
 //   --autotune             add every valid crc config (CF x RPB x VEC, LDG on) + naive CF1-8
 //   --swizzle-top K        re-run the K fastest crc configs of each N with row swizzle (default 3 with --autotune)
+//   --tile64-top K         re-run the K fastest crc configs of each N with 64-nonzero tiles, `_t64`, where
+//                          instantiated (CF 1-2, RPB 4/8; default 3 with --autotune)
+//   --split-top K          re-run the K fastest crc configs of each N with long-row split, `_sp1`, when the
+//                          matrix has rows longer than 512 nonzeros (default 3 with --autotune)
 //   --ldg-ablation         re-run the fastest crc config of each N with the other LDG setting
 //   --exp ID               experiment id recorded in every row (default adhoc)
 //   --skip-existing        exit at once if <out>.done exists (resume after a failed array)
@@ -19,6 +23,14 @@
 //   --trace DIR            no timing: each crc variant is launched once instrumented (per-warp
 //                          %globaltimer start/end and SM id for column block 0), rows unsorted and
 //                          swizzled, into DIR/<matrix>__<variant>_sw{0,1}_N<N>.trace (ana/trace.py)
+//   --precision f16        every variant in half precision: B and C fp16 (accumulation fp32); ours are
+//                          labelled _f16, cuSPARSE runs its fp16 SpMM as cusparse_f16_*; the authors'
+//                          kernels (fp32 only) are dropped. Validated against the fp16-rounded B.
+//   --op max               max aggregation (C[i,j] = max_k a_ik B[k,j], 0 for empty rows) with our kernels
+//                          only (cuSPARSE and the authors' kernels have no max); labels get _max
+//   --sm-counts LIST       also time every variant (not the authors' kernels, which launch on stream 0)
+//                          restricted to that many SMs via CUDA green contexts; rows timing_mode
+//                          sm<K> with K the SMs granted (8-SM steps on the 5060 Ti)
 //   --energy-ms T          after timing, one extra window of >= T ms of back-to-back launches for
 //                          energy per launch (NVML's energy counter is too coarse for the ~250 ms
 //                          timing window; without it energy = instantaneous power x time)
@@ -30,7 +42,8 @@
 //   paper                                  ours at the paper's settings: naive_cf1_rpb8 and
 //                                          crc_cf{1,2,4,8}_rpb8_v1_ldg0_sw0
 //   naive_cfX_rpbY                         our Algorithm 1
-//   crc_cfX_rpbY[_vV][_ldgL][_swS]         our Algorithms 2+3 (defaults v1, ldg1, sw0)
+//   crc_cfX_rpbY[_vV][_ldgL][_swS][_spP]   our Algorithms 2+3 (defaults v1, ldg1, sw0, sp0; sp1 = long rows
+//                                          split across warps, SplitPlan in gespmm.cuh)
 //   cusparse | cusparse_default | cusparse_csr_alg{1,2,3}
 //   selector                               the learned selector's choice for this matrix and N
 //                                          (include/selector_generated.hpp); row variant = "selector"
@@ -72,6 +85,7 @@
 #include "reference.hpp"
 #include "rng.hpp"
 #include "selector_generated.hpp"
+#include "green.hpp"
 #include "telemetry.hpp"
 
 using namespace gespmm;
@@ -90,12 +104,15 @@ namespace {
 struct Options {
   std::string matrix, out, variants = "legacy,paper,cusparse", device_name, exp = "adhoc";
   std::vector<int> Ns = {128, 256, 512};
-  int device = 0, warmup = 10, trials = 5, swizzle_top = -1;
+  int device = 0, warmup = 10, trials = 5, swizzle_top = -1, split_top = -1, tile64_top = -1;
   double target_ms = 50;
   bool autotune = false, ldg_ablation = false, skip_existing = false, profile = false;
   bool cold = false, graph = false, device_set = false;
   double energy_ms = 0;
   std::string trace;  // --trace DIR: per-warp timelines instead of timing
+  bool f16 = false;   // --precision f16: B, C (and cuSPARSE's A values) in half precision (I-18)
+  std::vector<int> sm_counts;  // --sm-counts: also time on green-context SM partitions (I-12)
+  bool op_max = false;         // --op max: max aggregation instead of sum (I-16)
 };
 
 enum class Kind { Legacy, Ours, Cusparse, Selector };
@@ -107,6 +124,7 @@ struct Variant {
   int alg = 0;            // Cusparse: index into kCusparseAlgs
   std::string label;
   double pre_ms = kNaN;   // selector: host time to compute the features and walk the tree
+  bool half = false;      // Cusparse: fp16 data (--precision f16); ours carry it in cfg.half
 };
 
 Variant ours(const KernelConfig& c) { return {Kind::Ours, 0, c, 0, c.name()}; }
@@ -124,7 +142,7 @@ std::vector<std::string> split(const std::string& s) {
   return out;
 }
 
-// crc_cf2_rpb8, crc_cf2_rpb8_v4, crc_cf2_rpb8_v4_ldg0_sw1, ...
+// crc_cf2_rpb8, crc_cf2_rpb8_v4, crc_cf2_rpb8_v4_ldg0_sw1, crc_cf1_rpb4_v1_ldg1_sw0_sp1, ...
 bool parse_crc(const std::string& t, KernelConfig& c) {
   if (t.rfind("crc_cf", 0) != 0) return false;
   c = KernelConfig{};
@@ -137,6 +155,9 @@ bool parse_crc(const std::string& t, KernelConfig& c) {
     if (std::sscanf(rest.c_str(), "_v%d%n", &v, &m) == 1) c.vec = v;
     else if (std::sscanf(rest.c_str(), "_ldg%d%n", &v, &m) == 1) c.ldg = v != 0;
     else if (std::sscanf(rest.c_str(), "_sw%d%n", &v, &m) == 1) c.swizzle = v != 0;
+    else if (std::sscanf(rest.c_str(), "_sp%d%n", &v, &m) == 1) c.split = v != 0;
+    else if (std::sscanf(rest.c_str(), "_sub%d%n", &v, &m) == 1) c.sub = v;
+    else if (std::sscanf(rest.c_str(), "_t%d%n", &v, &m) == 1) c.tile = v;
     else return false;
     rest = rest.substr(size_t(m));
   }
@@ -176,7 +197,8 @@ std::vector<Variant> parse_variants(const std::string& spec) {
   return out;
 }
 
-// Every crc config worth running at this N (LDG on, no swizzle) + naive CF 1-8 at RPB 8.
+// Every crc config worth running at this N (LDG on, no swizzle) + naive CF 1-8 at RPB 8, + sub-warp
+// configs (16 / 8 lanes per row) when N <= 32.
 // A block column spans 32*CF*VEC outputs; configs wider than N only idle lanes, except the
 // narrowest one, which must exist for small N.
 std::vector<Variant> autotune_grid(int N) {
@@ -191,6 +213,17 @@ std::vector<Variant> autotune_grid(int N) {
       if (32 * cf * vec > N && !(cf == 1 && vec == 1)) continue;
       for (int rpb : {1, 2, 4, 8, 16}) v.push_back(ours({true, cf, rpb, vec, true, false}));
     }
+  // Sub-warp mapping (I-13) for small N: 16 or 8 lanes per row, 2 or 4 rows per warp.
+  for (int sub : {16, 8})
+    for (int cf : {1, 2})
+      for (int vec : {1, 2}) {
+        if (N > 32 || N % vec != 0 || sub * cf * vec > N) continue;  // small N only; no idle columns
+        for (int rpb : {1, 2, 4, 8, 16}) {
+          KernelConfig c{true, cf, rpb, vec, true, false};
+          c.sub = sub;
+          v.push_back(ours(c));
+        }
+      }
   return v;
 }
 
@@ -210,11 +243,24 @@ Options parse_args(int argc, char** argv) {
     } else if (k == "--variants") o.variants = val();
     else if (k == "--autotune") o.autotune = true;
     else if (k == "--swizzle-top") o.swizzle_top = std::atoi(val().c_str());
+    else if (k == "--split-top") o.split_top = std::atoi(val().c_str());
+    else if (k == "--tile64-top") o.tile64_top = std::atoi(val().c_str());
     else if (k == "--ldg-ablation") o.ldg_ablation = true;
     else if (k == "--exp") o.exp = val();
     else if (k == "--skip-existing") o.skip_existing = true;
     else if (k == "--profile") o.profile = true;
     else if (k == "--trace") o.trace = val();
+    else if (k == "--op") {
+      const std::string op = val();
+      if (op != "sum" && op != "max") throw std::runtime_error("--op must be sum or max");
+      o.op_max = op == "max";
+    } else if (k == "--sm-counts")
+      for (const auto& t : split(val())) o.sm_counts.push_back(std::atoi(t.c_str()));
+    else if (k == "--precision") {
+      const std::string pr = val();
+      if (pr != "f32" && pr != "f16") throw std::runtime_error("--precision must be f32 or f16");
+      o.f16 = pr == "f16";
+    }
     else if (k == "--energy-ms") o.energy_ms = std::stod(val());
     else if (k == "--timing") {
       for (const auto& m : split(val())) {
@@ -235,6 +281,9 @@ Options parse_args(int argc, char** argv) {
   }
   if (o.matrix.empty() || o.out.empty()) throw std::runtime_error("--matrix and --out are required");
   if (o.swizzle_top < 0) o.swizzle_top = o.autotune ? 3 : 0;
+  if (o.split_top < 0) o.split_top = o.autotune ? 3 : 0;
+  if (o.tile64_top < 0) o.tile64_top = o.autotune ? 3 : 0;
+  if (o.f16 && o.op_max) throw std::runtime_error("--precision f16 and --op max can't be combined (no fp16 max kernels)");
   return o;
 }
 
@@ -277,6 +326,9 @@ Timing time_launches(F&& launch, const Options& o, Telemetry* tel = nullptr, Tel
 }
 
 constexpr int kColdReps = 20;
+// fp16 runs: C is rounded to half (2^-11 of |c| <= sum|a*b|) and cuSPARSE also rounds A's values (another
+// 2^-11 of sum|a*b|), so the tolerance grows by 1.5e-3 * sum|a*b| (> 2^-10).
+constexpr double kHalfRelTol = 1.5e-3;
 
 // Evicts L2 by reading a buffer twice its size. Read-only, so it leaves clean lines behind and the
 // timed kernel pays no write-back of flush data; the conditional store keeps the loads alive.
@@ -366,6 +418,27 @@ Stats time_graph(F&& launch, int iters, int trials, bool* ok) {
   return stats_of(per_launch);
 }
 
+// Back-to-back launches on a given stream (a green-context partition's): per-launch time per trial.
+template <typename F>
+Stats time_on_stream(F&& launch, cudaStream_t s, int iters, int trials) {
+  cudaEvent_t e0, e1;
+  CUDA_OK(cudaEventCreate(&e0));
+  CUDA_OK(cudaEventCreate(&e1));
+  std::vector<double> per;
+  for (int t = 0; t < trials; ++t) {
+    CUDA_OK(cudaEventRecord(e0, s));
+    for (int i = 0; i < iters; ++i) launch();
+    CUDA_OK(cudaEventRecord(e1, s));
+    CUDA_OK(cudaEventSynchronize(e1));
+    float ms = 0;
+    CUDA_OK(cudaEventElapsedTime(&ms, e0, e1));
+    per.push_back(double(ms) / iters);
+  }
+  cudaEventDestroy(e0);
+  cudaEventDestroy(e1);
+  return stats_of(per);
+}
+
 const void* legacy_fn(int m) {
   switch (m) {
     case 0: return reinterpret_cast<const void*>(legacy::spmm_test0<float>);
@@ -396,19 +469,33 @@ void write_meta(const Options& o, const cudaDeviceProp& p, const std::string& ma
                "\"mem_clock_mhz\":%d,\"bus_bits\":%d,\"driver\":%d,\"runtime\":%d,\"cusparse\":%d,"
                "\"warmup\":%d,\"trials\":%d,\"target_ms\":%g,\"variants\":\"%s\",\"autotune\":%d,"
                "\"selector_model\":\"%s\",\"selector_trained_on\":\"%s\",\"timing\":\"warm%s%s\",\"cold_reps\":%d,"
-               "\"energy_ms\":%g,\"nvml\":%d}\n",
+               "\"energy_ms\":%g,\"nvml\":%d,\"precision\":\"%s\",\"op\":\"%s\"}\n",
                now_iso().c_str(), run_id.c_str(), o.exp.c_str(), git_commit(), hostname().c_str(),
                std::getenv("SLURM_ARRAY_JOB_ID") ? std::getenv("SLURM_ARRAY_JOB_ID") : "",
                std::getenv("SLURM_ARRAY_TASK_ID") ? std::getenv("SLURM_ARRAY_TASK_ID") : "", matrix.c_str(), p.name,
                uuid, p.major, p.minor, p.multiProcessorCount, p.l2CacheSize / 1048576.0,
                p.totalGlobalMem / 1073741824.0, clock_khz / 1000, mem_khz / 1000, bus, driver, runtime, csp, o.warmup,
                o.trials, o.target_ms, o.variants.c_str(), int(o.autotune), kSelectorModel, kSelectorTrainedOn,
-               o.cold ? ",cold" : "", o.graph ? ",graph" : "", kColdReps, o.energy_ms, int(nvml));
+               o.cold ? ",cold" : "", o.graph ? ",graph" : "", kColdReps, o.energy_ms, int(nvml), o.f16 ? "f16" : "f32", o.op_max ? "max" : "sum");
   std::fclose(f);
 }
 
 // Copy the rows the validator will look at back to the host (all of them, or the sample).
 // The host buffer is left uninitialised elsewhere so large sampled problems don't touch M*N floats.
+// fp16 output -> float host rows (the validator works in float).
+void fetch_checked_rows_h(const __half* dC, float* hC, int M, int N, const CheckRows& cr) {
+  std::vector<__half> row(static_cast<size_t>(N) * (cr.full ? size_t(M) : 1));
+  if (cr.full) {
+    CUDA_OK(cudaMemcpy(row.data(), dC, row.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+    for (size_t k = 0; k < row.size(); ++k) hC[k] = __half2float(row[k]);
+    return;
+  }
+  for (int i : cr.rows) {
+    CUDA_OK(cudaMemcpy(row.data(), dC + size_t(i) * N, size_t(N) * sizeof(__half), cudaMemcpyDeviceToHost));
+    for (int j = 0; j < N; ++j) hC[size_t(i) * N + j] = __half2float(row[size_t(j)]);
+  }
+}
+
 void fetch_checked_rows(const float* dC, float* hC, int M, int N, const CheckRows& cr) {
   if (cr.full) {
     CUDA_OK(cudaMemcpy(hC, dC, size_t(M) * N * sizeof(float), cudaMemcpyDeviceToHost));
@@ -428,8 +515,12 @@ struct Bench {
   cusparseHandle_t handle = nullptr;
   int *d_rowptr = nullptr, *d_colind = nullptr;
   float* d_val = nullptr;
+  __half* d_valh = nullptr;                   // fp16 copy of A's values, for cuSPARSE's fp16 SpMM
+  __half *d_Bh = nullptr, *d_Ch = nullptr;    // per N, --precision f16
   RowPerm perm;
   float perm_ms = 0;
+  SplitPlan splan;  // long-row split (I-20), built once per matrix
+  float split_ms = 0;
   CsvWriter* csv = nullptr;
   int wrong = 0;
   Telemetry tel;
@@ -438,6 +529,9 @@ struct Bench {
   double peak_gbs = 0;
   const ReferenceCache* cache = nullptr;
   double feat_ms = 0;  // host time of compute_features (the selector's input)
+  // Stream the launch lambdas use: the per-thread default stream, or a green-context partition's.
+  cudaStream_t cur_stream = cudaStreamPerThread;
+  GreenPartitions green;
 
   // Registers, shared memory, resident blocks per SM, theoretical occupancy, waves (Must item I-3).
   void fill_resources(ResultRow& r, const void* fn, size_t dyn_smem) const {
@@ -564,16 +658,28 @@ struct Bench {
       }
       const int* p = cfg.swizzle ? perm.perm() : nullptr;
       if (cfg.swizzle) r.preprocess_ms = perm_ms;
-      if (v.label == "selector") r.preprocess_ms = v.pre_ms;  // the selector's own cost (I-14)
-      launch = [=] { launch_gespmm(cfg, A.M, N, d_rowptr, d_colind, d_val, d_B, d_C, p); };
+      if (v.label.rfind("selector", 0) == 0) r.preprocess_ms = v.pre_ms;  // the selector's own cost (I-14)
+      if (cfg.half) {
+        __half *hB = d_Bh, *hC2 = d_Ch;
+        launch = [=] { launch_gespmm_h(cfg, A.M, N, d_rowptr, d_colind, d_val, hB, hC2, p, cur_stream); };
+      } else if (cfg.split) {  // three kernels: short rows, chunks, reduction (its own row order: no RowPerm)
+        r.preprocess_ms = split_ms;
+        const SplitPlan* sp = &splan;
+        launch = [=] { sp->launch(cfg, N, d_rowptr, d_colind, d_val, d_B, d_C, cur_stream); };
+      } else {
+        launch = [=] { launch_gespmm(cfg, A.M, N, d_rowptr, d_colind, d_val, d_B, d_C, p, cur_stream); };
+      }
       const dim3 g = grid_of(cfg, A.M, N), b = block_of(cfg);
       r.grid_x = int(g.x); r.grid_y = int(g.y); r.block_x = int(b.x); r.block_y = int(b.y);
       fill_resources(r, kernel_ptr(cfg), 0);
     } else {
       csp.reset(new CusparseSpmm(handle));
       float pre_ms = 0;
-      cusparseStatus_t s = csp->setup(kCusparseAlgs[v.alg].alg, A.M, A.K, N, int(A.nnz), d_rowptr, d_colind, d_val,
-                                      d_B, d_C, &pre_ms);
+      cusparseStatus_t s =
+          v.half ? csp->setup(kCusparseAlgs[v.alg].alg, A.M, A.K, N, int(A.nnz), d_rowptr, d_colind, d_valh, d_Bh, d_Ch,
+                              &pre_ms, CUDA_R_16F)
+                 : csp->setup(kCusparseAlgs[v.alg].alg, A.M, A.K, N, int(A.nnz), d_rowptr, d_colind, d_val, d_B, d_C,
+                              &pre_ms);
       if (s != CUSPARSE_STATUS_SUCCESS) {
         r.status = s == CUSPARSE_STATUS_ALLOC_FAILED ? "oom" : "unsupported";
         csv->write(r);
@@ -582,11 +688,16 @@ struct Bench {
       }
       r.preprocess_ms = pre_ms;
       CusparseSpmm* raw = csp.get();
-      launch = [raw] { raw->run(); };
+      launch = [raw, this] {
+        cusparseSetStream(handle, cur_stream);
+        raw->run();
+      };
     }
 
     // Correctness gate: poison C, one launch (timed as t_first), compare with the reference.
-    CUDA_OK(cudaMemset(d_C, 0xFF, size_t(A.M) * N * sizeof(float)));  // 0xFFFFFFFF = NaN
+    const bool hv = (v.kind == Kind::Ours && v.cfg.half) || (v.kind == Kind::Cusparse && v.half);
+    if (hv) CUDA_OK(cudaMemset(d_Ch, 0xFF, size_t(A.M) * N * sizeof(__half)));  // 0xFFFF = NaN
+    else CUDA_OK(cudaMemset(d_C, 0xFF, size_t(A.M) * N * sizeof(float)));       // 0xFFFFFFFF = NaN
     cudaEvent_t e0, e1;
     CUDA_OK(cudaEventCreate(&e0));
     CUDA_OK(cudaEventCreate(&e1));
@@ -609,8 +720,13 @@ struct Bench {
     cudaEventDestroy(e1);
     r.t_first_ms = first;
 
-    fetch_checked_rows(d_C, hC, A.M, N, cr);
-    const Validation val = cache && cache->ok() ? cache->validate(hC) : validate_spmm(A, B.data(), hC, N, cr);
+    if (hv) fetch_checked_rows_h(d_Ch, hC, A.M, N, cr);
+    else fetch_checked_rows(d_C, hC, A.M, N, cr);
+    const double rel = hv ? kHalfRelTol : 0.0;  // fp16 output (and cuSPARSE's fp16 A) rounding
+    const bool mx = v.kind == Kind::Ours && v.cfg.max;
+    const Validation val = mx ? validate_spmm_max(A, B.data(), hC, N, cr)
+                           : cache && cache->ok() ? cache->validate(hC, rel)
+                                                  : validate_spmm(A, B.data(), hC, N, cr, rel);
     r.correct = val.ok ? 1 : 0;
     r.max_err = val.max_rel_err;
     if (!val.ok) {
@@ -623,7 +739,7 @@ struct Bench {
     }
 
     if (!o.trace.empty()) {  // per-warp timelines (I-10); no timing rows
-      if (v.kind == Kind::Ours && v.cfg.crc) {
+      if (v.kind == Kind::Ours && v.cfg.crc && !v.cfg.split && v.cfg.sub == 32) {
         for (int sw = 0; sw < 2; ++sw) write_trace(v, N, d_B, d_C, sw);
         r.timing_mode = "trace";
         csv->write(r);
@@ -700,6 +816,20 @@ struct Bench {
       csv->write(g);
       std::fprintf(stderr, "N=%-4d %-28s %9.4f ms (graph%s)\n", N, v.label.c_str(), g.time_ms_med, ok ? "" : ": capture failed");
     }
+    if (v.kind != Kind::Legacy)  // SM-count scaling: the same launches confined to k SMs
+      for (const SmPartition& part : green.parts()) {
+        ResultRow k = timing_copy(r, ("sm" + std::to_string(part.sms)).c_str());
+        cur_stream = part.stream;
+        for (int w = 0; w < 3; ++w) launch();
+        apply_stats(k, time_on_stream(launch, part.stream, t.iters, o.trials));
+        cur_stream = cudaStreamPerThread;
+        CUDA_OK(cudaStreamSynchronize(part.stream));
+        k.trials = o.trials;
+        k.iters = t.iters;
+        finish(k, N);
+        csv->write(k);
+        std::fprintf(stderr, "N=%-4d %-28s %9.4f ms (%d SMs)\n", N, v.label.c_str(), k.time_ms_med, part.sms);
+      }
     return r;
   }
 };
@@ -760,6 +890,15 @@ int main(int argc, char** argv) {
   }
   cusparseSetStream(b.handle, cudaStreamPerThread);  // same stream as every other launch (graph capture)
   if (!b.tel.init(b.prop)) std::fprintf(stderr, "bench_gpu: NVML unavailable, telemetry columns stay empty\n");
+  if (!o.sm_counts.empty()) {
+    if (b.green.init(o.device, o.sm_counts)) {
+      std::fprintf(stderr, "green contexts:");
+      for (const auto& p : b.green.parts()) std::fprintf(stderr, " %d", p.sms);
+      std::fprintf(stderr, " SMs\n");
+    } else {
+      std::fprintf(stderr, "bench_gpu: green contexts unavailable, --sm-counts ignored\n");
+    }
+  }
   {
     int mem_khz = 0, bus = 0;
     cudaDeviceGetAttribute(&mem_khz, cudaDevAttrMemoryClockRate, o.device);
@@ -784,6 +923,17 @@ int main(int argc, char** argv) {
   CUDA_OK(cudaMemcpy(b.d_colind, A.colind.data(), size_t(A.nnz) * sizeof(int), cudaMemcpyHostToDevice));
   CUDA_OK(cudaMemcpy(b.d_val, A.val.data(), size_t(A.nnz) * sizeof(float), cudaMemcpyHostToDevice));
   b.perm_ms = b.perm.build(b.d_rowptr, A.M, b.feat.max_deg);  // swizzle preprocessing, once per matrix
+  b.split_ms = b.splan.build(A.M, A.rowptr.data(), A.colind.data(), A.val.data(),
+                             *std::max_element(o.Ns.begin(), o.Ns.end()));  // long-row split plan (I-20)
+  if (b.splan.n_long())
+    std::fprintf(stderr, "split plan: %d long rows (> %d nnz) in %d chunks, %.2f ms\n", b.splan.n_long(), kSplitChunk,
+                 b.splan.n_chunks(), b.split_ms);
+  if (o.f16) {  // fp16 copy of A's values for cuSPARSE (ours keeps A in fp32)
+    std::vector<__half> vh(std::max<size_t>(1, size_t(A.nnz)));
+    for (size_t k = 0; k < size_t(A.nnz); ++k) vh[k] = __float2half_rn(A.val[k]);
+    CUDA_OK(cudaMalloc(&b.d_valh, vh.size() * sizeof(__half)));
+    CUDA_OK(cudaMemcpy(b.d_valh, vh.data(), vh.size() * sizeof(__half), cudaMemcpyHostToDevice));
+  }
   CUDA_OK(cudaGetLastError());
 
   for (int N : o.Ns) {
@@ -801,11 +951,51 @@ int main(int argc, char** argv) {
       const auto ts0 = std::chrono::steady_clock::now();
       const SelectedConfig sc = select_config(b.feat, N);  // resolved per N from cheap features
       const double sel_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
-      Variant sv{Kind::Ours, 0, KernelConfig{true, sc.cf, sc.rpb, sc.vec, true, false}, 0, "selector", b.feat_ms + sel_ms};
+      KernelConfig scfg{true, sc.cf, sc.rpb, sc.vec, true, false};
+      scfg.sub = sc.sub;
+      Variant sv{Kind::Ours, 0, scfg, 0, "selector", b.feat_ms + sel_ms};
       add(sv);
     }
     if (o.autotune)
       for (const auto& v : autotune_grid(N)) add(v);
+    if (o.op_max) {  // max aggregation: only our crc kernel has it (instantiated set: fp32, full warps, CF <= 4)
+      std::vector<Variant> mv;
+      std::set<std::string> mseen;
+      for (Variant v : vs) {
+        if (v.kind != Kind::Ours || !v.cfg.crc) continue;
+        v.cfg.max = true;
+        v.cfg.sub = 32;
+        v.cfg.split = false;
+        v.cfg.ldg = true;
+        v.cfg.cf = std::min(v.cfg.cf, 4);
+        v.label = v.label == "selector" ? "selector_max" : v.cfg.name();
+        if (mseen.insert(v.label).second) mv.push_back(v);
+      }
+      vs.swap(mv);
+      seen.swap(mseen);
+    }
+    if (o.f16) {  // the same list in half precision (instantiated set: crc, full warps, CF <= 4, LDG on)
+      std::vector<Variant> hv;
+      std::set<std::string> hseen;
+      for (Variant v : vs) {
+        if (v.kind == Kind::Legacy) continue;  // the authors' kernels are fp32 only
+        if (v.kind == Kind::Ours) {
+          if (!v.cfg.crc) continue;
+          v.cfg.half = true;
+          v.cfg.sub = 32;
+          v.cfg.split = false;
+          v.cfg.ldg = true;
+          v.cfg.cf = std::min(v.cfg.cf, 4);
+          v.label = v.label == "selector" ? "selector_f16" : v.cfg.name();
+        } else if (v.kind == Kind::Cusparse) {
+          v.half = true;
+          v.label = "cusparse_f16" + v.label.substr(std::string("cusparse").size());
+        }
+        if (hseen.insert(v.label).second) hv.push_back(v);
+      }
+      vs.swap(hv);
+      seen.swap(hseen);
+    }
 
     float *d_B = nullptr, *d_C = nullptr;
     if (cudaMalloc(&d_B, size_t(A.K) * N * sizeof(float)) != cudaSuccess ||
@@ -820,7 +1010,17 @@ int main(int argc, char** argv) {
       }
       continue;
     }
-    const std::vector<float> B = make_dense(size_t(A.K), size_t(N));
+    std::vector<float> B = make_dense(size_t(A.K), size_t(N));
+    if (o.f16) {  // every variant sees the fp16-rounded B, and so does the reference
+      std::vector<__half> Bh(B.size());
+      for (size_t k = 0; k < B.size(); ++k) {
+        Bh[k] = __float2half_rn(B[k]);
+        B[k] = __half2float(Bh[k]);
+      }
+      CUDA_OK(cudaMalloc(&b.d_Bh, Bh.size() * sizeof(__half)));
+      CUDA_OK(cudaMalloc(&b.d_Ch, size_t(A.M) * N * sizeof(__half)));
+      CUDA_OK(cudaMemcpy(b.d_Bh, Bh.data(), Bh.size() * sizeof(__half), cudaMemcpyHostToDevice));
+    }
     CUDA_OK(cudaMemcpy(d_B, B.data(), B.size() * sizeof(float), cudaMemcpyHostToDevice));
     const CheckRows cr = select_check_rows(A, N);
     std::unique_ptr<float[]> hC(new float[size_t(A.M) * N]);
@@ -830,7 +1030,7 @@ int main(int argc, char** argv) {
     std::vector<std::pair<double, KernelConfig>> crc_times;  // for the follow-up passes
     for (const auto& v : vs) {
       ResultRow r = b.run(v, N, d_B, d_C, B, cr, hC.get());
-      if (!o.profile && v.kind == Kind::Ours && v.cfg.crc && !v.cfg.swizzle && r.correct == 1 && r.status == "ok")
+      if (!o.profile && v.kind == Kind::Ours && v.cfg.crc && !v.cfg.swizzle && !v.cfg.split && r.correct == 1 && r.status == "ok")
         crc_times.push_back({r.time_ms_med, v.cfg});
     }
     std::sort(crc_times.begin(), crc_times.end(), [](const auto& a, const auto& b2) { return a.first < b2.first; });
@@ -841,17 +1041,35 @@ int main(int argc, char** argv) {
       c.swizzle = true;
       if (seen.insert(c.name()).second) b.run(ours(c), N, d_B, d_C, B, cr, hC.get());
     }
+    // Follow-up 1b: the fastest configs with long rows split across warps (only if there are any).
+    for (int k = 0; !o.f16 && !o.op_max && b.splan.n_long() && k < o.split_top && k < int(crc_times.size()); ++k) {
+      KernelConfig c = crc_times[size_t(k)].second;
+      c.split = true;
+      if (seen.insert(c.name()).second) b.run(ours(c), N, d_B, d_C, B, cr, hC.get());
+    }
+    // Follow-up 1c: the fastest configs with 64-wide tiles (where instantiated: CF 1-2, RPB 4 or 8).
+    for (int k = 0, tried = 0; !o.f16 && !o.op_max && tried < o.tile64_top && k < int(crc_times.size()); ++k) {
+      KernelConfig c = crc_times[size_t(k)].second;
+      c.tile = 64;
+      if (c.sub != 32 || !config_valid(c, N)) continue;
+      ++tried;
+      if (seen.insert(c.name()).second) b.run(ours(c), N, d_B, d_C, B, cr, hC.get());
+    }
     // Follow-up 2: the fastest config with the other LDG setting.
-    if (o.ldg_ablation && !crc_times.empty()) {
+    if (o.ldg_ablation && !o.f16 && !o.op_max && !crc_times.empty()) {
       KernelConfig c = crc_times.front().second;
       c.ldg = !c.ldg;
       if (seen.insert(c.name()).second) b.run(ours(c), N, d_B, d_C, B, cr, hC.get());
     }
     cudaFree(d_B);
     cudaFree(d_C);
+    if (b.d_Bh) cudaFree(b.d_Bh);
+    if (b.d_Ch) cudaFree(b.d_Ch);
+    b.d_Bh = b.d_Ch = nullptr;
   }
 
   if (b.d_flush) cudaFree(b.d_flush);
+  if (b.d_valh) cudaFree(b.d_valh);
   cudaFree(b.d_rowptr);
   cudaFree(b.d_colind);
   cudaFree(b.d_val);

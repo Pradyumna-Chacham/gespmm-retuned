@@ -71,7 +71,9 @@ struct Validation {
 };
 
 // C must be the full M x N output (row-major, leading dimension N).
-inline Validation validate_spmm(const Csr& A, const float* B, const float* C, int N, const CheckRows& cr) {
+// rel_extra widens the tolerance by rel_extra * sum|a*b| (fp16 runs: output and value rounding, I-18).
+inline Validation validate_spmm(const Csr& A, const float* B, const float* C, int N, const CheckRows& cr,
+                                double rel_extra = 0) {
   Validation v;
   const int nrows = int(cr.rows.size());
   int64_t bad = 0;
@@ -96,7 +98,7 @@ inline Validation validate_spmm(const Csr& A, const float* B, const float* C, in
       const float* c = C + size_t(i) * N;
       for (int j = 0; j < N; ++j) {
         const double err = std::fabs(double(c[j]) - ref[j]);
-        if (!(err <= spmm_tolerance(A.row_len(i), refabs[j]))) {  // also catches NaN
+        if (!(err <= spmm_tolerance(A.row_len(i), refabs[j]) + rel_extra * refabs[j])) {  // also catches NaN
           ++bad;
 #pragma omp critical(gespmm_first_bad)
           if (first_bad_row < 0 || i < first_bad_row) first_bad_row = i;
@@ -121,7 +123,7 @@ inline Validation validate_spmm(const Csr& A, const float* B, const float* C, in
         refabs += std::fabs(t);
       }
       double err = std::fabs(double(C[size_t(i) * N + j]) - ref);
-      if (!(err <= spmm_tolerance(A.row_len(i), refabs))) {
+      if (!(err <= spmm_tolerance(A.row_len(i), refabs) + rel_extra * refabs)) {
         v.first_bad = "row " + std::to_string(i) + " col " + std::to_string(j) + ": got " +
                       std::to_string(C[size_t(i) * N + j]) + " ref " + std::to_string(ref);
         break;
@@ -133,6 +135,47 @@ inline Validation validate_spmm(const Csr& A, const float* B, const float* C, in
 
 inline Validation validate_spmm(const Csr& A, const float* B, const float* C, int N) {
   return validate_spmm(A, B, C, N, select_check_rows(A, N));
+}
+
+// Max aggregation (I-16): C[i,j] = max_k a_ik * B[k,j], 0 for an empty row. There is no summation, so
+// the only rounding is the fp32 product itself: |c - ref| <= 1e-6 |ref| + 1e-7.
+inline Validation validate_spmm_max(const Csr& A, const float* B, const float* C, int N, const CheckRows& cr) {
+  Validation v;
+  const int nrows = int(cr.rows.size());
+  int64_t bad = 0;
+  double worst = 0;
+  int first_bad_row = -1;
+#pragma omp parallel reduction(+ : bad) reduction(max : worst)
+  {
+    std::vector<double> ref(static_cast<size_t>(N));
+#pragma omp for schedule(dynamic, 16)
+    for (int r = 0; r < nrows; ++r) {
+      const int i = cr.rows[r];
+      std::fill(ref.begin(), ref.end(), A.row_len(i) ? -INFINITY : 0.0);
+      for (int p = A.rowptr[i]; p < A.rowptr[i + 1]; ++p) {
+        const double a = A.val[p];
+        const float* b = B + size_t(A.colind[p]) * N;
+        for (int j = 0; j < N; ++j) ref[j] = std::max(ref[j], a * b[j]);
+      }
+      const float* c = C + size_t(i) * N;
+      for (int j = 0; j < N; ++j) {
+        const double err = std::fabs(double(c[j]) - ref[j]);
+        if (!(err <= 1e-6 * std::fabs(ref[j]) + 1e-7)) {
+          ++bad;
+#pragma omp critical(gespmm_max_first_bad)
+          if (first_bad_row < 0 || i < first_bad_row) first_bad_row = i;
+        }
+        const double rel = err / std::max(std::fabs(ref[j]), 1e-30);
+        worst = std::isnan(err) ? INFINITY : std::max(worst, rel);
+      }
+    }
+  }
+  v.n_checked = int64_t(nrows) * N;
+  v.n_bad = bad;
+  v.max_rel_err = worst;
+  v.ok = bad == 0;
+  if (first_bad_row >= 0) v.first_bad = "row " + std::to_string(first_bad_row) + " (max aggregation)";
+  return v;
 }
 
 // The reference for one (matrix, N), computed once and reused for every variant (autotune checks
@@ -173,7 +216,7 @@ class ReferenceCache {
   }
   bool ok() const { return ok_; }
 
-  Validation validate(const float* C) const {
+  Validation validate(const float* C, double rel_extra = 0) const {
     Validation v;
     const int nrows = int(cr_.rows.size());
     int64_t bad = 0;
@@ -186,7 +229,7 @@ class ReferenceCache {
       for (int j = 0; j < N_; ++j) {
         const double ref = ref_[size_t(k) * N_ + j], ra = abs_[size_t(k) * N_ + j];
         const double err = std::fabs(double(c[j]) - ref);
-        if (!(err <= spmm_tolerance(A_.row_len(i), ra) + 1e-7 * std::fabs(ref))) {  // + float storage of ref
+        if (!(err <= spmm_tolerance(A_.row_len(i), ra) + 1e-7 * std::fabs(ref) + rel_extra * ra)) {  // + float storage
           ++bad;
 #pragma omp critical(gespmm_cache_first_bad)
           if (first_bad_k < 0 || k < first_bad_k || (k == first_bad_k && j < first_bad_j)) {

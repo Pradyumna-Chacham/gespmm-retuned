@@ -100,7 +100,7 @@ if(GESPMM_HAVE_CUDA)
 
   add_executable(bench_gpu gpu/bench_gpu.cu)
   target_include_directories(bench_gpu PRIVATE gpu)
-  target_link_libraries(bench_gpu PRIVATE gespmm_common CUDA::cudart CUDA::cusparse CUDA::nvml)
+  target_link_libraries(bench_gpu PRIVATE gespmm_common CUDA::cudart CUDA::cusparse CUDA::nvml CUDA::cuda_driver)
   # OpenMP::OpenMP_CXX only adds -fopenmp for C++ sources; the host-side validator in this .cu
   # file needs it too. Per-thread default stream: every launch (including the authors' verbatim
   # stream-0 launches) goes to cudaStreamPerThread, which can be captured into a CUDA graph.

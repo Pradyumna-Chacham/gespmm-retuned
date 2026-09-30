@@ -81,6 +81,8 @@ def make_sets(datasets: str, out: str) -> dict[str, list[str]]:
         # dress rehearsal: 5 small matrices of different origin and skew
         "mini": ["cora", "ca-HepPh", "grid_d4_cov4", "paper_er_m14_d10", "p2p-Gnutella31"],
         "mini_ncu": ["cora", "grid_d4_cov4"],
+        # X15 GPU strong scaling by SM count (green contexts): 8 matrices with enough work, spread over nnz
+        "smscale8": [r["matrix"] for r in pick_quantiles(big, "nnz", 8)],
         # X16 warp timelines: uniform vs skewed, small to large
         "trace6": ["cora", "pubmed", "web-Google", "wiki-Talk", "grid_d16_cov0", "grid_d16_cov4"],
         # X14 locality: 15 square SNAP graphs evenly spread over nnz (1e5..3e7), each also relabeled

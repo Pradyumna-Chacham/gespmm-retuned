@@ -55,6 +55,8 @@ static std::vector<Case> make_cases() {
   std::vector<Case> cs;
   cs.push_back({"edge_rows", from_lengths({0, 1, 31, 32, 33, 64, 65, 5000, 0}, 6000, 11)});
   cs.push_back({"single", from_lengths({1}, 1, 12)});
+  // long-row split (I-20): rows at and around the 512-nonzero chunk size, next to short and empty rows
+  cs.push_back({"split_edges", from_lengths({511, 512, 513, 3, 0, 1024, 1025, 2000, 1, 0}, 3000, 14)});
   cs.push_back({"empty", from_lengths({0, 0, 0, 0, 0}, 5, 13)});
   {
     GenParams p;
@@ -83,6 +85,23 @@ static std::vector<KernelConfig> all_configs() {
       for (int vec : {1, 2, 4})
         for (bool ldg : {true, false})
           for (bool sw : {false, true}) v.push_back({true, cf, rpb, vec, ldg, sw});
+  for (int cf : {1, 2})  // 64-wide tiles (I-17): the instantiated set, with and without swizzle
+    for (int rpb : {4, 8})
+      for (int vec : {1, 2, 4})
+        for (bool sw : {false, true}) {
+          KernelConfig c{true, cf, rpb, vec, true, sw};
+          c.tile = 64;
+          v.push_back(c);
+        }
+  for (int sub : {16, 8})  // sub-warp mapping (I-13): the instantiated set, with and without swizzle
+    for (int cf : {1, 2})
+      for (int rpb : {1, 2, 4, 8, 16})
+        for (int vec : {1, 2})
+          for (bool sw : {false, true}) {
+            KernelConfig c{true, cf, rpb, vec, true, sw};
+            c.sub = sub;
+            v.push_back(c);
+          }
   return v;
 }
 
@@ -112,6 +131,9 @@ int main() {
     for (int i = 0; i < A.M; ++i) max_len = std::max(max_len, A.row_len(i));
     RowPerm perm;
     perm.build(d_rowptr, A.M, max_len);
+    SplitPlan splan;
+    splan.build(A.M, A.rowptr.data(), A.colind.data(), A.val.data(), Ns.back());
+    CHECK(splan.n_short() + splan.n_long() == A.M);
     CUDA_REQUIRE(cudaGetLastError());
     {  // the permutation must be a permutation, sorted by row length descending
       std::vector<int> h(size_t(A.M));
@@ -127,6 +149,18 @@ int main() {
 
     for (int N : Ns) {
       const std::vector<float> B = make_dense(size_t(A.K), size_t(N));
+      // fp16 (I-18): B rounded to half; the reference for fp16 runs uses the rounded values
+      std::vector<__half> Bh(B.size());
+      std::vector<float> Br(B.size());
+      for (size_t k = 0; k < B.size(); ++k) {
+        Bh[k] = __float2half_rn(B[k]);
+        Br[k] = __half2float(Bh[k]);
+      }
+      __half *d_Bh, *d_Ch;
+      CUDA_REQUIRE(cudaMalloc(&d_Bh, std::max<size_t>(1, Bh.size()) * sizeof(__half)));
+      CUDA_REQUIRE(cudaMalloc(&d_Ch, size_t(A.M) * N * sizeof(__half) + 16));
+      CUDA_REQUIRE(cudaMemcpy(d_Bh, Bh.data(), Bh.size() * sizeof(__half), cudaMemcpyHostToDevice));
+      std::vector<__half> Ch(size_t(A.M) * N);
       float *d_B, *d_C;
       CUDA_REQUIRE(cudaMalloc(&d_B, B.size() * sizeof(float)));
       CUDA_REQUIRE(cudaMalloc(&d_C, size_t(A.M) * N * sizeof(float) + 16));
@@ -156,6 +190,43 @@ int main() {
         cudaError_t e = launch_gespmm(cfg, A.M, N, d_rowptr, d_colind, d_val, d_B, d_C, perm.perm());
         CHECK(e == cudaSuccess);
         check_output(cfg.name());
+        if (cfg.crc && cfg.tile == 32) {  // the same config with long rows split across warps
+          KernelConfig sc = cfg;
+          sc.split = true;
+          CHECK(launch_gespmm(sc, A.M, N, d_rowptr, d_colind, d_val, d_B, d_C, perm.perm()) == cudaErrorInvalidValue);
+          cudaGetLastError();
+          CUDA_REQUIRE(cudaMemset(d_C, 0xFF, size_t(A.M) * N * sizeof(float)));
+          splan.launch(sc, N, d_rowptr, d_colind, d_val, d_B, d_C);
+          CUDA_REQUIRE(cudaGetLastError());
+          check_output(sc.name());
+        }
+        KernelConfig mc = cfg;  // max aggregation (I-16), where instantiated
+        mc.max = true;
+        if (cfg.crc && cfg.tile == 32 && config_valid(mc, N)) {
+          CUDA_REQUIRE(cudaMemset(d_C, 0xFF, size_t(A.M) * N * sizeof(float)));
+          CHECK(launch_gespmm(mc, A.M, N, d_rowptr, d_colind, d_val, d_B, d_C, perm.perm()) == cudaSuccess);
+          CUDA_REQUIRE(cudaDeviceSynchronize());
+          CUDA_REQUIRE(cudaMemcpy(C.data(), d_C, C.size() * sizeof(float), cudaMemcpyDeviceToHost));
+          Validation mv = validate_spmm_max(A, B.data(), C.data(), N, select_check_rows(A, N));
+          CHECK(mv.ok);
+          if (!mv.ok) std::fprintf(stderr, "  %s N=%d %s: %lld bad\n", cs.name.c_str(), N, mc.name().c_str(), (long long)mv.n_bad);
+          ++launches;
+        }
+        KernelConfig hc = cfg;  // the same config with fp16 B and C, where instantiated
+        hc.half = true;
+        if (cfg.crc && config_valid(hc, N)) {
+          CUDA_REQUIRE(cudaMemset(d_Ch, 0xFF, size_t(A.M) * N * sizeof(__half)));
+          CHECK(launch_gespmm_h(hc, A.M, N, d_rowptr, d_colind, d_val, d_Bh, d_Ch, perm.perm()) == cudaSuccess);
+          CUDA_REQUIRE(cudaDeviceSynchronize());
+          CUDA_REQUIRE(cudaMemcpy(Ch.data(), d_Ch, Ch.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+          for (size_t k = 0; k < Ch.size(); ++k) C[k] = __half2float(Ch[k]);
+          Validation hv = validate_spmm(A, Br.data(), C.data(), N, select_check_rows(A, N), 1.5e-3);
+          CHECK(hv.ok);
+          if (!hv.ok)
+            std::fprintf(stderr, "  %s N=%d %s: %lld bad, %s\n", cs.name.c_str(), N, hc.name().c_str(),
+                         (long long)hv.n_bad, hv.first_bad.c_str());
+          ++launches;
+        }
       }
       if (legacy::legacy_fits(A.M, A.K, N)) {
         for (int m = 0; m < 5; ++m) {
@@ -167,6 +238,8 @@ int main() {
       }
       cudaFree(d_B);
       cudaFree(d_C);
+      cudaFree(d_Bh);
+      cudaFree(d_Ch);
     }
     std::printf("%-16s M=%-6d K=%-5d nnz=%-7lld done\n", cs.name.c_str(), A.M, A.K, (long long)A.nnz);
     cudaFree(d_rowptr);

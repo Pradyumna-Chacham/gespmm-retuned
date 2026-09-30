@@ -1,6 +1,6 @@
 # Selector report
 
-- **generated:** 2026-09-27 21:19
+- **generated:** 2026-09-28 19:35
 - **training run ids:** pilot-20260927
 - **training commit(s):** 940f296a63b4, 9ca62e726cd4-dirty
 - **training samples:** 60 (matrix, N) from 10 matrices
@@ -16,8 +16,10 @@ Test matrices: ca-HepPh, citeseer, cora, pubmed, rmat_m18_d16, roadNet-CA
 | policy | geomean t_oracle / t_chosen [95% CI] | worst |
 |---|---|---|
 | learned selector | 0.796 [0.744, 0.846] | 0.401 |
-| best single config on train (1, 4, 1) | 0.761 [0.715, 0.810] | 0.468 |
+| best single config on train (1, 4, 1, 32) | 0.761 [0.715, 0.810] | 0.468 |
 | paper default (CF 2, RPB 8, VEC 1) | 0.884 [0.853, 0.915] | 0.662 |
+| k-nearest neighbours (k = 5) over the portfolio | 0.843 [0.805, 0.880] | 0.650 |
+| traffic-model rule (widest slice that fits half the L2) | 0.799 [0.753, 0.846] | 0.541 |
 | best cuSPARSE algorithm | 0.860 [0.781, 0.955] | 0.531 |
 | perfect choice within the portfolio (ceiling) | 0.912 | |
 

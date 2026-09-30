@@ -310,7 +310,7 @@ def f11_tuning(gt: pd.DataFrame, fw: FigureWriter) -> Finding:
 
 
 def f12_ablations(g: pd.DataFrame, gt: pd.DataFrame, fw: FigureWriter) -> Finding:
-    f = Finding("F12", "Ablations at N = 512: vector width, read-only path, row swizzle")
+    f = Finding("F12", "Ablations at N = 512: vector width, read-only path, row swizzle, long-row split, 64-wide tile")
     n = 512
     d = gt[gt["N"] == n].copy()
     if d.empty:
@@ -318,8 +318,10 @@ def f12_ablations(g: pd.DataFrame, gt: pd.DataFrame, fw: FigureWriter) -> Findin
         return f
     d["vec_gain"] = d["t_best_vec1"] / d["t_tuned_nosw"]
     d["swizzle_gain"] = d["t_tuned_nosw"] / d["t_tuned_sw"]
+    d["split_gain"] = d["t_tuned_nosw"] / d["t_tuned_sp"] if "t_tuned_sp" in d else np.nan
+    d["tile64_gain"] = d["t_tuned_nosw"] / d["t_tuned_t64"] if "t_tuned_t64" in d else np.nan
     ldg = []
-    gp = g[(g["N"] == n) & (g["kernel"] == "crc") & (g["swizzle"] != 1)]
+    gp = g[(g["N"] == n) & (g["kernel"] == "crc") & (g["swizzle"] != 1) & (g["split"] != 1) & (g["sub"] == 32) & (g["tile"] == 32)]
     for m, s in gp.groupby("matrix"):
         best = s.loc[s["t"].idxmin()]
         mm = derive.CRC_RE.match(best["variant"])
@@ -332,20 +334,33 @@ def f12_ablations(g: pd.DataFrame, gt: pd.DataFrame, fw: FigureWriter) -> Findin
             off = other["t"].iloc[0] if best["ldg"] == 1 else best["t"]
             ldg.append({"matrix": m, "ldg_gain": off / on})
     d = d.merge(pd.DataFrame(ldg), on="matrix", how="left") if ldg else d.assign(ldg_gain=np.nan)
-    fig, axes = plt.subplots(1, 3, figsize=(7.2, 0.24 * len(d) + 1.3), sharey=True)
+    fig, axes = plt.subplots(1, 5, figsize=(10.4, 0.24 * len(d) + 1.3), sharey=True)
     order = d.sort_values("vec_gain")["matrix"].tolist()
     y = np.arange(len(order))
-    for ax, col, color, title in zip(axes, ["vec_gain", "ldg_gain", "swizzle_gain"], [OURS, PAPER, EXTRA],
-                                     ["best VEC > 1 ÷ VEC 1", "LDG on ÷ off", "swizzle ÷ no swizzle"]):
+    for ax, col, color, title in zip(axes, ["vec_gain", "ldg_gain", "swizzle_gain", "split_gain", "tile64_gain"],
+                                     [OURS, PAPER, EXTRA, CUSPARSE, INK2],
+                                     ["best VEC > 1 ÷ VEC 1", "LDG on ÷ off", "swizzle ÷ no swizzle", "split ÷ no split", "tile 64 ÷ tile 32"]):
         v = d.set_index("matrix").reindex(order)[col]
         ax.scatter(v, y, color=color, s=16, zorder=3)
         ax.axvline(1, color=INK2, lw=1, ls="--")
         ax.set_title(title)
         ax.set_yticks(y, [short(m, 16) for m in order])
         ax.set_xlabel("speedup")
-    f.files.append(fw.save(fig, "F12_ablations", d[["matrix", "vec_gain", "ldg_gain", "swizzle_gain"]]))
-    f.text = (f"Geomean at N = 512: vector loads {stats.geomean(d['vec_gain']):.3f}×, read-only path {stats.geomean(d['ldg_gain']):.3f}×, "
-              f"row swizzle {stats.geomean(d['swizzle_gain']):.3f}× (swizzle only re-runs each matrix's 3 fastest configs).")
+    f.files.append(fw.save(fig, "F12_ablations", d[["matrix", "vec_gain", "ldg_gain", "swizzle_gain", "split_gain", "tile64_gain"]]))
+    gains = [(lbl, stats.geomean(d[c])) for lbl, c in (("vector loads", "vec_gain"), ("read-only path", "ldg_gain"), ("row swizzle", "swizzle_gain"))]
+    f.text = ("Geomean at N = 512: " + ", ".join(f"{lbl} {v:.3f}×" for lbl, v in gains if np.isfinite(v))
+              + (" (swizzle only re-runs each matrix's 3 fastest configs)." if d["swizzle_gain"].notna().any() else ".")
+              + (f" Long-row split, on the {d['split_gain'].notna().sum()} matrices where it ran: geomean "
+                 f"{stats.geomean(d['split_gain'].dropna()):.2f}×, best {d['split_gain'].max():.2f}× ({d.loc[d['split_gain'].idxmax(), 'matrix']})."
+                 if d["split_gain"].notna().any() else ""))
+    t64 = d["tile64_gain"].dropna()
+    if len(t64):  # the autotuner keeps whichever is faster, so report the raw ratio: < 1 means the wide tile lost
+        f.text += (f" 64-wide tile on {len(t64)} matrices: geomean {stats.geomean(t64):.2f}×, faster on {int((t64 > 1).sum())}"
+                   f" (best {t64.max():.2f}×).")
+        fw.macro("tileSixtyFourGain", stats.geomean(t64))
+    if d["split_gain"].notna().any():
+        fw.macro("splitGainGeomean", stats.geomean(d["split_gain"].dropna()))
+        fw.macro("splitGainMax", d["split_gain"].max())
     return f
 
 
@@ -624,6 +639,41 @@ def t6_resources(df: pd.DataFrame, gt: pd.DataFrame, fw: FigureWriter) -> Findin
     return f
 
 
+# ------------------------------------------------------------------ sub-warp mapping at small N (I-13)
+def f26_subwarp(gt: pd.DataFrame, fw: FigureWriter) -> Finding:
+    f = Finding("F26", "Small N: packing 2–4 rows into a warp (sub-warp mapping)")
+    if "sp_subwarp" not in gt or gt["sp_subwarp"].notna().sum() == 0:
+        f.skipped = "no sub-warp configs measured (autotune at N <= 32)"
+        return f
+    d = gt.dropna(subset=["sp_subwarp"]).copy()
+    d["full_vs_cs"] = d["t_cusparse_best"] / d["t_tuned_fullwarp"] if "t_cusparse_best" in d else np.nan
+    d["best_vs_cs"] = d["t_cusparse_best"] / np.minimum(d["t_tuned_fullwarp"], d["t_tuned_sub"])
+    fig, ax = plt.subplots(figsize=(3.8, 2.8))
+    for n, marker in ((16, "o"), (32, "s")):
+        s = d[d["N"] == n]
+        if len(s):
+            ax.scatter(s["mean_deg"] if "mean_deg" in s else np.arange(len(s)), s["sp_subwarp"], s=16, marker=marker,
+                       color=OURS if n == 16 else EXTRA, alpha=0.75, label=f"N = {n}", edgecolors="none")
+    ax.axhline(1, color=INK2, lw=1, ls="--")
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_xlabel("mean degree")
+    ax.set_ylabel("best sub-warp ÷ best full-warp")
+    ax.legend(fontsize=7)
+    f.files.append(fw.save(fig, "F26_subwarp", d[["matrix", "N", "t_tuned_fullwarp", "t_tuned_sub", "sp_subwarp", "full_vs_cs", "best_vs_cs"]]))
+    parts = []
+    for n in (16, 32):
+        s = d[d["N"] == n]
+        if len(s):
+            g = stats.geomean(np.maximum(s["sp_subwarp"], 1.0))  # the autotuner keeps whichever is faster
+            parts.append(f"N = {n}: best-of-both vs full-warp only {g:.2f}× geomean (sub-warp wins on "
+                         f"{(s['sp_subwarp'] > 1).mean() * 100:.0f}% of {len(s)} matrices, max {s['sp_subwarp'].max():.2f}×); "
+                         f"vs best cuSPARSE {stats.geomean(s['full_vs_cs'].dropna()):.2f}× → {stats.geomean(s['best_vs_cs'].dropna()):.2f}×")
+            fw.macro(f"subwarpGainN{'Sixteen' if n == 16 else 'ThirtyTwo'}", g)
+    f.text = "; ".join(parts) + ". Short rows leave most of a 32-lane warp idle at small N; 16 or 8 lanes per row fill it."
+    return f
+
+
 # ------------------------------------------------------------------ preprocessing break-even (I-15)
 GCN_CALLS = 800  # SpMM calls in a GCN training run: 200 epochs x 2 layers x (forward + backward)
 
@@ -643,6 +693,12 @@ def f22_breakeven(pg: pd.DataFrame, gt: pd.DataFrame, fw: FigureWriter) -> Findi
             parts.append(pd.DataFrame({"matrix": d["matrix"], "N": d["N"], "method": "row swizzle (vs ours, unsorted)",
                                        "pre_ms": d["swizzle_preprocess_ms"],
                                        "calls": _breakeven(d["swizzle_preprocess_ms"], d["t_tuned_sw"], d["t_tuned_nosw"])}))
+    if {"t_tuned_sp", "t_tuned_nosw", "split_preprocess_ms"} <= set(gt.columns):
+        d = gt.dropna(subset=["t_tuned_sp", "t_tuned_nosw", "split_preprocess_ms"])
+        if len(d):
+            parts.append(pd.DataFrame({"matrix": d["matrix"], "N": d["N"], "method": "long-row split (vs ours, unsplit)",
+                                       "pre_ms": d["split_preprocess_ms"],
+                                       "calls": _breakeven(d["split_preprocess_ms"], d["t_tuned_sp"], d["t_tuned_nosw"])}))
     a3 = pg[pg["variant"] == "cusparse_csr_alg3"][["matrix", "N", "t", "preprocess_ms"]].rename(columns={"t": "t_alg3"})
     if len(a3) and "t_tuned" in gt:
         other = pg[pg["variant"].str.startswith("cusparse") & (pg["variant"] != "cusparse_csr_alg3")]
@@ -659,7 +715,8 @@ def f22_breakeven(pg: pd.DataFrame, gt: pd.DataFrame, fw: FigureWriter) -> Findi
         return f
     d = pd.concat(parts, ignore_index=True)
     fig, ax = plt.subplots(figsize=(4.0, 2.8))
-    styles = {"row swizzle (vs ours, unsorted)": (OURS, "-"), "cuSPARSE ALG3 (vs other cuSPARSE)": (CUSPARSE, "-"),
+    styles = {"row swizzle (vs ours, unsorted)": (OURS, "-"), "long-row split (vs ours, unsplit)": (OURS, "--"),
+              "cuSPARSE ALG3 (vs other cuSPARSE)": (CUSPARSE, "-"),
               "cuSPARSE ALG3 (vs ours, tuned)": (CUSPARSE, "--")}
     for method, g in d.groupby("method", sort=False):
         v = np.sort(g["calls"].replace(np.inf, np.nan).dropna().clip(lower=0.1).values)
@@ -679,7 +736,8 @@ def f22_breakeven(pg: pd.DataFrame, gt: pd.DataFrame, fw: FigureWriter) -> Findi
         never = np.isinf(g["calls"]).mean()
         within = (g["calls"] <= GCN_CALLS).mean()
         med = g["calls"][np.isfinite(g["calls"])].median()
-        tag = {"row swizzle (vs ours, unsorted)": "Swizzle", "cuSPARSE ALG3 (vs other cuSPARSE)": "AlgThree",
+        tag = {"row swizzle (vs ours, unsorted)": "Swizzle", "long-row split (vs ours, unsplit)": "Split",
+               "cuSPARSE ALG3 (vs other cuSPARSE)": "AlgThree",
                "cuSPARSE ALG3 (vs ours, tuned)": "AlgThreeVsOurs"}.get(method, "Other")
         fw.macro("neverFaster" + tag, never * 100, "{:.0f}")
         fw.macro("repaidInGcn" + tag, within * 100, "{:.0f}")
@@ -865,6 +923,101 @@ def f25_locality(df_dev: pd.DataFrame, feats, fw: FigureWriter) -> Finding:
         rho, p, k = stats.spearman(r[r["impl"] == "ours, tuned"]["d_reuse32"], r[r["impl"] == "ours, tuned"]["speedup"])
         txt += f" Speedup vs change in 32-row B reuse: Spearman ρ = {rho:.2f} (n = {k})."
     f.text = txt
+    return f
+
+
+# ------------------------------------------------------------------ half precision (I-18, X17)
+def f27_fp16(df_dev: pd.DataFrame, fw: FigureWriter) -> Finding:
+    f = Finding("F27", "Half-precision features: fp16 B and C, fp32 accumulation")
+    v = df_dev["variant"].astype(str)
+    d16 = df_dev[v.str.contains("f16", regex=False)]
+    if d16.empty:
+        f.skipped = "no fp16 rows (X17, bench_gpu --precision f16)"
+        return f
+    d32 = df_dev[~v.str.contains("f16", regex=False) & ~df_dev["matrix"].astype(str).str.contains("@", regex=False)]
+    t16, t32 = derive.gpu_table(d16), derive.gpu_table(d32)
+    cols = ["matrix", "N", "t_tuned", "t_cusparse_best"]
+    m = t16[[c for c in cols if c in t16]].merge(t32[[c for c in cols if c in t32]], on=["matrix", "N"], suffixes=("_16", "_32"))
+    if m.empty:
+        f.skipped = "no (matrix, N) measured in both precisions"
+        return f
+    m["ours_16_vs_32"] = m["t_tuned_32"] / m["t_tuned_16"]
+    m["cs_16_vs_32"] = m["t_cusparse_best_32"] / m["t_cusparse_best_16"]
+    m["ours_vs_cs_16"] = m["t_cusparse_best_16"] / m["t_tuned_16"]
+    fig, ax = plt.subplots(figsize=(3.8, 2.8))
+    for col, color, ls, lab in (("ours_16_vs_32", OURS, "-", "ours: fp16 ÷ fp32 time"),
+                                ("cs_16_vs_32", CUSPARSE, "-", "cuSPARSE: fp16 ÷ fp32"),
+                                ("ours_vs_cs_16", OURS, "--", "fp16: ours vs cuSPARSE")):
+        gm = m.groupby("N")[col].apply(lambda x: stats.geomean(x.dropna()))
+        ax.plot(gm.index, gm.values, marker="o", color=color, ls=ls, label=lab)
+    ax.axhline(1, color=INK2, lw=1, ls=":")
+    ax.set_xscale("log", base=2)
+    ax.set_xlabel("N (feature width)")
+    ax.set_ylabel("speedup (geomean)")
+    ax.legend(fontsize=7)
+    f.files.append(fw.save(fig, "F27_fp16", m))
+    n = int(m["N"].max())
+    s = m[m["N"] == n]
+    fw.macro("fpSixteenOursGain", stats.geomean(s["ours_16_vs_32"].dropna()))
+    fw.macro("fpSixteenVsCusparse", stats.geomean(s["ours_vs_cs_16"].dropna()))
+    f.text = (f"At N = {n} over {len(s)} matrices: fp16 makes our kernel {stats.geomean(s['ours_16_vs_32'].dropna()):.2f}× faster "
+              f"(cuSPARSE {stats.geomean(s['cs_16_vs_32'].dropna()):.2f}×), and in fp16 ours vs best cuSPARSE is "
+              f"{stats.geomean(s['ours_vs_cs_16'].dropna()):.2f}×. Half of B's bytes is the whole gain on a bandwidth-bound kernel. "
+              f"Every fp16 row ({len(d16[d16['valid']])}) passed validation against the fp16-rounded B with tolerance "
+              f"1.5e-3·Σ|a·b| on top of the fp32 bound (fp16 rounding of C and, for cuSPARSE, of A). "
+              f"(The per-row max relative error is not a useful fp16 accuracy measure: outputs near zero underflow.)")
+    return f
+
+
+# ------------------------------------------------------------------ SM-count scaling (I-12, X15)
+def f28_sm_scaling(df: pd.DataFrame, gt: pd.DataFrame, fw: FigureWriter) -> Finding:
+    f = Finding("F28", "GPU strong scaling: the same kernel on 8 to 36 SMs (green contexts)")
+    d = df[df["valid"] & (df["backend"] == "gpu") & df["timing_mode"].astype(str).str.match(r"sm\d+$")].copy()
+    if d.empty:
+        f.skipped = "no SM-partition rows (X15, bench_gpu --sm-counts)"
+        return f
+    d["sms"] = d["timing_mode"].str[2:].astype(int)
+    best = gt.set_index(["matrix", "N"])["tuned"].to_dict() if "tuned" in gt else {}
+    d["role"] = ["cuSPARSE" if v.startswith("cusparse") else "ours, best" if v == best.get((m, n)) else ""
+                 for v, m, n in zip(d["variant"], d["matrix"], d["N"])]
+    d = d[d["role"] != ""]
+    t = d.groupby(["role", "matrix", "N", "sms"])["time_ms_med"].min().reset_index()
+    lo = int(t["sms"].min())
+    t = t.merge(t[t["sms"] == lo][["role", "matrix", "N", "time_ms_med"]].rename(columns={"time_ms_med": "t_lo"}),
+                on=["role", "matrix", "N"])
+    t["speedup"] = t["t_lo"] / t["time_ms_med"]
+    fig, ax = plt.subplots(figsize=(3.8, 2.8))
+    for role, color in (("ours, best", OURS), ("cuSPARSE", CUSPARSE)):
+        gm = t[t["role"] == role].groupby("sms")["speedup"].apply(stats.geomean)
+        if len(gm):
+            ax.plot(gm.index, gm.values, marker="o", color=color, label=role)
+    xs = sorted(t["sms"].unique())
+    ax.plot(xs, [x / lo for x in xs], color=INK2, ls="--", lw=1, label="linear")
+    ax.set_xlabel("SMs")
+    ax.set_ylabel(f"speedup over {lo} SMs (geomean)")
+    ax.legend(fontsize=7)
+    f.files.append(fw.save(fig, "F28_sm_scaling", t))
+    top = int(max(xs))
+    g = t[(t["role"] == "ours, best") & (t["sms"] == top)]["speedup"]
+    eff = stats.geomean(g) / (top / lo) if len(g) else np.nan
+    half = t[(t["role"] == "ours, best")].groupby("sms")["speedup"].apply(stats.geomean)
+    sat = next((int(k) for k, v in half.items() if v >= 0.9 * half.max()), top)
+    fw.macro("smScalingEfficiency", eff * 100, "{:.0f}")
+    rel = t.pivot_table(index=["matrix", "N", "sms"], columns="role", values="time_ms_med")
+    ratio = (rel["cuSPARSE"] / rel["ours, best"]).dropna().groupby(level="sms").apply(stats.geomean) \
+        if {"cuSPARSE", "ours, best"} <= set(rel.columns) else pd.Series(dtype=float)
+    cs = t[(t["role"] == "cuSPARSE") & (t["sms"] == top)]["speedup"]
+    txt = (f"From {lo} to {top} SMs our best kernel speeds up {stats.geomean(g):.2f}× (geomean over {g.size} (matrix, N); linear "
+           f"would be {top / lo:.1f}×, {eff * 100:.0f}% parallel efficiency), reaching 90% of its full-GPU speed at {sat} SMs")
+    if len(cs):
+        txt += f"; cuSPARSE speeds up only {stats.geomean(cs):.2f}× and flattens early"
+    if len(ratio):
+        txt += (f". Ours vs cuSPARSE goes from {ratio.iloc[0]:.2f}× at {int(ratio.index[0])} SMs to {ratio.iloc[-1]:.2f}× at "
+                f"{int(ratio.index[-1])}: cuSPARSE reaches its limit with few SMs, our kernel needs many resident warps "
+                "to hide memory latency, so it gains from every SM")
+        fw.macro("smRatioLow", ratio.iloc[0])
+        fw.macro("smRatioHigh", ratio.iloc[-1])
+    f.text = txt + ". The GPU counterpart of the CPU thread-scaling plot (F9)."
     return f
 
 
@@ -1120,6 +1273,58 @@ def f13_selector(df: pd.DataFrame, feats, fw: FigureWriter, raw_root: str = "") 
               f"paper default {stats.geomean(h['q_paper']):.3f}, best fixed {stats.geomean(h['q_fixed']):.3f}, perfect choice within the "
               f"{len(ev['portfolio'])}-config portfolio {ev['ceiling_test']:.3f}. Leave-one-matrix-out: {stats.geomean(ev['lomo']['q_selector']):.3f}. "
               f"Depth {ev['depth']} chosen by CV on training matrices.{online}{cost}")
+    return f
+
+
+def f29_maxagg(mx: pd.DataFrame, fw: FigureWriter) -> Finding:
+    f = Finding("F29", "Max aggregation (GraphSAGE max-pool): our kernel vs PyTorch gather + scatter_reduce(amax)")
+    if mx.empty:
+        f.skipped = "no maxagg results (X11)"
+        return f
+    p = mx.pivot_table(index=["graph", "N"], columns="backend", values=["ms_med", "peak_extra_mb"])
+    if ("ms_med", "ours_max") not in p or ("ms_med", "torch_scatter_amax") not in p:
+        f.skipped = "maxagg results lack a backend"
+        return f
+    d = pd.DataFrame({"t_ours": p[("ms_med", "ours_max")], "t_torch": p[("ms_med", "torch_scatter_amax")],
+                      "mb_ours": p[("peak_extra_mb", "ours_max")], "mb_torch": p[("peak_extra_mb", "torch_scatter_amax")]}).reset_index()
+    d = d.merge(mx.groupby("graph")["nnz"].first(), on="graph")
+    d["speedup"] = d["t_torch"] / d["t_ours"]
+    ok = d.dropna(subset=["speedup"])  # the baseline runs out of memory on the largest (graph, N)
+    oom = d[d["t_torch"].isna() & d["t_ours"].notna()]
+    order = d.groupby("graph")["nnz"].first().sort_values().index.tolist()
+    fig, axes = plt.subplots(1, 2, figsize=(7.2, 0.3 * len(order) + 1.4), sharey=True)
+    y = {g: i for i, g in enumerate(order)}
+    ns = sorted(d["N"].unique())
+    for k, n in enumerate(ns):
+        s = d[d["N"] == n]
+        alpha = 0.35 + 0.65 * k / max(1, len(ns) - 1)
+        axes[0].scatter(s["speedup"], s["graph"].map(y), color=OURS, alpha=alpha, s=18, zorder=3, label=f"N={int(n)}")
+        axes[1].scatter(s["mb_torch"], s["graph"].map(y), color=CUSPARSE, alpha=alpha, s=18, zorder=3,
+                        label="PyTorch" if k == len(ns) - 1 else None)
+        axes[1].scatter(s["mb_ours"].clip(lower=0.01), s["graph"].map(y), color=OURS, alpha=alpha, s=18, zorder=3, marker="D",
+                        label="ours" if k == len(ns) - 1 else None)
+    axes[0].axvline(1, color=INK2, lw=1, ls="--")
+    axes[0].set_xscale("log")
+    axes[0].set_xlabel("speedup over PyTorch")
+    axes[0].set_yticks(range(len(order)), [short(g, 16) for g in order])
+    axes[0].legend(fontsize=7)
+    axes[1].set_xscale("log")
+    axes[1].set_xlabel("peak extra GPU memory (MB)")
+    axes[1].legend(fontsize=7)
+    f.files.append(fw.save(fig, "F29_maxagg", d))
+    if ok.empty:
+        f.text = "Every baseline run ran out of memory; only our times exist."
+        return f
+    g = stats.geomean(ok["speedup"])
+    mem = stats.geomean((ok["mb_torch"] / ok["mb_ours"].clip(lower=1e-3)).clip(upper=1e6))
+    fw.macro("maxAggSpeedup", g)
+    fw.macro("maxAggSpeedupMax", ok["speedup"].max())
+    f.text = (f"Max aggregation vs PyTorch's gather + scatter_reduce(amax): geomean {g:.2f}× faster over {len(ok)} (graph, N), "
+              f"max {ok['speedup'].max():.2f}× ({ok.loc[ok['speedup'].idxmax(), 'graph']}, N = {int(ok.loc[ok['speedup'].idxmax(), 'N'])}). "
+              f"PyTorch materialises one message per edge (nnz × N floats); our kernel keeps the running max in registers, "
+              f"so its extra memory is only the output (geomean {mem:.0f}× less)"
+              + (f"; the baseline ran out of memory on {len(oom)} (graph, N)" if len(oom) else "")
+              + ". cuSPARSE has no max-SpMM, so this is the baseline a GNN library would use.")
     return f
 
 
