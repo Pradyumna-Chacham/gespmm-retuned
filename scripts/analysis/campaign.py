@@ -81,6 +81,12 @@ def make_sets(datasets: str, out: str) -> dict[str, list[str]]:
         # dress rehearsal: 5 small matrices of different origin and skew
         "mini": ["cora", "ca-HepPh", "grid_d4_cov4", "paper_er_m14_d10", "p2p-Gnutella31"],
         "mini_ncu": ["cora", "grid_d4_cov4"],
+        # pilot rehearsal (run_all.sh --pilot): the 16 pilot matrices + the 2 largest, so the paths only
+        # big matrices take (OOM at N = 512, int32 overflow skips, long ncu runs) run before the break
+        "pilot18": pilot + [r["matrix"] for r in by_nnz[-2:] if r["matrix"] not in pilot],
+        "pilot_ncu": ["cora", "web-Google", by_nnz[-1]["matrix"]],
+        "pilot_trace": ["web-Google", "wiki-Talk"],
+        "pilot_sms": ["web-Google", by_nnz[-2]["matrix"]],
         # X15 GPU strong scaling by SM count (green contexts): 8 matrices with enough work, spread over nnz
         "smscale8": [r["matrix"] for r in pick_quantiles(big, "nnz", 8)],
         # X16 warp timelines: uniform vs skewed, small to large

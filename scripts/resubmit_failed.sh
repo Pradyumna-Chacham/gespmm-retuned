@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Re-queue whatever the campaign is missing (idempotent: finished matrices are never re-run).
-#   bash scripts/resubmit_failed.sh [--mini] [--dry-run] [--repin] [RUN_ID]
+#   bash scripts/resubmit_failed.sh [--mini | --pilot] [--dry-run] [--repin] [RUN_ID]
 # For each job in submission order:
 #   - still has running/pending tasks -> left alone
 #   - array (gpu/cpu/ncu): the manifest entries without output are resubmitted as a new array with
@@ -13,16 +13,17 @@
 # A matrix that fails every time (e.g. a crash) keeps showing up here: read its log in logs/.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-MINI=0 DRY=0 REPIN=0 RUN=""
+MINI=0 PILOT=0 DRY=0 REPIN=0 RUN=""
 for a in "$@"; do
   case "$a" in
     --mini) MINI=1 ;;
+    --pilot) MINI=1 PILOT=1 ;;
     --dry-run) DRY=1 ;;
     --repin) REPIN=1 ;;
     *) RUN=$a ;;
   esac
 done
-export MINI DRY
+export MINI PILOT DRY
 [ "$DRY" = 1 ] && export DRY_NO_RECORD=1
 source scripts/env_arc.sh >/dev/null 2>&1 || true
 source scripts/campaign.env

@@ -57,6 +57,47 @@ def timed(fn, reps: int = 20, warmup: int = 5) -> tuple[float, float]:
     return float(np.median(ts)), peak
 
 
+def checked(check, name: str, n: int, what: str) -> bool | None:
+    """True / False from `check`, or None when the baseline runs out of memory (nnz x N messages)."""
+    try:
+        ok = bool(check())
+    except torch.cuda.OutOfMemoryError:
+        print(f"{name} N={n}: baseline {what} out of memory (nnz x N intermediate), timing ours only")
+        ok = None
+    torch.cuda.empty_cache()
+    if ok is False:
+        print(f"{name} N={n}: {what} MISMATCH, not timed")
+    return ok
+
+
+def grads_agree(g, Xg, dY, ours_step, torch_step, v, c, r, X, name: str, n: int) -> bool:
+    """Our dX vs autograd through scatter_reduce(amax). Each dX[k, j] sums a_ik dY[i, j] over the rows
+    whose maximum edge is (i, k), in an order that differs between our atomics and PyTorch, so the
+    tolerance scales with the sum of the terms' magnitudes, bounded by (|A|^T |dY|)[k, j]."""
+    ours_step()
+    mine = Xg.grad.clone()
+    torch_step()
+    ref = Xg.grad
+    Xg.grad = None
+    at = torch.sparse_csr_tensor(g.AT.rowptr, g.AT.colind, g.AT.val.abs(), (g.AT.M, g.AT.K), check_invariants=False)
+    scale = torch.sparse.mm(at, dY.abs())
+    diff = (mine - ref).abs()
+    over = diff > 1e-5 * scale + 1e-6
+    if not over.any():
+        return True
+    rel = (diff / (scale + 1e-30)).max().item()
+    msg = f"{name} N={n}: gradient: {int(over.sum())} of {over.numel()} entries off, max |diff| {diff.max().item():.3e}, max |diff| / scale {rel:.3e}"
+    try:  # outputs whose maximum is shared by 2+ edges: the two tie rules then legitimately differ
+        with torch.no_grad():
+            out = torch.zeros(g.A.M, n, device="cuda").scatter_reduce(0, r[:, None].expand(-1, n), v[:, None] * X[c], "amax", include_self=False)
+            hits = torch.zeros(g.A.M, n, device="cuda").index_add_(0, r, ((v[:, None] * X[c]) == out[r]).float())
+        msg += f", outputs with tied maxima {int((hits > 1).sum())}"
+    except torch.cuda.OutOfMemoryError:
+        msg += ", tie count skipped (out of memory)"
+    print(msg)
+    return False
+
+
 def main() -> int:
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ap = argparse.ArgumentParser()
@@ -97,25 +138,16 @@ def main() -> int:
                     fwd(Xg).backward(dY)
                 return step
 
-            try:  # check forward and gradient against the baseline before timing anything
-                ok = torch.allclose(ours_fwd(), torch_fwd(), rtol=1e-6, atol=1e-7)
-                train(ours_fwd)()
-                g_ours = Xg.grad.clone()
-                train(torch_fwd)()
-                ok = ok and torch.allclose(g_ours, Xg.grad, rtol=1e-5, atol=1e-6)
-                del g_ours
-            except torch.cuda.OutOfMemoryError:
-                print(f"{name} N={n}: baseline out of memory (nnz x N intermediate), timing ours only")
-                ok = None
-            Xg.grad = None
-            torch.cuda.empty_cache()
-            if ok is False:
-                bad += 1
-                print(f"{name} N={n}: MISMATCH, not timed")
-                continue
+            ok_fwd = checked(lambda: torch.allclose(ours_fwd(), torch_fwd(), rtol=1e-6, atol=1e-7), name, n, "forward")
+            ok_bwd = checked(lambda: grads_agree(g, Xg, dY, train(ours_fwd), train(torch_fwd), v, c, r, X, name, n), name, n,
+                             "training step") if ok_fwd is not False else False
+            bad += (ok_fwd is False) + (ok_bwd is False)
             for pas, backend, fn in (("fwd", "ours_max", ours_fwd), ("fwd", "torch_scatter_amax", torch_fwd),
                                      ("fwd+bwd", "ours_max", train(ours_fwd)), ("fwd+bwd", "torch_scatter_amax", train(torch_fwd))):
+                ok = ok_fwd if pas == "fwd" else ok_bwd
                 t, peak, status = float("nan"), float("nan"), "ok"
+                if ok is False:  # a mismatch is never timed
+                    continue
                 if backend == "torch_scatter_amax" and ok is None:
                     status = "oom"
                 else:

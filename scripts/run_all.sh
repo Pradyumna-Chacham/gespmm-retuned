@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The whole fall-break campaign from the ARC login node, in two phases (Must item I-6).
 #
-#   bash scripts/run_all.sh phase1 [--mini] [--dry-run] [--allow-dirty]
-#   bash scripts/run_all.sh phase2 [--mini] [--dry-run] [--force]
+#   bash scripts/run_all.sh phase1 [--mini | --pilot] [--dry-run] [--allow-dirty]
+#   bash scripts/run_all.sh phase2 [--mini | --pilot] [--dry-run] [--force]
 #   bash scripts/status.sh [--mini]            progress, failures, flagged rows
 #   bash scripts/resubmit_failed.sh [--mini]   re-queue what's missing (idempotent)
 #   bash scripts/analyze.sh                    figures, tables, SUMMARY.md
@@ -29,7 +29,9 @@
 #   X11 (PyTorch GCN).
 #
 # --mini: the dress rehearsal (scripts/campaign.env: 5 small matrices, 3 widths, experiment ids
-#   mini_X*, separate run id). --dry-run prints the sbatch lines without submitting.
+#   mini_X*, separate run id). --pilot: the same rehearsal at full size on 18 matrices including the
+#   two largest (full widths, energy window and time limits; status.sh / resubmit_failed.sh take
+#   --pilot too). --dry-run prints the sbatch lines without submitting.
 # Settings: scripts/campaign.env. Bookkeeping: results/campaign/<run id>/ (see campaign_lib.sh).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -37,17 +39,18 @@ cd "$(dirname "$0")/.."
 PHASE="${1:-}"
 [ "$PHASE" = phase1 ] || [ "$PHASE" = phase2 ] || { sed -n '2,30p' "$0"; exit 2; }
 shift
-MINI=0 DRY=0 ALLOW_DIRTY=0 FORCE=0
+MINI=0 PILOT=0 DRY=0 ALLOW_DIRTY=0 FORCE=0
 for a in "$@"; do
   case "$a" in
     --mini) MINI=1 ;;
+    --pilot) MINI=1 PILOT=1 ;;
     --dry-run) DRY=1 ;;
     --allow-dirty) ALLOW_DIRTY=1 ;;
     --force) FORCE=1 ;;
     *) echo "unknown option $a"; exit 2 ;;
   esac
 done
-export MINI DRY
+export MINI PILOT DRY
 source scripts/env_arc.sh >/dev/null 2>&1 || true
 source scripts/campaign.env
 source scripts/campaign_lib.sh
@@ -121,7 +124,7 @@ phase1() {
 
   cat > "$CDIR/campaign.txt" <<EOF
 run_id      $RUN_ID
-mini        $MINI
+mini        $MINI (pilot $PILOT)
 commit      $commit
 submitted   $(date -Iseconds) by $USER on $(hostname)
 NS          $NS
@@ -186,7 +189,7 @@ EOF
   echo
   column -t -s $'\t' "$CDIR/jobs.tsv" | cut -c1-110
   echo
-  echo "submitted run $RUN_ID. Check with: bash scripts/status.sh$([ "$MINI" = 1 ] && echo ' --mini')"
+  echo "submitted run $RUN_ID. Check with: bash scripts/status.sh$([ "$PILOT" = 1 ] && echo ' --pilot' || { [ "$MINI" = 1 ] && echo ' --mini'; })"
 }
 
 # ------------------------------------------------------------------------------------ phase 2
@@ -234,10 +237,10 @@ phase2() {
     echo "(bash scripts/sync_arc.sh --pull) and commit."
   fi
   submit X11 single "${P}X11" - "" 1 "" \
-    STEP_NAME=X11 STEP_DONE="$CDIR/X11.done" GRAPHS="$TORCH_GRAPHS" "${sel_env[@]}" \
+    STEP_NAME=X11 STEP_DONE="$CDIR/X11.done" GRAPHS="$TORCH_GRAPHS" MAX_GRAPHS="$MAX_GRAPHS" "${sel_env[@]}" \
     STEP_CMD="bash scripts/slurm/torch_gcn.sbatch"
   echo
-  echo "submitted X10 and X11. Check with: bash scripts/status.sh$([ "$MINI" = 1 ] && echo ' --mini')"
+  echo "submitted X10 and X11. Check with: bash scripts/status.sh$([ "$PILOT" = 1 ] && echo ' --pilot' || { [ "$MINI" = 1 ] && echo ' --mini'; })"
 }
 
 "$PHASE"
