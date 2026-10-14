@@ -116,9 +116,9 @@ phase1() {
   M_TRACE=$(manifest "$SET_TRACE" trace)
   M_SMS=$(manifest "$SET_SMSCALE" smscale)
 
-  local nodes  # X12 pins one array per node: prefer idle, then partly used, then busy nodes
+  local nodes  # X12 pins one array per node: prefer idle (or "plnd": idle, earmarked for a pending job), then partly used, then busy
   nodes=$(sinfo -h -p "$PARTITION" -N -o '%N %t' 2>/dev/null | awk '$2 !~ /down|drain|fail|maint/ {
-            r = ($2 ~ /idle/) ? 0 : ($2 ~ /mix/) ? 1 : 2; print r, $1 }' | sort -k1,1n -k2,2V -u | awk '{print $2}' \
+            r = ($2 ~ /idle|plnd/) ? 0 : ($2 ~ /mix/) ? 1 : 2; print r, $1 }' | sort -k1,1n -k2,2V -u | awk '{print $2}' \
           | head -"$X12_NODES" | tr '\n' ' ')
   [ -n "$nodes" ] || nodes=$(printf 'node%d ' $(seq 1 "$X12_NODES"))
 

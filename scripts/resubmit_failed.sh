@@ -73,7 +73,7 @@ for name in $names; do
     sb=$(envval "$envf" CAMPAIGN_SBATCH)
     if [ "$REPIN" = 1 ] && [[ "$sb" == *"-w "* ]]; then
       used=$(cat "$CDIR"/env/*.env | sed -n "s/.*CAMPAIGN_SBATCH='-w \([^' ]*\).*/\1/p" | sort -u)
-      new=$(sinfo -h -p "$PARTITION" -N -o '%N %t' | awk '$2 ~ /idle|mix/ {print $1}' | grep -vxF "$used" | head -1)
+      new=$(sinfo -h -p "$PARTITION" -N -o '%N %t' | awk '$2 ~ /idle|plnd|mix/ {print $1}' | grep -vxF "$used" | head -1)
       if [ -n "$new" ]; then
         sed -i "s/CAMPAIGN_SBATCH='-w [^' ]*/CAMPAIGN_SBATCH='-w $new/" "$envf"
         echo "$name: repinned from ${sb#-w } to $new"
