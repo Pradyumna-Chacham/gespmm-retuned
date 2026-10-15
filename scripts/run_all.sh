@@ -120,6 +120,7 @@ phase1() {
   nodes=$(sinfo -h -p "$PARTITION" -N -o '%N %t' 2>/dev/null | awk '$2 !~ /down|drain|fail|maint/ {
             r = ($2 ~ /idle|plnd/) ? 0 : ($2 ~ /mix/) ? 1 : 2; print r, $1 }' | sort -k1,1n -k2,2V -u | awk '{print $2}' \
           | head -"$X12_NODES" | tr '\n' ' ')
+  [ -n "${X12_NODE_LIST:-}" ] && nodes="$X12_NODE_LIST"  # explicit choice, e.g. X12_NODE_LIST="c8 c9 c6"
   [ -n "$nodes" ] || nodes=$(printf 'node%d ' $(seq 1 "$X12_NODES"))
 
   cat > "$CDIR/campaign.txt" <<EOF
