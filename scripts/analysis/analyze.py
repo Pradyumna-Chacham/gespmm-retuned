@@ -107,9 +107,9 @@ def main() -> int:
 
 def write_summary(out, df, gt, ct, nc, results):
     L = [f"# Analysis summary", "", f"Generated {dt.datetime.now():%Y-%m-%d %H:%M} by `scripts/analysis/analyze.py`.", ""]
-    L += ["## Data coverage", "", "| experiment | backend | rows | valid | matrices | not ok |", "|---|---|---|---|---|---|"]
+    L += ["## Data coverage", "", "| experiment | backend | rows | timed and valid | matrices | not ok (status) |", "|---|---|---|---|---|---|"]
     for (e, b), g in df.groupby(["exp", "backend"]):
-        bad = int((~g["valid"]).sum())
+        bad = int(((g["status"] != "ok") | (g["correct"] == 0)).sum())  # oom / unsupported / wrong; trace runs (X16) are ok but untimed
         L.append(f"| {e} | {b} | {len(g)} | {int(g['valid'].sum())} | {g['matrix'].nunique()} | {bad} |")
     L += ["", f"Profiled (Nsight Compute): {0 if nc.empty else nc['matrix'].nunique()} matrices, {0 if nc.empty else len(nc)} variant calls.", ""]
     wrong = df[df["correct"] == 0]

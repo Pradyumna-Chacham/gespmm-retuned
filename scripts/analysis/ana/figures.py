@@ -612,8 +612,11 @@ def f20_energy(df: pd.DataFrame, gt: pd.DataFrame, fw: FigureWriter) -> Finding:
         fw.macro("energyRatio", stats.geomean(r))
         txt.append(f"ours-best vs best cuSPARSE: {stats.geomean(r):.2f}× the work per joule ({len(r)} (matrix, N))")
     pw = g["power_w"].dropna()
-    clk = g["sm_clock"].dropna()
-    txt.append(f"board power {pw.median():.0f} W median (max {pw.max():.0f}), SM clock {clk.median():.0f} MHz median (min {clk.min():.0f})")
+    # NVML's clock average over a run of a few µs is mostly idle time (a 180 MHz reading on an 8 µs kernel
+    # whose time matches its 2.7 GHz twins, D-151): take clock statistics from calls of at least 50 µs
+    clk = g.loc[g["t"] >= 0.05, "sm_clock"].dropna()
+    txt.append(f"board power {pw.median():.0f} W median (max {pw.max():.0f}), SM clock {clk.median():.0f} MHz median "
+               f"(min {clk.min():.0f}; calls ≥ 50 µs, shorter ones are too brief for NVML's clock sample)")
     th = df[(df["backend"] == "gpu") & df["throttle_reasons"].fillna(0).astype("int64").apply(lambda x: bool(x & 0xEC))]
     txt.append(f"{len(th)} GPU rows saw a power/thermal slowdown reason")
     f.text = "; ".join(txt) + "."
@@ -789,11 +792,18 @@ def f23_model(nc: pd.DataFrame, data_root: str, fw: FigureWriter, l2_bytes: floa
     err = v["rel_err"].abs()
     fits = v[v["slice_over_l2"] <= 1]["dram_over_compulsory"]
     spill = v[v["slice_over_l2"] > 1]["dram_over_compulsory"]
+    # the authors' naive kernel at N = 16 packs two rows into a warp; the model is a lower bound there (D-151)
+    packed = (v["variant"] == "legacy0") & (v["N"] <= 16)
+    rest = err[~packed]
     fw.macro("modelMaxErrPct", err.max() * 100, "{:.2f}")
+    fw.macro("modelMaxErrPctUnpacked", rest.max() * 100 if len(rest) else float("nan"), "{:.2f}")
     fw.macro("modelCalls", str(len(v)))
     f.text = (f"Predicted global-load sectors match Nsight Compute on {len(v)} profiled calls of our and the authors' kernels "
               f"(median error {err.median() * 100:.2f}%, max {err.max() * 100:.2f}%), from the matrix structure alone. "
-              f"DRAM reads are {stats.geomean(fits):.2f}× the compulsory minimum when the B column slice fits in L2 "
+              + ((f"It is exact on every other call; " if rest.max() < 5e-5 else f"Elsewhere the error is at most {rest.max() * 100:.2f}%; ")
+                 + f"the errors are the authors' naive kernel at N = 16 ({int(packed.sum())} calls, max {err[packed].max() * 100:.2f}%), "
+                 "which packs two rows into one warp, so the model is a lower bound there. " if packed.any() else "")
+              + f"DRAM reads are {stats.geomean(fits):.2f}× the compulsory minimum when the B column slice fits in L2 "
               f"({len(fits)} calls) and {stats.geomean(spill) if len(spill) else float('nan'):.2f}× when it does not ({len(spill)}): "
               "the column blocking is an implicit L2 tiling of B, and coarsening (larger CF) widens the slice.")
     return f
@@ -1225,7 +1235,8 @@ def f13_selector(df: pd.DataFrame, feats, fw: FigureWriter, raw_root: str = "") 
     ev = S.evaluate(ds, df)
     h = ev["held"]
     fig, ax = plt.subplots(figsize=(3.8, 2.9))
-    for k, color, ls, lab in (("selector", OURS, "-", "learned tree"), ("knn", EXTRA, "-", f"{S.KNN_K}-nearest neighbours"),
+    sel_lab = "learned selector" + (f" ({ev['spec']['k']}-NN)" if ev["spec"]["kind"] == "knn" else f" (tree, depth {ev['spec']['depth']})")
+    for k, color, ls, lab in (("selector", OURS, "-", sel_lab), ("knn", EXTRA, "-", f"{S.KNN_K}-NN baseline"),
                               ("model", INK2, "--", "traffic-model rule"), ("paper", PAPER, "-", "paper default")):
         v = np.sort(h[f"q_{k}"].dropna().values) if f"q_{k}" in h else []
         if len(v):
@@ -1245,7 +1256,7 @@ def f13_selector(df: pd.DataFrame, feats, fw: FigureWriter, raw_root: str = "") 
     if len(sel):
         import glob
         import json
-        seen = None  # the tree used for these rows, as stamped by bench_gpu into <csv>.meta.jsonl
+        seen = None  # the model used for these rows, as stamped by bench_gpu into <csv>.meta.jsonl
         for src in sel["source"].unique():
             meta = os.path.join(raw_root, src + ".meta.jsonl")
             if os.path.exists(meta):
@@ -1255,8 +1266,8 @@ def f13_selector(df: pd.DataFrame, feats, fw: FigureWriter, raw_root: str = "") 
                         seen = (seen or set()) | set(filter(None, tr.split(",")))
         q = [ds.oracle.get((m, int(n)), np.nan) / t for m, n, t in zip(sel["matrix"], sel["N"], sel["time_ms_med"])]
         kind = ("unknown provenance" if seen is None else
-                "in-sample: the deployed tree was trained on these matrices" if set(sel["matrix"]) & seen else
-                "held-out: the deployed tree never saw these matrices")
+                "in-sample: the deployed model was trained on these matrices" if set(sel["matrix"]) & seen else
+                "held-out: the deployed model never saw these matrices")
         online = (f" Measured in the kernel launcher (X10, {len(sel)} runs): {stats.geomean([x for x in q if np.isfinite(x)]):.3f} "
                   f"of the X2 oracle ({kind}" + ("; re-run X10 with train_selector.py --model train for a held-out number)." if "in-sample" in kind else ")."))
     cost = ""
@@ -1264,7 +1275,7 @@ def f13_selector(df: pd.DataFrame, feats, fw: FigureWriter, raw_root: str = "") 
         c = sel["preprocess_ms"].dropna()
         ratio = (sel["preprocess_ms"] / sel["time_ms_med"]).dropna()
         fw.macro("selectorCostMs", c.median(), "{:.3f}")
-        cost = (f" Choosing costs {c.median():.3f} ms on the host (features + tree, median; {ratio.median():.2f}× one SpMM call), "
+        cost = (f" Choosing costs {c.median():.3f} ms on the host (features + model, median; {ratio.median():.2f}× one SpMM call), "
                 "paid once per graph.")
     for k in ("knn", "model", "fixed"):
         if f"q_{k}" in h:
@@ -1273,11 +1284,16 @@ def f13_selector(df: pd.DataFrame, feats, fw: FigureWriter, raw_root: str = "") 
     fw.macro("paperDefaultHeldOut", stats.geomean(h["q_paper"]), "{:.3f}")
     fw.macro("portfolioCeiling", ev["ceiling_test"], "{:.3f}")
     fw.macro("selectorLomo", stats.geomean(ev["lomo"]["q_selector"]), "{:.3f}")
+    cv = sorted(ev["cv_scores"], key=lambda x: -x[1])
+    best_tree = max((sc for sp, sc in ev["cv_scores"] if sp["kind"] == "tree"), default=np.nan)
+    best_knn = max((sc for sp, sc in ev["cv_scores"] if sp["kind"] == "knn"), default=np.nan)
+    sel_txt = (f"Deployed model: {S.spec_name(ev['spec'])}, chosen by leave-one-matrix-out CV on the training matrices only "
+               f"(best kNN {best_knn:.3f}, best tree {best_tree:.3f}). " if cv else "")
     f.text = (f"Held-out ({len(ev['test'])} matrices, {len(h)} samples), geomean t_best ÷ t_chosen: selector {stats.geomean(h['q_selector']):.3f}, "
-              f"{S.KNN_K}-NN {stats.geomean(h['q_knn'].dropna()):.3f}, traffic-model rule {stats.geomean(h['q_model'].dropna()):.3f}, "
+              f"{S.KNN_K}-NN baseline {stats.geomean(h['q_knn'].dropna()):.3f}, traffic-model rule {stats.geomean(h['q_model'].dropna()):.3f}, "
               f"paper default {stats.geomean(h['q_paper']):.3f}, best fixed {stats.geomean(h['q_fixed']):.3f}, perfect choice within the "
               f"{len(ev['portfolio'])}-config portfolio {ev['ceiling_test']:.3f}. Leave-one-matrix-out: {stats.geomean(ev['lomo']['q_selector']):.3f}. "
-              f"Depth {ev['depth']} chosen by CV on training matrices.{online}{cost}")
+              f"{sel_txt}{online}{cost}")
     return f
 
 

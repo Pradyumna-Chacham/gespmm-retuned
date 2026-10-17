@@ -52,14 +52,16 @@ def main() -> int:
     if ds.samples.empty:
         print("no autotune candidates found (need X2 rows)")
         return 1
-    ev = selector.evaluate(ds, df)
+    ev = selector.evaluate(ds, df)  # chooses the model (tree or kNN) by CV on the training matrices
     all_mats = set(ds.samples["matrix"])
     seen = all_mats if a.model == "all" else set(ev["train"])
-    final, _ = selector.fit(ds, seen, ev["depth"])
+    final = selector.fit_spec(ds, seen, ev["spec"])
+    cv = sorted(ev["cv_scores"], key=lambda x: -x[1])
     meta = selector.meta_dict(ev, df)
-    meta["deployed model"] = (f"depth {ev['depth']} (LOMO-on-train scores {', '.join(f'{d}: {v:.3f}' for d, v in ev['depth_scores'].items())}), "
+    meta["deployed model"] = (f"{selector.spec_name(ev['spec'])}, chosen by leave-one-matrix-out CV on the training matrices "
+                              f"({cv[0][1]:.3f}; next best: {selector.spec_name(cv[1][0])} {cv[1][1]:.3f}), "
                               f"trained on {'all ' + str(len(all_mats)) + ' matrices' if a.model == 'all' else 'the ' + str(len(seen)) + ' training-split matrices'}")
-    meta["portfolio (train split)"] = ", ".join(selector.cfg_name(c) for c in ev["portfolio"])
+    meta["portfolio"] = ", ".join(selector.cfg_name(c) for c in final.port)
 
     os.makedirs(os.path.dirname(os.path.abspath(a.header)), exist_ok=True)
     with open(a.header, "w") as f:
@@ -70,24 +72,30 @@ def main() -> int:
     os.makedirs(a.out, exist_ok=True)
     import json
     with open(os.path.join(a.out, "deployed.json"), "w") as f:  # which matrices the deployed tree has seen
-        json.dump({"model": a.model, "depth": ev["depth"], "trained_on": sorted(seen)}, f, indent=1)
+        json.dump({"model": a.model, "spec": ev["spec"], "trained_on": sorted(seen)}, f, indent=1)
     with open(os.path.join(a.out, "test_matrices.txt"), "w") as f:  # the X10 manifest (phase 2)
         f.write("\n".join(ev["test"]) + "\n")
     ev["held"].to_csv(os.path.join(a.out, "held_out.csv"), index=False)
     ev["lomo"].to_csv(os.path.join(a.out, "lomo.csv"), index=False)
+    pd_cv = __import__("pandas").DataFrame([{"model": selector.spec_name(sp), "cv_train": sc} for sp, sc in cv])
+    pd_cv.to_csv(os.path.join(a.out, "model_selection.csv"), index=False)
+    deployed_text = (selector.export_text(final.clf, feature_names=selector.FEATURES) if isinstance(final, selector.TreeModel)
+                     else f"{final.k}-NN over {len(final.port)} configs ({', '.join(selector.cfg_name(c) for c in final.port)}); {len(final.X)} training samples\n")
     with open(os.path.join(a.out, "tree.txt"), "w") as f:
-        f.write(selector.export_text(final, feature_names=selector.FEATURES))
+        f.write(deployed_text)
     h = ev["held"]
     lines = ["# Selector report", ""] + [f"- **{k}:** {v}" for k, v in meta.items()] + ["", "## Held-out matrices", "",
              f"Test matrices: {', '.join(ev['test'])}", "", "| policy | geomean t_oracle / t_chosen [95% CI] | worst |", "|---|---|---|"]
-    for k, label in (("selector", "learned selector"), ("fixed", f"best single config on train {ev['fixed']}"),
+    for k, label in (("selector", f"learned selector ({selector.spec_name(ev['spec'])})"), ("fixed", f"best single config on train {ev['fixed']}"),
                      ("paper", "paper default (CF 2, RPB 8, VEC 1)"), ("knn", f"k-nearest neighbours (k = {selector.KNN_K}) over the portfolio"),
                      ("model", "traffic-model rule (widest slice that fits half the L2)"), ("cusparse_best", "best cuSPARSE algorithm")):
         g, lo, hi = stats.geomean_ci(h[f"q_{k}"])
         lines.append(f"| {label} | {g:.3f} [{lo:.3f}, {hi:.3f}] | {h[f'q_{k}'].min():.3f} |")
     lines += [f"| perfect choice within the portfolio (ceiling) | {ev['ceiling_test']:.3f} | |", "",
               f"Leave-one-matrix-out over all {ds.samples['matrix'].nunique()} matrices: geomean {stats.geomean(ev['lomo']['q_selector']):.3f}, "
-              f"worst {ev['lomo']['q_selector'].min():.3f}.", "", "## Deployed tree", "", "```", selector.export_text(final, feature_names=selector.FEATURES), "```"]
+              f"worst {ev['lomo']['q_selector'].min():.3f}.", "", "## Model selection (leave-one-matrix-out CV on the training matrices)", "",
+              "| model | CV geomean t_oracle / t_chosen |", "|---|---|"] + [f"| {selector.spec_name(sp)} | {sc:.3f} |" for sp, sc in cv] + [
+              "", "## Deployed model", "", "```", deployed_text, "```"]
     with open(os.path.join(a.out, "report.md"), "w") as f:
         f.write("\n".join(lines) + "\n")
     print("\n".join(lines[:24]))
