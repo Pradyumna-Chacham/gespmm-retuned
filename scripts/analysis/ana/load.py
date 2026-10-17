@@ -113,10 +113,17 @@ def main_rows(df: pd.DataFrame, sub: str | None = None) -> pd.DataFrame:
     d = on_device(df, sub or MAIN_DEVICE)
     if "matrix" in d:
         d = d[~d["matrix"].astype(str).str.contains("@", regex=False)]
-    if "variant" in d:  # half-precision runs (X17, --precision f16) are compared in F27 only
-        d = d[~d["variant"].astype(str).str.contains("f16", regex=False)]
-        d = d[~d["variant"].astype(str).str.contains("_max", regex=False)]  # max aggregation (--op max) is another operation
-    return d
+    return fp32_sum(d)
+
+
+def fp32_sum(df: pd.DataFrame) -> pd.DataFrame:
+    """Only fp32 sum-SpMM rows: drops half precision (X17, compared in F27 only) and max aggregation
+    (--op max, another operation). Any comparison of timings across experiments needs this, or a
+    "best" time can silently be an fp16 one."""
+    if "variant" not in df:
+        return df
+    v = df["variant"].astype(str)
+    return df[~v.str.contains("f16", regex=False) & ~v.str.contains("_max", regex=False)]
 
 
 MAIN_DEVICE = "5060"  # every table and figure is about this GPU unless it says otherwise

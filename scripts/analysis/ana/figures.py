@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from . import derive, stats
+from . import derive, load, stats
 from .plots import CPU, CUSPARSE, EXTRA, INK2, OURS, PAPER, SEQ, FigureWriter, plt, short
 
 
@@ -874,6 +874,7 @@ ORDERS = ["original", "random", "degree", "rcm"]
 
 def f25_locality(df_dev: pd.DataFrame, feats, fw: FigureWriter) -> Finding:
     f = Finding("F25", "H5: does vertex order matter on a big-L2 GPU?")
+    df_dev = load.fp32_sum(df_dev)  # the original numbering also has X17's fp16 rows
     loc = df_dev[df_dev["matrix"].astype(str).str.contains("@", regex=False)]
     if loc.empty:
         f.skipped = "no relabeled matrices measured (X14)"
@@ -1036,7 +1037,7 @@ def f21_crossgen(df_all: pd.DataFrame, fw: FigureWriter, n: int = 512) -> Findin
     if "device" not in df_all:
         f.skipped = "no device column"
         return f
-    g = df_all[(df_all["backend"] == "gpu") & df_all["valid"]]
+    g = load.fp32_sum(df_all[(df_all["backend"] == "gpu") & df_all["valid"]])  # X17's fp16 rows would win "best"
     tabs = {}
     for sub, label, arch, l2 in GENERATIONS:
         d = g[g["device"].astype(str).str.contains(sub, regex=False)]
