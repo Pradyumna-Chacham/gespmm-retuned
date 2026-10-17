@@ -61,7 +61,7 @@ static void test_all_variants() {
   std::vector<double> busy(size_t(omp_get_num_procs()) + 8, 0.0);
   int runs = 0;
   for (auto& [name, A] : mats) {
-    for (int N : {1, 7, 16, 33, 64}) {
+    for (int N : {1, 7, 16, 33, 64, 100, 120}) {  // 100, 120: every tile width (64, 32, 16, 8) plus remainders
       const std::vector<float> B = make_dense(size_t(A.K), size_t(N));
       std::vector<float> C(size_t(A.M) * N);
       for (const auto& l : labels)

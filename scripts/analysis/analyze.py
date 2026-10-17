@@ -68,6 +68,7 @@ def main() -> int:
         ("hypotheses", lambda: F.f5_h1(gt, fw)), ("hypotheses", lambda: F.f6_h2(gt, fw)),
         ("hypotheses", lambda: F.f7_h3(gt, ct, fw)), ("hypotheses", lambda: F.f8_h4(gt, ct, fw)),
         ("tuning and ablations", lambda: F.f11_tuning(gt, fw)), ("tuning and ablations", lambda: F.f13_selector(df, feats, fw, a.raw)), ("tuning and ablations", lambda: F.f12_ablations(pg, gt, fw)),
+        ("tuning and ablations", lambda: F.t8_option_value(pg, fw)),
         ("scaling", lambda: F.f9_cpu_scaling(df, fw)), ("scaling", lambda: F.f10_size(gt, ct, feats, fw)),
         ("scaling", lambda: F.f28_sm_scaling(df, gt, fw)),
         ("timing modes, energy, resources", lambda: F.f18_l2_cliff(df, gt, feats, fw)),

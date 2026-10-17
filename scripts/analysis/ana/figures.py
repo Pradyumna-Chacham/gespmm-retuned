@@ -364,6 +364,46 @@ def f12_ablations(g: pd.DataFrame, gt: pd.DataFrame, fw: FigureWriter) -> Findin
     return f
 
 
+def t8_option_value(g: pd.DataFrame, fw: FigureWriter) -> Finding:
+    """What each optional knob is worth to the autotuner: best time without it ÷ best time with it
+    (D-152). F12's ratios compare a knob always on against always off; this is the honest measure of
+    a knob the autotuner only keeps where it wins."""
+    f = Finding("T8", "What each optional knob is worth to the autotuner (best without ÷ best with)")
+    ours = g[g["variant"].map(derive.is_ours)]
+    if ours.empty or "tile" not in ours:
+        f.skipped = "no autotune rows (X2)"
+        return f
+    knobs = {"row swizzle": ours["swizzle"] == 1, "long-row split": ours["split"] == 1,
+             "64-wide tile": ours["tile"] == 64, "sub-warp rows": ours["sub"] != 32}
+    rows = []
+    for n in sorted(ours["N"].unique()):
+        o = ours[ours["N"] == n]
+        t_all = o.groupby("matrix")["t"].min()
+        r0 = {"N": int(n), "matrices": len(t_all)}
+        for name, mask in knobs.items():
+            # sub-warp is in the autotune grid only for N <= 32; above that only X4's re-runs of other N's winners have it
+            if not mask.loc[o.index].any() or (name == "sub-warp rows" and n > 32):
+                continue
+            r = (o[~mask.loc[o.index]].groupby("matrix")["t"].min() / t_all).dropna()
+            r0[f"{name}: geomean"] = stats.geomean(r)
+            r0[f"{name}: helps (>0.5%)"] = int((r > 1.005).sum())
+            r0[f"{name}: max"] = r.max()
+        rows.append(r0)
+    d = pd.DataFrame(rows)
+    f.files.append(fw.table(d, "T8_option_value", caption="Option value of each optional kernel knob", fmt="{:.3g}"))
+    lo, hi = d.iloc[0], d.iloc[-1]
+    parts = []
+    for name in knobs:
+        k = f"{name}: geomean"
+        if k in d and np.isfinite(lo.get(k, np.nan)):
+            parts.append(f"{name} {lo[k]:.3f}× at N = {int(lo['N'])} (helps {int(lo[name + ': helps (>0.5%)'])} matrices, max {lo[name + ': max']:.2f}×)"
+                         + (f", {hi[k]:.3f}× at N = {int(hi['N'])}" if k in hi and np.isfinite(hi[k]) else ""))
+            fw.macro("optionValue" + "".join(w.capitalize() for w in name.replace("-", " ").split()), lo[k])
+    f.text = ("As options the autotuner keeps only where they win, the knobs are worth (best without ÷ best with): " + "; ".join(parts)
+              + ". F12's always-on ratios understate swizzle and split: they cost where they don't help and pay mostly at small N.")
+    return f
+
+
 def f9_cpu_scaling(df: pd.DataFrame, fw: FigureWriter) -> Finding:
     f = Finding("F9", "CPU strong scaling (course-required scaling plot)")
     c = derive.pooled(df, "cpu", "wall")
@@ -1127,6 +1167,22 @@ def t2_ncu(nc: pd.DataFrame, fw: FigureWriter) -> Finding:
                           f"{s.loc['authors Alg.1', 'ld eff %']:.0f}% → {s.loc['authors CRC', 'ld eff %']:.0f}% (paper, Pascal: 2.4×, 69% → 92%).")
                 break
     f.text = f.text or f"{d['matrix'].nunique()} matrices profiled."
+    # why the authors' CRC kernel loses to their naive one on this GPU (D-154): all profiled matrices, N = 512
+    cols = {"gpu__time_duration.sum": "time", "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum": "sectors",
+            "smsp__inst_executed.sum": "inst", "dram__bytes_op_read.sum": "dram", "l1tex__t_sector_hit_rate.pct": "l1hit",
+            "l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum": "conflicts"}
+    if set(cols) <= set(nc.columns):
+        q = nc[nc["variant"].isin(["legacy0", "legacy1"]) & (nc["N"] == 512)].rename(columns=cols)
+        pv = q.pivot_table(index="matrix", columns="variant", values=list(cols.values()))
+        if len(pv) and ("time", "legacy1") in pv and ("time", "legacy0") in pv:
+            rat = lambda k: stats.geomean((pv[(k, "legacy1")] / pv[(k, "legacy0")]).dropna())  # noqa: E731
+            fw.macro("authorsCrcVsNaiveTime", rat("time"))
+            f.text += (f" Over {len(pv)} profiled matrices at N = 512 the authors' CRC kernel is {rat('time'):.2f}× slower than their "
+                       f"naive one here, although it loads {rat('sectors'):.2f}× the global sectors and the same DRAM bytes ({rat('dram'):.2f}×): "
+                       f"it executes {rat('inst'):.2f}× the instructions (shared-memory staging, syncs, "
+                       f"{pv[('conflicts', 'legacy1')].median():.0f} bank conflicts median), while the naive kernel's repeated sparse-row "
+                       f"loads already hit in L1 ({pv[('l1hit', 'legacy0')].median():.0f}% vs {pv[('l1hit', 'legacy1')].median():.0f}%). "
+                       "The cache does on this GPU what CRC does by hand.")
     return f
 
 

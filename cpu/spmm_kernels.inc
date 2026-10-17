@@ -26,17 +26,41 @@ namespace gespmm {
 namespace cpu {
 namespace GESPMM_CPU_NS {
 
-// One output row, columns [j0, j1).
+// T output columns [j0, j0 + T) of one row, accumulated in a local array: with T a compile-time
+// constant the compiler keeps it in vector registers (64 floats = 4 zmm / 8 ymm) for the whole row
+// and stores it once, instead of loading and storing c for every nonzero (D-153). The CPU
+// counterpart of the GPU kernel's per-thread accumulators over a column block.
+template <int T>
+static inline void row_tile(const int* __restrict col, const float* __restrict val, int lo, int hi,
+                            const float* __restrict B, float* __restrict c, int N, int j0) {
+  float acc[T];
+  GESPMM_OMP_SIMD
+  for (int j = 0; j < T; ++j) acc[j] = 0.0f;
+  for (int p = lo; p < hi; ++p) {
+    const float a = val[p];
+    const float* __restrict b = B + size_t(col[p]) * N + j0;
+    GESPMM_OMP_SIMD
+    for (int j = 0; j < T; ++j) acc[j] += a * b[j];
+  }
+  GESPMM_OMP_SIMD
+  for (int j = 0; j < T; ++j) c[j0 + j] = acc[j];
+}
+
+// One output row, columns [j0, j1): 64-wide tiles, then 32 / 16 / 8, then a scalar remainder.
 static inline void row_kernel(const Csr& A, int i, const float* __restrict B, float* __restrict c, int N, int j0,
                               int j1) {
-  for (int j = j0; j < j1; ++j) c[j] = 0.0f;
   const int* __restrict col = A.colind.data();
   const float* __restrict val = A.val.data();
-  for (int p = A.rowptr[i]; p < A.rowptr[i + 1]; ++p) {
-    const float a = val[p];
-    const float* __restrict b = B + size_t(col[p]) * N;
-    GESPMM_OMP_SIMD
-    for (int j = j0; j < j1; ++j) c[j] += a * b[j];
+  const int lo = A.rowptr[i], hi = A.rowptr[i + 1];
+  int j = j0;
+  for (; j + 64 <= j1; j += 64) row_tile<64>(col, val, lo, hi, B, c, N, j);
+  if (j + 32 <= j1) { row_tile<32>(col, val, lo, hi, B, c, N, j); j += 32; }
+  if (j + 16 <= j1) { row_tile<16>(col, val, lo, hi, B, c, N, j); j += 16; }
+  if (j + 8 <= j1) { row_tile<8>(col, val, lo, hi, B, c, N, j); j += 8; }
+  for (; j < j1; ++j) {
+    float s = 0.0f;
+    for (int p = lo; p < hi; ++p) s += val[p] * B[size_t(col[p]) * N + j];
+    c[j] = s;
   }
 }
 
