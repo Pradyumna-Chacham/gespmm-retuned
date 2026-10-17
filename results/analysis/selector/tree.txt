@@ -1,31 +1,46 @@
-|--- log2_M <= 15.13
+|--- log2_M <= 18.00
+|   |--- frac_lt32 <= 1.00
+|   |   |--- log2_M <= 13.78
+|   |   |   |--- log2_deg <= 2.47
+|   |   |   |   |--- class: crc_cf1_rpb1_v2_ldg1_sw0
+|   |   |   |--- log2_deg >  2.47
+|   |   |   |   |--- class: crc_cf1_rpb1_v2_ldg1_sw0
+|   |   |--- log2_M >  13.78
+|   |   |   |--- cov <= 5.35
+|   |   |   |   |--- class: crc_cf2_rpb8_v1_ldg1_sw0
+|   |   |   |--- cov >  5.35
+|   |   |   |   |--- class: crc_cf1_rpb1_v2_ldg1_sw0
+|   |--- frac_lt32 >  1.00
+|   |   |--- log2_M <= 15.55
+|   |   |   |--- log2_N <= 4.50
+|   |   |   |   |--- class: crc_cf1_rpb4_v1_ldg1_sw0_sub16
+|   |   |   |--- log2_N >  4.50
+|   |   |   |   |--- class: crc_cf2_rpb4_v2_ldg1_sw0_sub8
+|   |   |--- log2_M >  15.55
+|   |   |   |--- log2_N <= 5.50
+|   |   |   |   |--- class: crc_cf2_rpb4_v2_ldg1_sw0_sub8
+|   |   |   |--- log2_N >  5.50
+|   |   |   |   |--- class: crc_cf2_rpb8_v1_ldg1_sw0
+|--- log2_M >  18.00
 |   |--- log2_N <= 5.50
-|   |   |--- frac_lt32 <= 0.99
-|   |   |   |--- class: crc_cf1_rpb4_v1_ldg1_sw0
-|   |   |--- frac_lt32 >  0.99
-|   |   |   |--- class: crc_cf1_rpb1_v4_ldg1_sw0
+|   |   |--- cov <= 1.96
+|   |   |   |--- frac_lt32 <= 0.46
+|   |   |   |   |--- class: crc_cf1_rpb4_v1_ldg1_sw0_sub16
+|   |   |   |--- frac_lt32 >  0.46
+|   |   |   |   |--- class: crc_cf2_rpb4_v2_ldg1_sw0_sub8
+|   |   |--- cov >  1.96
+|   |   |   |--- log2_deg <= 5.40
+|   |   |   |   |--- class: crc_cf2_rpb8_v1_ldg1_sw0
+|   |   |   |--- log2_deg >  5.40
+|   |   |   |   |--- class: crc_cf1_rpb1_v2_ldg1_sw0
 |   |--- log2_N >  5.50
-|   |   |--- log2_M <= 13.91
-|   |   |   |--- class: crc_cf1_rpb1_v4_ldg1_sw0
-|   |   |--- log2_M >  13.91
-|   |   |   |--- class: crc_cf1_rpb1_v4_ldg1_sw0
-|--- log2_M >  15.13
-|   |--- cov <= 5.48
-|   |   |--- log2_M <= 17.00
-|   |   |   |--- log2_N <= 6.50
-|   |   |   |   |--- class: crc_cf1_rpb4_v1_ldg1_sw0
-|   |   |   |--- log2_N >  6.50
-|   |   |   |   |--- class: crc_cf2_rpb8_v1_ldg1_sw0
-|   |   |--- log2_M >  17.00
-|   |   |   |--- log2_deg <= 1.74
-|   |   |   |   |--- class: crc_cf1_rpb1_v4_ldg1_sw0
-|   |   |   |--- log2_deg >  1.74
-|   |   |   |   |--- class: crc_cf1_rpb4_v1_ldg1_sw0
-|   |--- cov >  5.48
-|   |   |--- log2_N <= 6.50
-|   |   |   |--- class: crc_cf1_rpb1_v4_ldg1_sw0
-|   |   |--- log2_N >  6.50
-|   |   |   |--- log2_M <= 19.60
-|   |   |   |   |--- class: crc_cf2_rpb8_v1_ldg1_sw0
-|   |   |   |--- log2_M >  19.60
-|   |   |   |   |--- class: crc_cf1_rpb4_v1_ldg1_sw0
+|   |   |--- log2_M <= 18.01
+|   |   |   |--- cov <= 4.97
+|   |   |   |   |--- class: crc_cf1_rpb4_v1_ldg1_sw0_sub16
+|   |   |   |--- cov >  4.97
+|   |   |   |   |--- class: crc_cf1_rpb1_v2_ldg1_sw0
+|   |   |--- log2_M >  18.01
+|   |   |   |--- log2_deg <= 1.52
+|   |   |   |   |--- class: crc_cf2_rpb4_v2_ldg1_sw0_sub8
+|   |   |   |--- log2_deg >  1.52
+|   |   |   |   |--- class: crc_cf1_rpb1_v2_ldg1_sw0
