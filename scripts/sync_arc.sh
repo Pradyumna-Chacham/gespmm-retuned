@@ -3,6 +3,7 @@
 #   bash scripts/sync_arc.sh           push code + .git to arc:gespmm-retuned (so builds stamp the right commit)
 #   bash scripts/sync_arc.sh --pull    pull results back from ARC, plus what phase 2 writes into the
 #                                      tree (the trained selector header, its test cases, its report)
+#                                      and analyze.sh's figures and tables (results/analysis)
 # Pushing never touches ARC's results/raw or logs, so a running campaign's output is safe. It refuses
 # to run while ARC has a tracked file that differs from the Mac's copy (e.g. a freshly trained selector
 # not pulled yet), so a push can't overwrite it.
@@ -17,7 +18,7 @@ if [ "${1:-}" = "--pull" ]; then
   # phase 2 (run_all.sh phase2) writes these into the source tree on ARC: commit them after pulling
   rsync -az "$HOST:gespmm-retuned/include/selector_generated.hpp" include/
   rsync -az "$HOST:gespmm-retuned/tests/selector_cases.inc" tests/
-  rsync -az "$HOST:gespmm-retuned/results/analysis/selector/" results/analysis/selector/
+  rsync -az "$HOST:gespmm-retuned/results/analysis/" results/analysis/ 2>/dev/null || true   # analyze.sh output (incl. selector/)
   echo "pulled results from $HOST"
   git status --short include tests results/analysis/selector | sed 's/^/changed (commit these): /'
 else
