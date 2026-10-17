@@ -389,7 +389,7 @@ def f9_cpu_scaling(df: pd.DataFrame, fw: FigureWriter) -> Finding:
             continue
         sp = t1.iloc[0] / s["t"]
         sfrac = stats.amdahl_fit(s["threads"], sp)
-        ax.plot(s["threads"], sp, marker="osD^v"[i % 5], color=OURS, alpha=1 - 0.15 * i, lw=1.4, ms=5,
+        ax.plot(s["threads"], sp, marker="osD^v"[i % 5], color=OURS, alpha=1 - 0.7 * i / max(1, len(mats) - 1), lw=1.4, ms=5,
                 label=f"{short(m, 18)} ({sp.iloc[-1]:.1f}×)")
         texts.append(f"{m} {sp.iloc[-1]:.1f}× (s={sfrac:.3f})")
         rows.append(s.assign(speedup=sp.values, serial_fraction=sfrac))
@@ -403,7 +403,11 @@ def f9_cpu_scaling(df: pd.DataFrame, fw: FigureWriter) -> Finding:
     ax.minorticks_off()
     ax.set_xlabel("threads")
     ax.set_ylabel("speedup over 1 thread")
-    ax.legend(loc="upper left", fontsize=7)
+    if len(mats) > 6:  # the full campaign scales 12 matrices: legend beside the plot, not over it
+        fig.set_size_inches(6.4, 3.4)
+        ax.legend(loc="upper left", bbox_to_anchor=(1.02, 1.0), fontsize=6.5, frameon=False)
+    else:
+        ax.legend(loc="upper left", fontsize=7)
     ax.set_xlim(0.85, 19)
     f.files.append(fw.save(fig, "F9_cpu_strong_scaling", pd.concat(rows)))
     ns = sorted({n for _, n in keep})

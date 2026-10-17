@@ -56,8 +56,8 @@ def load_bench(raw_root: str, exps: list[str] | None = None) -> pd.DataFrame:
     frames = []
     for path in sorted(glob.glob(os.path.join(raw_root, "**", "*.csv"), recursive=True)):
         base = os.path.basename(path)
-        if base.startswith("ncu_") or base.endswith(".bench.csv") or base.startswith("torch_"):
-            continue  # Nsight Compute outputs, profile-mode rows and PyTorch results are read elsewhere
+        if base.startswith(("ncu_", "torch_", "maxagg")) or base.endswith(".bench.csv"):
+            continue  # Nsight Compute outputs, profile-mode rows and PyTorch results (GCN, max aggregation) are read elsewhere
         try:
             df = pd.read_csv(path, low_memory=False)
         except (pd.errors.EmptyDataError, UnicodeDecodeError):
@@ -92,6 +92,7 @@ def load_bench(raw_root: str, exps: list[str] | None = None) -> pd.DataFrame:
     df["threads"] = df["threads"].fillna(0)
     df = df.sort_values("ts").drop_duplicates(subset=KEY, keep="last")
     df["valid"] = (df["correct"] == 1) & (df["status"] == "ok") & df["time_ms_med"].notna()
+    df = df[df["matrix"].notna()]  # a CSV of another kind that slipped past the filters above has no matrix column
     df["family"] = df["matrix"].map(family)
     return df.reset_index(drop=True)
 
