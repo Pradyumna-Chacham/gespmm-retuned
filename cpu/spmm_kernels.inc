@@ -26,24 +26,46 @@ namespace gespmm {
 namespace cpu {
 namespace GESPMM_CPU_NS {
 
-// T output columns [j0, j0 + T) of one row, accumulated in a local array: with T a compile-time
-// constant the compiler keeps it in vector registers (64 floats = 4 zmm / 8 ymm) for the whole row
-// and stores it once, instead of loading and storing c for every nonzero (D-153). The CPU
-// counterpart of the GPU kernel's per-thread accumulators over a column block.
+// T output columns [j0, j0 + T) of one row, accumulated in local arrays: with T a compile-time
+// constant the compiler keeps them in vector registers for the whole row and stores once, instead of
+// loading and storing c for every nonzero (D-153). Consecutive nonzeros go to U independent
+// accumulators, combined at the end, so each FMA doesn't wait for the previous nonzero's (D-156): at
+// N = 16 a row is one vector and a single accumulator is a pure latency chain. U = 2 for the 64-wide
+// tile keeps 2 x 64 floats inside AVX2's 16 registers. The CPU counterpart of the GPU kernel's
+// per-thread accumulators.
 template <int T>
 static inline void row_tile(const int* __restrict col, const float* __restrict val, int lo, int hi,
                             const float* __restrict B, float* __restrict c, int N, int j0) {
-  float acc[T];
-  GESPMM_OMP_SIMD
-  for (int j = 0; j < T; ++j) acc[j] = 0.0f;
-  for (int p = lo; p < hi; ++p) {
+  constexpr int U = T >= 64 ? 2 : 4;
+  float acc[U][T];
+#pragma GCC unroll 4
+  for (int u = 0; u < U; ++u) {
+    GESPMM_OMP_SIMD
+    for (int j = 0; j < T; ++j) acc[u][j] = 0.0f;
+  }
+  int p = lo;
+  for (; p + U <= hi; p += U) {
+#pragma GCC unroll 4
+    for (int u = 0; u < U; ++u) {
+      const float a = val[p + u];
+      const float* __restrict b = B + size_t(col[p + u]) * N + j0;
+      GESPMM_OMP_SIMD
+      for (int j = 0; j < T; ++j) acc[u][j] += a * b[j];
+    }
+  }
+  for (; p < hi; ++p) {
     const float a = val[p];
     const float* __restrict b = B + size_t(col[p]) * N + j0;
     GESPMM_OMP_SIMD
-    for (int j = 0; j < T; ++j) acc[j] += a * b[j];
+    for (int j = 0; j < T; ++j) acc[0][j] += a * b[j];
+  }
+#pragma GCC unroll 4
+  for (int u = 1; u < U; ++u) {
+    GESPMM_OMP_SIMD
+    for (int j = 0; j < T; ++j) acc[0][j] += acc[u][j];
   }
   GESPMM_OMP_SIMD
-  for (int j = 0; j < T; ++j) c[j0 + j] = acc[j];
+  for (int j = 0; j < T; ++j) c[j0 + j] = acc[0][j];
 }
 
 // One output row, columns [j0, j1): 64-wide tiles, then 32 / 16 / 8, then a scalar remainder.
