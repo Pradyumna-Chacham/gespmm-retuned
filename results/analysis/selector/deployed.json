@@ -1,6 +1,10 @@
 {
  "model": "all",
- "depth": 4,
+ "spec": {
+  "kind": "knn",
+  "P": 6,
+  "k": 3
+ },
  "trained_on": [
   "CollegeMsg",
   "Oregon-1",
