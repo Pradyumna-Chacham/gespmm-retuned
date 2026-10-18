@@ -115,7 +115,7 @@ endif()
 
 # ---------------------------------------------------------------- tests
 enable_testing()
-foreach(t smoke csr reference generator selector relabel)
+foreach(t smoke csr reference generator selector relabel merge_path)
   add_executable(test_${t} tests/test_${t}.cpp)
   target_link_libraries(test_${t} PRIVATE gespmm_common)
   add_test(NAME ${t} COMMAND test_${t})

@@ -12,18 +12,20 @@ namespace cpu {
   void serial(const Csr& A, const float* B, float* C, int N);                             \
   void omp_rows(const Csr& A, const float* B, float* C, int N, double* busy);             \
   void blocked(const Csr& A, const float* B, float* C, int N, int NB, double* busy);      \
+  void omp_merge(const Csr& A, const float* B, float* C, int N, double* busy);            \
   }
 GESPMM_DECLARE_FLAVOUR(avx512)
 GESPMM_DECLARE_FLAVOUR(avx2)
 GESPMM_DECLARE_FLAVOUR(scalar)
 #undef GESPMM_DECLARE_FLAVOUR
 
-enum class Algo { Serial, OmpRows, Blocked, Mkl };
+enum class Algo { Serial, OmpRows, Blocked, Merge, Mkl };
 
 // One CPU configuration. Label grammar (bench_cpu --variants):
 //   serial[@simd]                  single thread
 //   omp:<sched>:<chunk>[@simd]     row-parallel; sched = static|dynamic|guided; chunk 0 = default
 //   blk<NB>:<sched>:<chunk>[@simd] column-blocked
+//   merge[@simd]                   merge path: equal work per thread, long rows shared (D-159)
 //   mkl                            Intel MKL mkl_sparse_s_mm (vendor baseline)
 // simd = 512 (AVX-512, default) | 256 (AVX2) | 0 (scalar, vectorisation disabled)
 struct CpuConfig {

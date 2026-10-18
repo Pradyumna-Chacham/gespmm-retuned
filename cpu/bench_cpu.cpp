@@ -6,7 +6,7 @@
 // Options
 //   --N 16,32,...        feature widths (default 128,256,512)
 //   --variants LIST      comma-separated labels (spmm_cpu.hpp) or groups (default: default)
-//                          default  serial, omp:static:0, omp:dynamic:64, omp:guided:0, mkl
+//                          default  serial, omp:static:0, omp:dynamic:64, omp:guided:0, merge, mkl
 //                          sched    omp with static:0, static:64, dynamic:16, dynamic:64, dynamic:256, guided:0
 //                          blocked  blk{16,32,64,128}:static:0 and blk{16,32,64,128}:dynamic:64 (only NB < N)
 //                          simd     omp:dynamic:64 at AVX2 (@256) and scalar (@0)
@@ -84,7 +84,7 @@ std::vector<CpuConfig> expand(const std::string& spec) {
   std::vector<std::string> labels;
   for (const auto& t : split(spec)) {
     if (t == "default") {
-      for (const char* l : {"serial", "omp:static:0", "omp:dynamic:64", "omp:guided:0", "mkl"}) labels.push_back(l);
+      for (const char* l : {"serial", "omp:static:0", "omp:dynamic:64", "omp:guided:0", "merge", "mkl"}) labels.push_back(l);
     } else if (t == "sched") {
       for (const char* l : {"omp:static:0", "omp:static:64", "omp:dynamic:16", "omp:dynamic:64", "omp:dynamic:256",
                             "omp:guided:0"})
@@ -237,7 +237,8 @@ int main(int argc, char** argv) {
         r.backend = "cpu";
         r.N = N;
         r.variant = c.label();
-        r.kernel = c.algo == Algo::Serial ? "serial" : c.algo == Algo::OmpRows ? "omp" : c.algo == Algo::Blocked ? "blocked" : "mkl";
+        r.kernel = c.algo == Algo::Serial ? "serial" : c.algo == Algo::OmpRows ? "omp" : c.algo == Algo::Blocked ? "blocked"
+                 : c.algo == Algo::Merge ? "merge" : "mkl";
         if (c.algo == Algo::OmpRows || c.algo == Algo::Blocked) {
           r.sched = c.sched;
           r.chunk = c.chunk;

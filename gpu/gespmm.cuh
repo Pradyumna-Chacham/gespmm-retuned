@@ -47,6 +47,7 @@ struct KernelConfig {
   bool half = false;   // B and C in fp16, accumulation in fp32 (I-18; launch_gespmm_h)
   bool max = false;    // max aggregation instead of sum (I-16; fp32, no split / sub-warp)
   int tile = 32;       // nonzeros staged per round: 32, or 64 (I-17; fp32 sum, full warps)
+  int merge = 0;       // merge path (D-159): rows + nonzeros per warp segment; 0 = row split (gpu/merge_spmm.cuh)
 
   // Columns covered by one block column.
   int cols_per_block() const { return sub * cf * vec; }
@@ -56,7 +57,8 @@ struct KernelConfig {
     if (!crc) return "naive_cf" + std::to_string(cf) + "_rpb" + std::to_string(rpb);
     return "crc_cf" + std::to_string(cf) + "_rpb" + std::to_string(rpb) + "_v" + std::to_string(vec) +
            "_ldg" + std::to_string(int(ldg)) + "_sw" + std::to_string(int(swizzle)) + (split ? "_sp1" : "") +
-           (sub != 32 ? "_sub" + std::to_string(sub) : "") + (half ? "_f16" : "") + (max ? "_max" : "") + (tile != 32 ? "_t" + std::to_string(tile) : "");
+           (sub != 32 ? "_sub" + std::to_string(sub) : "") + (half ? "_f16" : "") + (max ? "_max" : "") + (tile != 32 ? "_t" + std::to_string(tile) : "") +
+           (merge ? "_mp" + std::to_string(merge) : "");
   }
 };
 
@@ -507,6 +509,10 @@ inline bool config_valid(const KernelConfig& c, int N) {
   if (!c.crc)
     return kernels::pick_naive(c.cf) && c.rpb >= 1 && c.rpb <= 32 && c.vec == 1 && !c.swizzle && c.sub == 32 && !c.half &&
            !c.max;
+  if (c.merge)  // the set instantiated by kernels::pick_merge (gpu/merge_spmm.cuh)
+    return c.merge >= 1 && c.sub == 32 && c.tile == 32 && !c.half && !c.max && !c.split && !c.swizzle && c.ldg &&
+           (c.cf == 1 || c.cf == 2 || c.cf == 4) && (c.rpb == 4 || c.rpb == 8) && (c.vec == 1 || c.vec == 2 || c.vec == 4) &&
+           N % c.vec == 0;
   if (c.tile != 32)
     return c.tile == 64 && !c.max && !c.half && !c.split && kernels::pick_crc_t64(c.cf, c.rpb, c.vec, c.ldg, c.sub) && N % c.vec == 0;
   if (c.max) return kernels::pick_crc_max(c.cf, c.rpb, c.vec, c.ldg, c.sub) && !c.half && !c.split && N % c.vec == 0;
@@ -536,7 +542,7 @@ inline const void* kernel_ptr(const KernelConfig& c) {
 inline cudaError_t launch_gespmm(const KernelConfig& cfg, int M, int N, const int* rowptr, const int* colind,
                                  const float* val, const float* B, float* C, const int* perm = nullptr,
                                  cudaStream_t stream = 0) {
-  if (!config_valid(cfg, N) || (cfg.swizzle && !perm) || cfg.split || cfg.half)  // split, half: own launchers
+  if (!config_valid(cfg, N) || (cfg.swizzle && !perm) || cfg.split || cfg.half || cfg.merge)  // own launchers
     return cudaErrorInvalidValue;
   if (M == 0 || N == 0) return cudaSuccess;
   const dim3 grid = grid_of(cfg, M, N), block = block_of(cfg);

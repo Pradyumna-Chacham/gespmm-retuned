@@ -1,4 +1,4 @@
-// Every CPU variant (3 SIMD flavours x serial / omp schedules / blocked, and MKL when compiled in)
+// Every CPU variant (3 SIMD flavours x serial / omp schedules / blocked / merge path, and MKL when compiled in)
 // on edge-case matrices, validated against the reference. Also label parsing.
 #include <cstdio>
 #include <limits>
@@ -34,6 +34,25 @@ static Csr small_edge_matrix() {
   return A;
 }
 
+static Csr giant_row_matrix() {
+  // 600 rows: mostly empty or tiny, one 4,000-nonzero row in the middle and one 900-nonzero row near
+  // the end, so merge-path segment boundaries land inside long rows, between empty rows, and at both ends.
+  Coo c;
+  c.M = 600;
+  c.K = 5000;
+  SplitMix64 rng(7);
+  for (int i = 0; i < c.M; ++i) {
+    const int len = i == 300 ? 4000 : i == 580 ? 900 : (i % 3 == 0 ? 0 : int(rng.below(4)));
+    for (int t = 0; t < len; ++t) {
+      c.row.push_back(i);
+      c.col.push_back(int(rng.below(uint64_t(c.K))));
+    }
+  }
+  Csr A = coo_to_csr(c);
+  assign_random_values(A);
+  return A;
+}
+
 static void test_parse() {
   CHECK(parse_cpu_config("serial").algo == Algo::Serial);
   CpuConfig c = parse_cpu_config("blk64:dynamic:16@256");
@@ -44,6 +63,8 @@ static void test_parse() {
   CHECK_THROWS(parse_cpu_config("omp:static"));
   CHECK_THROWS(parse_cpu_config("blk0:static:0"));
   CHECK_THROWS(parse_cpu_config("omp:static:0@128"));
+  CHECK(parse_cpu_config("merge").algo == Algo::Merge);
+  CHECK(parse_cpu_config("merge@256").label() == "merge@256");
 }
 
 static void test_all_variants() {
@@ -52,10 +73,12 @@ static void test_all_variants() {
   GenParams p;
   p.M = 3000; p.K = 2500; p.deg = 12; p.dist = Dist::Lognormal; p.cov = 2.0;
   mats.push_back({"skewed", generate(p)});
+  mats.push_back({"giant", giant_row_matrix()});
 
   std::vector<std::string> labels = {"serial"};
   for (const char* s : {"static:0", "static:64", "dynamic:16", "guided:0"}) labels.push_back(std::string("omp:") + s);
   for (const char* s : {"blk16:static:0", "blk32:dynamic:64", "blk7:guided:0"}) labels.push_back(s);
+  labels.push_back("merge");
   if (mkl_available()) labels.push_back("mkl");
 
   std::vector<double> busy(size_t(omp_get_num_procs()) + 8, 0.0);
@@ -69,7 +92,7 @@ static void test_all_variants() {
           CpuConfig c = parse_cpu_config(l);
           if (c.algo == Algo::Mkl && simd != 512) continue;
           c.simd = simd;
-          for (int threads : {1, 4}) {
+          for (int threads : {1, 4, 7}) {  // 7: merge-path segment boundaries at odd positions
             omp_set_num_threads(threads);
             if (c.algo == Algo::Mkl) {
               double pre = 0;

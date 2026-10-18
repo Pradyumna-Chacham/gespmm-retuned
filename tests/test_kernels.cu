@@ -11,6 +11,7 @@
 #include "csr.hpp"
 #include "generator.hpp"
 #include "gespmm.cuh"
+#include "merge_spmm.cuh"
 #include "legacy_kernels.cuh"
 #include "reference.hpp"
 #include "rng.hpp"
@@ -133,6 +134,12 @@ int main() {
     perm.build(d_rowptr, A.M, max_len);
     SplitPlan splan;
     splan.build(A.M, A.rowptr.data(), A.colind.data(), A.val.data(), Ns.back());
+    // merge path (D-159): segment sizes from one warp's worth of nonzeros to many rows per segment
+    const std::vector<int> merge_items = {32, 100, 256};
+    std::vector<MergePlan> mplans(merge_items.size());
+    for (size_t k = 0; k < merge_items.size(); ++k)
+      mplans[k].build(A.M, int(A.nnz), d_rowptr, merge_items[k], Ns.back());
+    CUDA_REQUIRE(cudaDeviceSynchronize());
     CHECK(splan.n_short() + splan.n_long() == A.M);
     CUDA_REQUIRE(cudaGetLastError());
     {  // the permutation must be a permutation, sorted by row length descending
@@ -267,6 +274,20 @@ int main() {
         cudaFree(d_dC);
         cudaFree(d_dB);
       }
+      for (size_t k = 0; k < mplans.size(); ++k)  // merge path: every instantiated config x segment size
+        for (int cf : {1, 2, 4})
+          for (int rpb : {4, 8})
+            for (int vec : {1, 2, 4}) {
+              KernelConfig mc{true, cf, rpb, vec, true, false};
+              mc.merge = merge_items[k];
+              if (!config_valid(mc, N)) continue;
+              CHECK(launch_gespmm(mc, A.M, N, d_rowptr, d_colind, d_val, d_B, d_C) == cudaErrorInvalidValue);
+              cudaGetLastError();
+              CUDA_REQUIRE(cudaMemset(d_C, 0xFF, size_t(A.M) * N * sizeof(float)));
+              mplans[k].launch(mc, N, d_rowptr, d_colind, d_val, d_B, d_C);
+              CUDA_REQUIRE(cudaGetLastError());
+              check_output(mc.name());
+            }
       if (legacy::legacy_fits(A.M, A.K, N)) {
         for (int m = 0; m < 5; ++m) {
           CUDA_REQUIRE(cudaMemset(d_C, 0xFF, size_t(A.M) * N * sizeof(float)));

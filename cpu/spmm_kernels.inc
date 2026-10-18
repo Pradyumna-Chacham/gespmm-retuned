@@ -14,7 +14,10 @@
 //             (K * NB * 4 bytes) stays in L2/L3: the counterpart of CRC's data reuse
 #include <omp.h>
 
+#include <vector>
+
 #include "csr.hpp"
+#include "merge_path.hpp"
 
 #ifdef GESPMM_NO_SIMD
 #define GESPMM_OMP_SIMD
@@ -68,12 +71,10 @@ static inline void row_tile(const int* __restrict col, const float* __restrict v
   for (int j = 0; j < T; ++j) c[j0 + j] = acc[0][j];
 }
 
-// One output row, columns [j0, j1): 64-wide tiles, then 32 / 16 / 8, then a scalar remainder.
-static inline void row_kernel(const Csr& A, int i, const float* __restrict B, float* __restrict c, int N, int j0,
-                              int j1) {
-  const int* __restrict col = A.colind.data();
-  const float* __restrict val = A.val.data();
-  const int lo = A.rowptr[i], hi = A.rowptr[i + 1];
+// The nonzeros [lo, hi) of one output row, columns [j0, j1): 64-wide tiles, then 32 / 16 / 8, then a
+// scalar remainder. Writes c[j0, j1) with "=" (an empty range writes zeros).
+static inline void range_kernel(const int* __restrict col, const float* __restrict val, int lo, int hi,
+                                const float* __restrict B, float* __restrict c, int N, int j0, int j1) {
   int j = j0;
   for (; j + 64 <= j1; j += 64) row_tile<64>(col, val, lo, hi, B, c, N, j);
   if (j + 32 <= j1) { row_tile<32>(col, val, lo, hi, B, c, N, j); j += 32; }
@@ -84,6 +85,12 @@ static inline void row_kernel(const Csr& A, int i, const float* __restrict B, fl
     for (int p = lo; p < hi; ++p) s += val[p] * B[size_t(col[p]) * N + j];
     c[j] = s;
   }
+}
+
+// One output row, columns [j0, j1).
+static inline void row_kernel(const Csr& A, int i, const float* __restrict B, float* __restrict c, int N, int j0,
+                              int j1) {
+  range_kernel(A.colind.data(), A.val.data(), A.rowptr[i], A.rowptr[i + 1], B, c, N, j0, j1);
 }
 
 // Single thread: the T1 baseline for speedup.
@@ -118,6 +125,44 @@ void blocked(const Csr& A, const float* B, float* C, int N, int NB, double* busy
 #pragma omp barrier
     }
     busy[omp_get_thread_num()] = t;
+  }
+}
+
+// Merge path (D-159): the work list of rows and nonzeros (include/merge_path.hpp) is cut into one
+// equal segment per thread, so a long row is shared by several threads instead of stalling one. Each
+// thread writes the rows that end in its segment and a carry for the row it leaves unfinished; the
+// carries are then added in segment order, so the result is the same on every run. The CPU twin of
+// the GPU's merge-path kernel; omp_rows with a dynamic schedule balances rows, this balances work.
+void omp_merge(const Csr& A, const float* B, float* C, int N, double* busy) {
+  const int S = omp_get_max_threads();
+  const int M = A.M, nnz = int(A.nnz);
+  const int* rowptr = A.rowptr.data();
+  std::vector<float> carry(size_t(S) * N);
+  std::vector<int> carry_row(size_t(S), -1);
+#pragma omp parallel num_threads(S)
+  {
+    const double t0 = omp_get_wtime();
+    const int s = omp_get_thread_num();
+    const merge::Coord c0 = merge::search(merge::segment_start(s, S, M, nnz), rowptr, M, nnz);
+    const merge::Coord c1 = merge::search(merge::segment_start(s + 1, S, M, nnz), rowptr, M, nnz);
+    for (int r = c0.row; r < c1.row; ++r)
+      range_kernel(A.colind.data(), A.val.data(), merge::owned_lo(r, c0, rowptr), rowptr[r + 1], B,
+                   C + size_t(r) * N, N, 0, N);
+    if (c1.row < M) {
+      const int lo = merge::carry_lo(c0, c1, rowptr);
+      if (lo < c1.nz) {
+        range_kernel(A.colind.data(), A.val.data(), lo, c1.nz, B, carry.data() + size_t(s) * N, N, 0, N);
+        carry_row[size_t(s)] = c1.row;
+      }
+    }
+    busy[s] = omp_get_wtime() - t0;
+  }
+  for (int s = 0; s < S; ++s) {  // fix-up, in segment order
+    if (carry_row[size_t(s)] < 0) continue;
+    float* __restrict c = C + size_t(carry_row[size_t(s)]) * N;
+    const float* __restrict p = carry.data() + size_t(s) * N;
+    GESPMM_OMP_SIMD
+    for (int j = 0; j < N; ++j) c[j] += p[j];
   }
 }
 
