@@ -28,16 +28,23 @@ __global__ void merge_partition(int S, int M, int nnz, const int* __restrict__ r
   coord[s] = make_int2(c.row, c.nz);
 }
 
-template <int CF, int RPB, int VEC, bool LDG>
+// SUB = lanes per segment (D-161): 32, or 16 / 8 so a warp works on 2 / 4 segments when N is small
+// and a full warp would leave lanes without columns (the merge-path twin of sub-warp rows, I-13). Each
+// group of SUB lanes runs its own segment: its own row counter, its own shuffles (masked to the group,
+// width SUB). With SUB = 32 this is exactly the one-segment-per-warp kernel.
+template <int CF, int RPB, int VEC, bool LDG, int SUB = 32>
 __global__ void __launch_bounds__(32 * RPB)
 merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __restrict__ colind,
            const float* __restrict__ val, const float* __restrict__ B, float* __restrict__ C,
            const int2* __restrict__ coord, float* __restrict__ carry, int* __restrict__ carry_row) {
+  static_assert(SUB == 32 || SUB == 16 || SUB == 8, "SUB must be 32, 16 or 8");
   using V = typename VecT<VEC>::type;
-  constexpr unsigned kAll = 0xffffffffu;
-  constexpr int kCols = 32 * CF * VEC;
-  const int lane = threadIdx.x, s = blockIdx.x * RPB + threadIdx.y;
-  if (s >= S) return;  // whole warps leave together
+  constexpr int kGroups = 32 / SUB;
+  constexpr int kCols = SUB * CF * VEC;
+  const int lane = threadIdx.x % SUB, grp = threadIdx.x / SUB;
+  const unsigned mask = unsigned(((1ull << SUB) - 1ull) << (grp * SUB));  // this segment's lanes
+  const int s = (blockIdx.x * RPB + threadIdx.y) * kGroups + grp;
+  if (s >= S) return;  // a group's lanes leave together; shuffles below only involve the group
   const int col0 = blockIdx.y * kCols + lane * VEC;
   const bool full = (blockIdx.y + 1) * kCols <= N;
   const int2 c0 = coord[s], c1 = coord[s + 1];
@@ -48,18 +55,18 @@ merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __res
   auto flush = [&](float* row) {  // row points at this lane's first column; resets the sums
 #pragma unroll
     for (int c = 0; c < CF; ++c)
-      if (full || col0 + 32 * VEC * c < N) store_vec(row + 32 * VEC * c, acc + c * VEC, static_cast<V*>(nullptr));
+      if (full || col0 + SUB * VEC * c < N) store_vec(row + SUB * VEC * c, acc + c * VEC, static_cast<V*>(nullptr));
 #pragma unroll
     for (int i = 0; i < CF * VEC; ++i) acc[i] = 0.0f;
   };
 
-  int r = c0.x;  // current row (uniform across the warp)
+  int r = c0.x;  // current row (uniform across the group)
   int row_end = r < M ? load<LDG>(rowptr + r + 1) : INT_MAX;
-  for (int base = c0.y; base < c1.y; base += 32) {
-    const int cnt = min(32, c1.y - base);
+  for (int base = c0.y; base < c1.y; base += SUB) {
+    const int cnt = min(SUB, c1.y - base);
     int my_col = 0;
     float my_val = 0.0f;
-    if (lane < cnt) {  // one coalesced load of up to 32 nonzeros
+    if (lane < cnt) {  // one coalesced load of up to SUB nonzeros
       my_col = load<LDG>(colind + base + lane);
       my_val = load<LDG>(val + base + lane);
     }
@@ -70,12 +77,12 @@ merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __res
         ++r;
         row_end = r < M ? load<LDG>(rowptr + r + 1) : INT_MAX;
       }
-      const int j = __shfl_sync(kAll, my_col, k);
-      const float a = __shfl_sync(kAll, my_val, k);
+      const int j = __shfl_sync(mask, my_col, k, SUB);
+      const float a = __shfl_sync(mask, my_val, k, SUB);
       const float* b = B + size_t(j) * N + col0;
 #pragma unroll
       for (int c = 0; c < CF; ++c)
-        if (full || col0 + 32 * VEC * c < N) fma_vec(acc + c * VEC, a, load<LDG>(reinterpret_cast<const V*>(b + 32 * VEC * c)));
+        if (full || col0 + SUB * VEC * c < N) fma_vec(acc + c * VEC, a, load<LDG>(reinterpret_cast<const V*>(b + SUB * VEC * c)));
     }
   }
   while (r < c1.x) {  // rows that end after the segment's last nonzero (and empty rows)
@@ -107,23 +114,34 @@ __global__ void merge_fixup(int S, int N, const int* __restrict__ carry_row, con
 using MergeFn = void (*)(int, int, int, const int*, const int*, const float*, const float*, float*, const int2*,
                          float*, int*);
 
-template <int CF, int RPB>
+template <int CF, int RPB, int SUB>
 MergeFn pick_merge_vec(int vec) {
   switch (vec) {
-    case 1: return &merge_spmm<CF, RPB, 1, true>;
-    case 2: return &merge_spmm<CF, RPB, 2, true>;
-    case 4: return &merge_spmm<CF, RPB, 4, true>;
+    case 1: return &merge_spmm<CF, RPB, 1, true, SUB>;
+    case 2: return &merge_spmm<CF, RPB, 2, true, SUB>;
+    case 4: return SUB == 32 ? &merge_spmm<CF, RPB, 4, true, 32> : nullptr;
     default: return nullptr;
   }
 }
 
-// Instantiated: CF 1 / 2 / 4, RPB (warps per block) 4 / 8, VEC 1 / 2 / 4, read-only loads.
-inline MergeFn pick_merge(int cf, int rpb, int vec) {
+template <int SUB>
+MergeFn pick_merge_sub(int cf, int rpb, int vec) {
   if (rpb != 4 && rpb != 8) return nullptr;
   switch (cf) {
-    case 1: return rpb == 4 ? pick_merge_vec<1, 4>(vec) : pick_merge_vec<1, 8>(vec);
-    case 2: return rpb == 4 ? pick_merge_vec<2, 4>(vec) : pick_merge_vec<2, 8>(vec);
-    case 4: return rpb == 4 ? pick_merge_vec<4, 4>(vec) : pick_merge_vec<4, 8>(vec);
+    case 1: return rpb == 4 ? pick_merge_vec<1, 4, SUB>(vec) : pick_merge_vec<1, 8, SUB>(vec);
+    case 2: return rpb == 4 ? pick_merge_vec<2, 4, SUB>(vec) : pick_merge_vec<2, 8, SUB>(vec);
+    case 4: return SUB == 32 ? (rpb == 4 ? pick_merge_vec<4, 4, 32>(vec) : pick_merge_vec<4, 8, 32>(vec)) : nullptr;
+    default: return nullptr;
+  }
+}
+
+// Instantiated: SUB 32 with CF 1 / 2 / 4 and VEC 1 / 2 / 4; SUB 16 / 8 with CF 1 / 2 and VEC 1 / 2;
+// RPB (warps per block) 4 / 8; read-only loads.
+inline MergeFn pick_merge(int cf, int rpb, int vec, int sub = 32) {
+  switch (sub) {
+    case 32: return pick_merge_sub<32>(cf, rpb, vec);
+    case 16: return pick_merge_sub<16>(cf, rpb, vec);
+    case 8: return pick_merge_sub<8>(cf, rpb, vec);
     default: return nullptr;
   }
 }
@@ -132,7 +150,7 @@ inline MergeFn pick_merge(int cf, int rpb, int vec) {
 
 // The SpMM kernel a merge config launches, for cudaFuncGetAttributes / occupancy queries (bench_gpu).
 inline const void* merge_kernel_ptr(const KernelConfig& c) {
-  return reinterpret_cast<const void*>(kernels::pick_merge(c.cf, c.rpb, c.vec));
+  return reinterpret_cast<const void*>(kernels::pick_merge(c.cf, c.rpb, c.vec, c.sub));
 }
 
 // Per-matrix state of the merge-path kernel: segment boundaries and the carry buffer.
@@ -177,9 +195,9 @@ class MergePlan {
   void launch(const KernelConfig& cfg, int N, const int* rowptr, const int* colind, const float* val, const float* B,
               float* C, cudaStream_t stream = 0) const {
     if (S_ == 0 || N == 0) return;
-    kernels::MergeFn fn = kernels::pick_merge(cfg.cf, cfg.rpb, cfg.vec);
-    const int cols = 32 * cfg.cf * cfg.vec;
-    fn<<<dim3((S_ + cfg.rpb - 1) / cfg.rpb, (N + cols - 1) / cols), dim3(32, cfg.rpb), 0, stream>>>(
+    kernels::MergeFn fn = kernels::pick_merge(cfg.cf, cfg.rpb, cfg.vec, cfg.sub);
+    const int cols = cfg.sub * cfg.cf * cfg.vec, per_block = cfg.rpb * (32 / cfg.sub);  // segments per block
+    fn<<<dim3((S_ + per_block - 1) / per_block, (N + cols - 1) / cols), dim3(32, cfg.rpb), 0, stream>>>(
         S_, M_, N, rowptr, colind, val, B, C, coord_, carry_, carry_row_);
     kernels::merge_fixup<<<dim3(S_, (N + 127) / 128), 128, 0, stream>>>(S_, N, carry_row_, carry_, C);
   }

@@ -700,8 +700,9 @@ struct Bench {
         launch = [=] { launch_gespmm(cfg, A.M, N, d_rowptr, d_colind, d_val, d_B, d_C, p, cur_stream); };
       }
       if (cfg.merge) {  // grid over segments, not rows
-        const int segs = merge_plan(cfg.merge)->segments(), cols = 32 * cfg.cf * cfg.vec;
-        r.grid_x = (segs + cfg.rpb - 1) / cfg.rpb; r.grid_y = (N + cols - 1) / cols; r.block_x = 32; r.block_y = cfg.rpb;
+        const int segs = merge_plan(cfg.merge)->segments(), cols = cfg.sub * cfg.cf * cfg.vec;
+        const int per_block = cfg.rpb * (32 / cfg.sub);
+        r.grid_x = (segs + per_block - 1) / per_block; r.grid_y = (N + cols - 1) / cols; r.block_x = 32; r.block_y = cfg.rpb;
         fill_resources(r, merge_kernel_ptr(cfg), 0);
       } else {
         const dim3 g = grid_of(cfg, A.M, N), b = block_of(cfg);
@@ -1099,8 +1100,7 @@ int main(int argc, char** argv) {
       std::vector<KernelConfig> bases;
       for (int k = 0; k < int(crc_times.size()) && int(bases.size()) < o.merge_top; ++k) {
         KernelConfig c = crc_times[size_t(k)].second;
-        c.swizzle = false; c.split = false; c.tile = 32; c.ldg = true;
-        if (c.sub != 32) continue;
+        c.swizzle = false; c.split = false; c.tile = 32; c.ldg = true;  // sub-warp winners keep their lanes (D-161)
         if (c.rpb != 4 && c.rpb != 8) c.rpb = c.rpb < 4 ? 4 : 8;
         bases.push_back(c);
       }
@@ -1108,6 +1108,14 @@ int main(int argc, char** argv) {
       for (int vec : {4, 2})
         if (N % vec == 0 && 32 * vec <= N) { fixed.vec = vec; break; }
       bases.push_back(fixed);
+      if (N <= 32) {  // narrow features: 16 / 8 lanes per segment, CF 1, VEC filling N
+        for (int sub : {16, 8}) {
+          KernelConfig f{true, 1, 4, 1, true, false};
+          f.sub = sub;
+          if (N % 2 == 0 && sub * 2 <= N) f.vec = 2;
+          bases.push_back(f);
+        }
+      }
       for (KernelConfig c : bases)
         for (int items : o.merge_items) {
           c.merge = items;
