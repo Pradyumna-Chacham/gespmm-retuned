@@ -44,6 +44,8 @@
 //   naive_cfX_rpbY                         our Algorithm 1
 //   crc_cfX_rpbY[_vV][_ldgL][_swS][_spP]   our Algorithms 2+3 (defaults v1, ldg1, sw0, sp0; sp1 = long rows
 //                                          split across warps, SplitPlan in gespmm.cuh)
+//   crc_cfX_rpbY_vV_ldg1_sw0_mpI           merge path (D-159): I rows + nonzeros per warp segment, deterministic
+//                                          carry fix-up (MergePlan in merge_spmm.cuh; CF 1/2/4, RPB 4/8, VEC 1/2/4)
 //   cusparse | cusparse_default | cusparse_csr_alg{1,2,3}
 //   selector                               the learned selector's choice for this matrix and N
 //                                          (include/selector_generated.hpp); row variant = "selector"
@@ -81,6 +83,7 @@
 #include "cusparse_spmm.cuh"
 #include "features.hpp"
 #include "gespmm.cuh"
+#include "merge_spmm.cuh"
 #include "legacy_kernels.cuh"
 #include "reference.hpp"
 #include "rng.hpp"
@@ -104,7 +107,8 @@ namespace {
 struct Options {
   std::string matrix, out, variants = "legacy,paper,cusparse", device_name, exp = "adhoc";
   std::vector<int> Ns = {128, 256, 512};
-  int device = 0, warmup = 10, trials = 5, swizzle_top = -1, split_top = -1, tile64_top = -1;
+  int device = 0, warmup = 10, trials = 5, swizzle_top = -1, split_top = -1, tile64_top = -1, merge_top = -1;
+  std::vector<int> merge_items = {64, 256, 1024};  // --merge-items: segment sizes the merge follow-up tries
   double target_ms = 50;
   bool autotune = false, ldg_ablation = false, skip_existing = false, profile = false;
   bool cold = false, graph = false, device_set = false;
@@ -158,6 +162,7 @@ bool parse_crc(const std::string& t, KernelConfig& c) {
     else if (std::sscanf(rest.c_str(), "_sp%d%n", &v, &m) == 1) c.split = v != 0;
     else if (std::sscanf(rest.c_str(), "_sub%d%n", &v, &m) == 1) c.sub = v;
     else if (std::sscanf(rest.c_str(), "_t%d%n", &v, &m) == 1) c.tile = v;
+    else if (std::sscanf(rest.c_str(), "_mp%d%n", &v, &m) == 1) c.merge = v;
     else return false;
     rest = rest.substr(size_t(m));
   }
@@ -245,6 +250,11 @@ Options parse_args(int argc, char** argv) {
     else if (k == "--swizzle-top") o.swizzle_top = std::atoi(val().c_str());
     else if (k == "--split-top") o.split_top = std::atoi(val().c_str());
     else if (k == "--tile64-top") o.tile64_top = std::atoi(val().c_str());
+    else if (k == "--merge-top") o.merge_top = std::atoi(val().c_str());
+    else if (k == "--merge-items") {
+      o.merge_items.clear();
+      for (const auto& s : split(val())) o.merge_items.push_back(std::atoi(s.c_str()));
+    }
     else if (k == "--ldg-ablation") o.ldg_ablation = true;
     else if (k == "--exp") o.exp = val();
     else if (k == "--skip-existing") o.skip_existing = true;
@@ -283,6 +293,7 @@ Options parse_args(int argc, char** argv) {
   if (o.swizzle_top < 0) o.swizzle_top = o.autotune ? 3 : 0;
   if (o.split_top < 0) o.split_top = o.autotune ? 3 : 0;
   if (o.tile64_top < 0) o.tile64_top = o.autotune ? 3 : 0;
+  if (o.merge_top < 0) o.merge_top = o.autotune ? 3 : 0;
   if (o.f16 && o.op_max) throw std::runtime_error("--precision f16 and --op max can't be combined (no fp16 max kernels)");
   return o;
 }
@@ -521,6 +532,21 @@ struct Bench {
   float perm_ms = 0;
   SplitPlan splan;  // long-row split (I-20), built once per matrix
   float split_ms = 0;
+  // merge path (D-159): one plan per segment size, built on first use; its partition time is the
+  // preprocessing cost reported for every merge row of that size
+  std::map<int, std::unique_ptr<MergePlan>> mplans;
+  std::map<int, float> merge_ms;
+  int max_n = 0;
+  MergePlan* merge_plan(int items) {
+    auto& p = mplans[items];
+    if (!p) {
+      p.reset(new MergePlan);
+      merge_ms[items] = p->build(A.M, int(A.nnz), d_rowptr, items, max_n);
+      std::fprintf(stderr, "merge plan: %d items per segment, %d segments, %.3f ms\n", items, p->segments(),
+                   merge_ms[items]);
+    }
+    return p.get();
+  }
   CsvWriter* csv = nullptr;
   int wrong = 0;
   Telemetry tel;
@@ -621,7 +647,7 @@ struct Bench {
       r.rpb = legacy::kPaperTileRow;
       r.vec = 1; r.ldg = 0; r.swizzle = 0;
     } else if (v.kind == Kind::Ours) {
-      r.kernel = v.cfg.crc ? "crc" : "naive";
+      r.kernel = v.cfg.merge ? "merge" : v.cfg.crc ? "crc" : "naive";
       r.cf = v.cfg.cf; r.rpb = v.cfg.rpb; r.vec = v.cfg.vec;
       r.ldg = v.cfg.ldg; r.swizzle = v.cfg.swizzle;
     }
@@ -662,6 +688,10 @@ struct Bench {
       if (cfg.half) {
         __half *hB = d_Bh, *hC2 = d_Ch;
         launch = [=] { launch_gespmm_h(cfg, A.M, N, d_rowptr, d_colind, d_val, hB, hC2, p, cur_stream); };
+      } else if (cfg.merge) {  // partition (once per size, preprocessing), SpMM, carry fix-up
+        MergePlan* mp = merge_plan(cfg.merge);
+        r.preprocess_ms = merge_ms[cfg.merge];
+        launch = [=] { mp->launch(cfg, N, d_rowptr, d_colind, d_val, d_B, d_C, cur_stream); };
       } else if (cfg.split) {  // three kernels: short rows, chunks, reduction (its own row order: no RowPerm)
         r.preprocess_ms = split_ms;
         const SplitPlan* sp = &splan;
@@ -669,9 +699,15 @@ struct Bench {
       } else {
         launch = [=] { launch_gespmm(cfg, A.M, N, d_rowptr, d_colind, d_val, d_B, d_C, p, cur_stream); };
       }
-      const dim3 g = grid_of(cfg, A.M, N), b = block_of(cfg);
-      r.grid_x = int(g.x); r.grid_y = int(g.y); r.block_x = int(b.x); r.block_y = int(b.y);
-      fill_resources(r, kernel_ptr(cfg), 0);
+      if (cfg.merge) {  // grid over segments, not rows
+        const int segs = merge_plan(cfg.merge)->segments(), cols = 32 * cfg.cf * cfg.vec;
+        r.grid_x = (segs + cfg.rpb - 1) / cfg.rpb; r.grid_y = (N + cols - 1) / cols; r.block_x = 32; r.block_y = cfg.rpb;
+        fill_resources(r, merge_kernel_ptr(cfg), 0);
+      } else {
+        const dim3 g = grid_of(cfg, A.M, N), b = block_of(cfg);
+        r.grid_x = int(g.x); r.grid_y = int(g.y); r.block_x = int(b.x); r.block_y = int(b.y);
+        fill_resources(r, kernel_ptr(cfg), 0);
+      }
     } else {
       csp.reset(new CusparseSpmm(handle));
       float pre_ms = 0;
@@ -739,7 +775,7 @@ struct Bench {
     }
 
     if (!o.trace.empty()) {  // per-warp timelines (I-10); no timing rows
-      if (v.kind == Kind::Ours && v.cfg.crc && !v.cfg.split && v.cfg.sub == 32) {
+      if (v.kind == Kind::Ours && v.cfg.crc && !v.cfg.split && !v.cfg.merge && v.cfg.sub == 32) {
         for (int sw = 0; sw < 2; ++sw) write_trace(v, N, d_B, d_C, sw);
         r.timing_mode = "trace";
         csv->write(r);
@@ -925,6 +961,7 @@ int main(int argc, char** argv) {
   b.perm_ms = b.perm.build(b.d_rowptr, A.M, b.feat.max_deg);  // swizzle preprocessing, once per matrix
   b.split_ms = b.splan.build(A.M, A.rowptr.data(), A.colind.data(), A.val.data(),
                              *std::max_element(o.Ns.begin(), o.Ns.end()));  // long-row split plan (I-20)
+  b.max_n = *std::max_element(o.Ns.begin(), o.Ns.end());  // sizes the merge plans' carry buffers
   if (b.splan.n_long())
     std::fprintf(stderr, "split plan: %d long rows (> %d nnz) in %d chunks, %.2f ms\n", b.splan.n_long(), kSplitChunk,
                  b.splan.n_chunks(), b.split_ms);
@@ -1054,6 +1091,28 @@ int main(int argc, char** argv) {
       if (c.sub != 32 || !config_valid(c, N)) continue;
       ++tried;
       if (seen.insert(c.name()).second) b.run(ours(c), N, d_B, d_C, B, cr, hC.get());
+    }
+    // Follow-up 1d: merge path (D-159). The fastest configs as merge configs at each segment size, plus one
+    // fixed merge config per N, so every matrix gets merge rows even when its winners can't be merge configs
+    // (sub-warp winners at small N, CF 8, RPB not 4/8).
+    if (!o.f16 && !o.op_max && o.merge_top > 0) {
+      std::vector<KernelConfig> bases;
+      for (int k = 0; k < int(crc_times.size()) && int(bases.size()) < o.merge_top; ++k) {
+        KernelConfig c = crc_times[size_t(k)].second;
+        c.swizzle = false; c.split = false; c.tile = 32; c.ldg = true;
+        if (c.sub != 32) continue;
+        if (c.rpb != 4 && c.rpb != 8) c.rpb = c.rpb < 4 ? 4 : 8;
+        bases.push_back(c);
+      }
+      KernelConfig fixed{true, 1, 8, 1, true, false};
+      for (int vec : {4, 2})
+        if (N % vec == 0 && 32 * vec <= N) { fixed.vec = vec; break; }
+      bases.push_back(fixed);
+      for (KernelConfig c : bases)
+        for (int items : o.merge_items) {
+          c.merge = items;
+          if (config_valid(c, N) && seen.insert(c.name()).second) b.run(ours(c), N, d_B, d_C, B, cr, hC.get());
+        }
     }
     // Follow-up 2: the fastest config with the other LDG setting.
     if (o.ldg_ablation && !o.f16 && !o.op_max && !crc_times.empty()) {

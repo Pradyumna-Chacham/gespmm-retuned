@@ -130,6 +130,11 @@ inline MergeFn pick_merge(int cf, int rpb, int vec) {
 
 }  // namespace kernels
 
+// The SpMM kernel a merge config launches, for cudaFuncGetAttributes / occupancy queries (bench_gpu).
+inline const void* merge_kernel_ptr(const KernelConfig& c) {
+  return reinterpret_cast<const void*>(kernels::pick_merge(c.cf, c.rpb, c.vec));
+}
+
 // Per-matrix state of the merge-path kernel: segment boundaries and the carry buffer.
 class MergePlan {
  public:

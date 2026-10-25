@@ -48,11 +48,13 @@ def pooled(df: pd.DataFrame, backend: str, timing_mode: str | None = None) -> pd
     agg["split"] = agg["variant"].astype(str).str.contains("_sp1", regex=False).astype(int)  # long-row split (I-20)
     agg["sub"] = agg["variant"].astype(str).str.extract(r"_sub(\d+)")[0].fillna(32).astype(int)  # sub-warp (I-13)
     agg["tile"] = agg["variant"].astype(str).str.extract(r"_t(\d+)$")[0].fillna(32).astype(int)  # column tile (I-17)
+    agg["merge"] = agg["variant"].astype(str).str.extract(r"_mp(\d+)$")[0].fillna(0).astype(int)  # merge path (D-159)
     return agg
 
 
 OPTIONAL_GPU_COLS = ("t_cusparse_best", "t_tuned", "t_tuned_nosw", "t_tuned_sw", "swizzle_preprocess_ms", "t_tuned_sp",
-                     "split_preprocess_ms", "t_tuned_sub", "t_tuned_fullwarp", "t_tuned_t64", "t_best_vec1")
+                     "split_preprocess_ms", "t_tuned_sub", "t_tuned_fullwarp", "t_tuned_t64", "t_best_vec1",
+                     "t_tuned_merge", "t_tuned_rowsplit", "merge_preprocess_ms")
 
 
 def gpu_table(df: pd.DataFrame) -> pd.DataFrame:
@@ -83,7 +85,7 @@ def gpu_table(df: pd.DataFrame) -> pd.DataFrame:
             if len(sw_):  # sub-warp mapping vs the best full-warp config (N <= 32)
                 r["t_tuned_sub"] = sw_["t"].min()
                 r["t_tuned_fullwarp"] = full["t"].min() if len(full) else np.nan
-            plain = (ours["split"] != 1) & (ours["sub"] == 32) & (ours["tile"] == 32)
+            plain = (ours["split"] != 1) & (ours["sub"] == 32) & (ours["tile"] == 32) & (ours["merge"] == 0)
             ns = ours[(ours["swizzle"] != 1) & plain]
             if len(ns):
                 r["t_tuned_nosw"] = ns["t"].min()
@@ -91,6 +93,12 @@ def gpu_table(df: pd.DataFrame) -> pd.DataFrame:
             if len(sp):  # long-row split vs the best plain config
                 r["t_tuned_sp"] = sp["t"].min()
                 r["split_preprocess_ms"] = sp["preprocess_ms"].median()
+            mp = ours[ours["merge"] > 0]
+            if len(mp):  # merge path (D-159) vs the best row-split config of any kind
+                r["t_tuned_merge"] = mp["t"].min()
+                r["merge_preprocess_ms"] = mp["preprocess_ms"].median()
+                rs = ours[ours["merge"] == 0]
+                r["t_tuned_rowsplit"] = rs["t"].min() if len(rs) else np.nan
             t64 = ours[ours["tile"] == 64]
             if len(t64):  # 64-wide column tile vs the best 32-wide config
                 r["t_tuned_t64"] = t64["t"].min()
@@ -128,6 +136,7 @@ def gpu_table(df: pd.DataFrame) -> pd.DataFrame:
     out["sp_split"] = sp("t_tuned_sp", "t_tuned_nosw")
     out["sp_subwarp"] = sp("t_tuned_sub", "t_tuned_fullwarp")
     out["sp_tile64"] = sp("t_tuned_t64", "t_tuned_nosw")
+    out["sp_merge"] = sp("t_tuned_merge", "t_tuned_rowsplit")
     return out
 
 
