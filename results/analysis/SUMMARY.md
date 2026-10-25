@@ -1,6 +1,6 @@
 # Analysis summary
 
-Generated 2026-10-18 10:43 by `scripts/analysis/analyze.py`.
+Generated 2026-10-24 21:40 by `scripts/analysis/analyze.py`.
 
 ## Data coverage
 
@@ -77,7 +77,7 @@ Wrong results: **0**
 - **F26 · Small N: packing 2–4 rows into a warp (sub-warp mapping).** N = 16: best-of-both vs full-warp only 1.34× geomean (sub-warp wins on 69% of 106 matrices, max 2.71×); vs best cuSPARSE 0.89× → 1.19×; N = 32: best-of-both vs full-warp only 1.08× geomean (sub-warp wins on 46% of 106 matrices, max 1.49×); vs best cuSPARSE 1.04× → 1.12×. Short rows leave most of a 32-lane warp idle at small N; 16 or 8 lanes per row fill it. [F26_subwarp.png](figures/F26_subwarp.png)
 ## Cross-generation
 
-- **F21 · Across five GPU generations: do the paper's claims hold? (N = 512).** Geomean speedup over the best cuSPARSE algorithm on the 19 matrices every GPU ran — P4000: authors' CF 2 1.20×, tuned 1.31×; A4000: authors' CF 2 1.11×, tuned 1.22×; 4060 Ti: authors' CF 2 1.27×, tuned 1.59×; 5060 Ti: authors' CF 2 0.97×, tuned 1.49×. The paper reported 1.37–1.43× for its CF 2 kernel on Pascal/Turing (against the older csrmm2). [F21_cross_generation.png](figures/F21_cross_generation.png) [T7_cross_generation.csv](tables/T7_cross_generation.csv)
+- **F21 · Across five GPU generations: do the paper's claims hold? (N = 512).** Geomean speedup over the best cuSPARSE algorithm on the 18 matrices every GPU ran — P4000: authors' CF 2 1.18×, tuned 1.29×; 2080 SUPER: authors' CF 2 1.10×, tuned 1.24×; A4000: authors' CF 2 1.09×, tuned 1.21×; 4060 Ti: authors' CF 2 1.26×, tuned 1.60×; 5060 Ti: authors' CF 2 0.95×, tuned 1.49×. The paper reported 1.37–1.43× for its CF 2 kernel on Pascal/Turing (against the older csrmm2). [F21_cross_generation.png](figures/F21_cross_generation.png) [T7_cross_generation.csv](tables/T7_cross_generation.csv)
 ## Locality
 
 - **F25 · H5: does vertex order matter on a big-L2 GPU?** 15 graphs, geomean speedup over the original numbering at N = 512 — random: ours 0.88×, cuSPARSE 0.90×; degree: ours 0.94×, cuSPARSE 0.98×; rcm: ours 1.00×, cuSPARSE 1.01×. Speedup vs change in 32-row B reuse: Spearman ρ = 0.53 (n = 45). [F25_locality.png](figures/F25_locality.png)
