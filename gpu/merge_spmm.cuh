@@ -64,8 +64,13 @@ merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __res
     for (int i = 0; i < CF * VEC; ++i) acc[i] = 0.0f;
   };
 
-  int r = c0.x;  // current row (uniform across the group)
-  int row_end = r < M ? load<LDG>(rowptr + r + 1) : INT_MAX;
+  int r = c0.x;   // current row (uniform across the group)
+  int rb = c0.x;  // first row of the row-end window (uniform across the group)
+  // Row ends come from registers: lane i holds rowptr[rb + i + 1], refilled once per SUB rows.
+  auto fill = [&] { return rb + lane < c1.x ? load<LDG>(rowptr + rb + lane + 1) : INT_MAX; };
+  int my_end = fill();
+  auto end_of = [&](int row) { return __shfl_sync(mask, my_end, row - rb, SUB); };
+  int row_end = r < c1.x ? end_of(r) : INT_MAX;  // only rows < c1.x flush in the loop
   for (int base = c0.y; base < c1.y; base += SUB) {
     const int cnt = min(SUB, c1.y - base);
     int my_col = 0;
@@ -79,7 +84,11 @@ merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __res
       while (r < c1.x && row_end <= p) {  // rows that end before nonzero p, empty rows included
         flush(C + size_t(r) * N + col0);
         ++r;
-        row_end = r < M ? load<LDG>(rowptr + r + 1) : INT_MAX;
+        if (r - rb == SUB) {  // window used up: all lanes of the group reload
+          rb = r;
+          my_end = fill();
+        }
+        row_end = r < c1.x ? end_of(r) : INT_MAX;
       }
       const int j = __shfl_sync(mask, my_col, k, SUB);
       const float a = __shfl_sync(mask, my_val, k, SUB);
