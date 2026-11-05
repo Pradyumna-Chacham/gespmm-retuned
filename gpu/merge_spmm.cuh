@@ -41,8 +41,12 @@ merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __res
   using V = typename VecT<VEC>::type;
   constexpr int kGroups = 32 / SUB;
   constexpr int kCols = SUB * CF * VEC;
-  const int lane = threadIdx.x % SUB, grp = threadIdx.x / SUB;
-  const unsigned mask = unsigned(((1ull << SUB) - 1ull) << (grp * SUB));  // this segment's lanes
+  // SUB = 32 spelled out as constants: the compiler can't know blockDim.x == 32, so threadIdx.x / 32
+  // and the mask would stay runtime values (register-mask shuffles, extra index math), which cost the
+  // full-warp kernel 2-8% in job 322654 (D-161).
+  const int lane = SUB == 32 ? int(threadIdx.x) : int(threadIdx.x % SUB);
+  const int grp = SUB == 32 ? 0 : int(threadIdx.x / SUB);
+  const unsigned mask = SUB == 32 ? 0xffffffffu : unsigned(((1ull << SUB) - 1ull) << (grp * SUB));  // this segment's lanes
   const int s = (blockIdx.x * RPB + threadIdx.y) * kGroups + grp;
   if (s >= S) return;  // a group's lanes leave together; shuffles below only involve the group
   const int col0 = blockIdx.y * kCols + lane * VEC;
