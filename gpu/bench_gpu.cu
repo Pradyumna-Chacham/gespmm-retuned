@@ -19,6 +19,9 @@
 //                          logged. GPU merge rows put the effective items per segment in the CSV `chunk` column
 //   --merge-grid           with --autotune-style runs: follow-up 1e, every valid merge config (SUB x CF x VEC x RPB,
 //                          no idle columns) at every merge items size (default off; merge-only extra runs)
+//   --merge-atomic         follow-up 1d also runs the atomic twin (`_mpa<items>`, kernel "merge_atomic") of every shortlist
+//                          config: atomicAdd instead of the carry fix-up, non-deterministic, zeroing of the carried rows
+//                          timed in the call. A comparison only: the cost of determinism (default off)
 //   --ldg-ablation         re-run the fastest crc config of each N with the other LDG setting
 //   --exp ID               experiment id recorded in every row (default adhoc)
 //   --skip-existing        exit at once if <out>.done exists (resume after a failed array)
@@ -55,6 +58,7 @@
 //   crc_cfX_rpbY_vV_ldg1_sw0_mpI           merge path (D-159): I rows + nonzeros per warp segment, deterministic
 //                                          carry fix-up (MergePlan in merge_spmm.cuh; SUB 32: CF 1/2/4/8, VEC 1/2/4, not CF 8 + VEC 4;
 //                                          SUB 16/8: CF 1/2, VEC 1/2; RPB 1/2/4/8/16)
+//   crc_cfX_rpbY_vV_ldg1_sw0_mpaI          the atomic twin of _mpI (CF 1/2, RPB 2/4, VEC 1/2/4 at SUB 32, VEC 1/2 at SUB 16/8)
 //   cusparse | cusparse_default | cusparse_csr_alg{1,2,3}
 //   selector                               the learned selector's choice for this matrix and N
 //                                          (include/selector_generated.hpp); row variant = "selector"
@@ -118,6 +122,7 @@ struct Options {
   std::vector<int> Ns = {128, 256, 512};
   int device = 0, warmup = 10, trials = 5, swizzle_top = -1, split_top = -1, tile64_top = -1, merge_top = -1;
   int merge_carry_mb = 512;  // --merge-carry-mb
+  bool merge_atomic = false;  // --merge-atomic: follow-up 1d also runs each config's atomic twin
   bool merge_grid = false;  // --merge-grid: follow-up 1e, the full merge CF/VEC/RPB grid
   std::vector<int> merge_items;  // --merge-items: overrides the per-follow-up defaults (1d {64,256}, 1e {64,256,1024}) when non-empty
   double target_ms = 50;
@@ -173,6 +178,7 @@ bool parse_crc(const std::string& t, KernelConfig& c) {
     else if (std::sscanf(rest.c_str(), "_sp%d%n", &v, &m) == 1) c.split = v != 0;
     else if (std::sscanf(rest.c_str(), "_sub%d%n", &v, &m) == 1) c.sub = v;
     else if (std::sscanf(rest.c_str(), "_t%d%n", &v, &m) == 1) c.tile = v;
+    else if (std::sscanf(rest.c_str(), "_mpa%d%n", &v, &m) == 1) { c.merge = v; c.matomic = true; }
     else if (std::sscanf(rest.c_str(), "_mp%d%n", &v, &m) == 1) c.merge = v;
     else return false;
     rest = rest.substr(size_t(m));
@@ -271,6 +277,7 @@ Options parse_args(int argc, char** argv) {
     else if (k == "--merge-top") o.merge_top = std::atoi(val().c_str());
     else if (k == "--merge-carry-mb") o.merge_carry_mb = std::atoi(val().c_str());
     else if (k == "--merge-grid") o.merge_grid = true;
+    else if (k == "--merge-atomic") o.merge_atomic = true;
     else if (k == "--merge-items") {
       o.merge_items.clear();
       for (const auto& s : split(val())) o.merge_items.push_back(std::atoi(s.c_str()));
@@ -671,7 +678,7 @@ struct Bench {
       r.rpb = legacy::kPaperTileRow;
       r.vec = 1; r.ldg = 0; r.swizzle = 0;
     } else if (v.kind == Kind::Ours) {
-      r.kernel = v.cfg.merge ? "merge" : v.cfg.crc ? "crc" : "naive";
+      r.kernel = v.cfg.merge ? (v.cfg.matomic ? "merge_atomic" : "merge") : v.cfg.crc ? "crc" : "naive";
       r.cf = v.cfg.cf; r.rpb = v.cfg.rpb; r.vec = v.cfg.vec;
       r.ldg = v.cfg.ldg; r.swizzle = v.cfg.swizzle;
     }
@@ -1133,6 +1140,10 @@ int main(int argc, char** argv) {
                 c.sub = sub;
                 c.merge = items;
                 if (config_valid(c, N) && seen.insert(c.name()).second) b.run(ours(c), N, d_B, d_C, B, cr, hC.get());
+                if (o.merge_atomic) {
+                  c.matomic = true;
+                  if (config_valid(c, N) && seen.insert(c.name()).second) b.run(ours(c), N, d_B, d_C, B, cr, hC.get());
+                }
               }
     }
     // Follow-up 1e: the full merge grid (--merge-grid), every valid config with no idle columns.

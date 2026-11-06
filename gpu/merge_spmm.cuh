@@ -46,7 +46,7 @@ __global__ void merge_meta(int S, int M, int nnz, const int* __restrict__ rowptr
 // and a full warp would leave lanes without columns (the merge-path twin of sub-warp rows, I-13). Each
 // group of SUB lanes runs its own segment: its own row counter, its own shuffles (masked to the group,
 // width SUB). With SUB = 32 this is exactly the one-segment-per-warp kernel.
-template <int CF, int RPB, int VEC, bool LDG, int SUB = 32>
+template <int CF, int RPB, int VEC, bool LDG, int SUB = 32, bool ATOMIC = false>
 __global__ void __launch_bounds__(32 * RPB)
 merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __restrict__ colind,
            const float* __restrict__ val, const float* __restrict__ B, float* __restrict__ C,
@@ -79,6 +79,26 @@ merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __res
 #pragma unroll
     for (int i = 0; i < CF * VEC; ++i) acc[i] = 0.0f;
   };
+  // ATOMIC ablation: add the sums into row (scalar atomicAdd, same guards as flush); resets them.
+  auto flush_atomic = [&](float* row) {
+#pragma unroll
+    for (int c = 0; c < CF; ++c)
+      if (full || col0 + SUB * VEC * c < N)
+#pragma unroll
+        for (int v = 0; v < VEC; ++v) atomicAdd(row + SUB * VEC * c + v, acc[c * VEC + v]);
+#pragma unroll
+    for (int i = 0; i < CF * VEC; ++i) acc[i] = 0.0f;
+  };
+  // A row that ends in this segment. ATOMIC: the head row (started in an earlier segment) is added.
+  auto flush_row = [&](int row) {
+    if constexpr (ATOMIC) {
+      if (row == c0.x && m.w >= 0) {
+        flush_atomic(C + size_t(row) * N + col0);
+        return;
+      }
+    }
+    flush(C + size_t(row) * N + col0);
+  };
 
   int r = c0.x;  // current row (uniform across the group)
   int row_end = r < M ? load<LDG>(rowptr + r + 1) : INT_MAX;
@@ -93,7 +113,7 @@ merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __res
     for (int k = 0; k < cnt; ++k) {
       const int p = base + k;
       while (r < c1.x && row_end <= p) {  // rows that end before nonzero p, empty rows included
-        flush(C + size_t(r) * N + col0);
+        flush_row(r);
         ++r;
         row_end = r < M ? load<LDG>(rowptr + r + 1) : INT_MAX;
       }
@@ -106,8 +126,12 @@ merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __res
     }
   }
   while (r < c1.x) {  // rows that end after the segment's last nonzero (and empty rows)
-    flush(C + size_t(r) * N + col0);
+    flush_row(r);
     ++r;
+  }
+  if constexpr (ATOMIC) {
+    if (m.x >= 0) flush_atomic(C + size_t(m.x) * N + col0);  // the unfinished last row: added, no carry
+    return;  // no arrive calls
   }
   if (m.x >= 0) flush(carry + size_t(s) * N + col0);  // the unfinished last row (tail run)
 
@@ -139,6 +163,17 @@ merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __res
   };
   if (m.w >= 0) arrive(m.w, s, c0.x);  // head: s owns its first row, which started in segment m.w
   if (m.x >= 0) arrive(m.y, m.z, m.x);  // tail
+}
+
+// ATOMIC ablation: zero each carried row once (by the first segment of its tail run) before the atomic
+// kernel. One warp per segment; most segments return after one meta load.
+__global__ void merge_zero_carried(int S, int N, const int4* __restrict__ meta, float* __restrict__ C) {
+  const int s = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  if (s >= S) return;
+  const int4 m = meta[s];
+  if (m.x < 0 || m.y != s) return;
+  float* row = C + size_t(m.x) * N;
+  for (int col = threadIdx.x % 32; col < N; col += 32) row[col] = 0.0f;
 }
 
 using MergeFn = void (*)(int, int, int, const int*, const int*, const float*, const float*, float*, const int2*,
@@ -191,11 +226,53 @@ inline MergeFn pick_merge(int cf, int rpb, int vec, int sub = 32) {
   }
 }
 
+// ATOMIC kernels (non-deterministic ablation): CF 1 / 2 x RPB 2 / 4 x VEC 1 / 2 / 4 at SUB 32, VEC 1 / 2 at
+// SUB 16 / 8 (28 kernels); nullptr elsewhere.
+template <int CF, int RPB, int SUB>
+MergeFn pick_merge_atomic_vec(int vec) {
+  switch (vec) {
+    case 1: return &merge_spmm<CF, RPB, 1, true, SUB, true>;
+    case 2: return &merge_spmm<CF, RPB, 2, true, SUB, true>;
+    case 4:
+      if constexpr (SUB == 32) return &merge_spmm<CF, RPB, 4, true, 32, true>;
+      else return nullptr;
+    default: return nullptr;
+  }
+}
+
+template <int CF, int SUB>
+MergeFn pick_merge_atomic_rpb(int rpb, int vec) {
+  switch (rpb) {
+    case 2: return pick_merge_atomic_vec<CF, 2, SUB>(vec);
+    case 4: return pick_merge_atomic_vec<CF, 4, SUB>(vec);
+    default: return nullptr;
+  }
+}
+
+template <int SUB>
+MergeFn pick_merge_atomic_sub(int cf, int rpb, int vec) {
+  switch (cf) {
+    case 1: return pick_merge_atomic_rpb<1, SUB>(rpb, vec);
+    case 2: return pick_merge_atomic_rpb<2, SUB>(rpb, vec);
+    default: return nullptr;
+  }
+}
+
+inline MergeFn pick_merge_atomic(int cf, int rpb, int vec, int sub = 32) {
+  switch (sub) {
+    case 32: return pick_merge_atomic_sub<32>(cf, rpb, vec);
+    case 16: return pick_merge_atomic_sub<16>(cf, rpb, vec);
+    case 8: return pick_merge_atomic_sub<8>(cf, rpb, vec);
+    default: return nullptr;
+  }
+}
+
 }  // namespace kernels
 
 // The SpMM kernel a merge config launches, for cudaFuncGetAttributes / occupancy queries (bench_gpu).
 inline const void* merge_kernel_ptr(const KernelConfig& c) {
-  return reinterpret_cast<const void*>(kernels::pick_merge(c.cf, c.rpb, c.vec, c.sub));
+  return reinterpret_cast<const void*>(c.matomic ? kernels::pick_merge_atomic(c.cf, c.rpb, c.vec, c.sub)
+                                                 : kernels::pick_merge(c.cf, c.rpb, c.vec, c.sub));
 }
 
 // Default cap on one plan's device memory (carry + counters + metadata + coordinates).
@@ -256,7 +333,10 @@ class MergePlan {
   void launch(const KernelConfig& cfg, int N, const int* rowptr, const int* colind, const float* val, const float* B,
               float* C, cudaStream_t stream = 0) const {
     if (S_ == 0 || N == 0) return;
-    kernels::MergeFn fn = kernels::pick_merge(cfg.cf, cfg.rpb, cfg.vec, cfg.sub);
+    kernels::MergeFn fn = cfg.matomic ? kernels::pick_merge_atomic(cfg.cf, cfg.rpb, cfg.vec, cfg.sub)
+                                      : kernels::pick_merge(cfg.cf, cfg.rpb, cfg.vec, cfg.sub);
+    if (cfg.matomic)  // zero only the carried rows, then add into C (non-deterministic ablation)
+      kernels::merge_zero_carried<<<(S_ + 7) / 8, 256, 0, stream>>>(S_, N, meta_, C);
     const int cols = cfg.sub * cfg.cf * cfg.vec, per_block = cfg.rpb * (32 / cfg.sub);  // segments per block
     fn<<<dim3((S_ + per_block - 1) / per_block, (N + cols - 1) / cols), dim3(32, cfg.rpb), 0, stream>>>(
         S_, M_, N, rowptr, colind, val, B, C, coord_, carry_, meta_, counters_);

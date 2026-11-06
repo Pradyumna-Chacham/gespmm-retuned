@@ -304,6 +304,17 @@ int main() {
               CHECK(same);
               if (!same)
                 std::fprintf(stderr, "  %s N=%d %s: second launch differs bitwise\n", cs.name.c_str(), N, mc.name().c_str());
+              KernelConfig ac = mc;  // atomic twin: no bitwise check (summation order varies)
+              ac.matomic = true;
+              if (config_valid(ac, N)) {
+                CHECK(kernels::pick_merge_atomic(ac.cf, ac.rpb, ac.vec, ac.sub) != nullptr);
+                for (int rep = 0; rep < 2; ++rep) {
+                  CUDA_REQUIRE(cudaMemset(d_C, 0xFF, size_t(A.M) * N * sizeof(float)));
+                  mplans[k].launch(ac, N, d_rowptr, d_colind, d_val, d_B, d_C);
+                  CUDA_REQUIRE(cudaGetLastError());
+                  check_output(ac.name());
+                }
+              }
             }
       for (int sub : {32, 8}) {  // capped plan: items raised by the budget
         if (sub == 8 && N > 32) continue;
@@ -323,6 +334,17 @@ int main() {
         CHECK(same);
         if (!same)
           std::fprintf(stderr, "  %s N=%d %s capped: second launch differs bitwise\n", cs.name.c_str(), N, mc.name().c_str());
+        KernelConfig ac = mc;  // atomic twin: no bitwise check (summation order varies)
+        ac.matomic = true;
+        if (config_valid(ac, N)) {
+          CHECK(kernels::pick_merge_atomic(ac.cf, ac.rpb, ac.vec, ac.sub) != nullptr);
+          for (int rep = 0; rep < 2; ++rep) {
+            CUDA_REQUIRE(cudaMemset(d_C, 0xFF, size_t(A.M) * N * sizeof(float)));
+            cap_plan.launch(ac, N, d_rowptr, d_colind, d_val, d_B, d_C);
+            CUDA_REQUIRE(cudaGetLastError());
+            check_output(ac.name() + "_cap");
+          }
+        }
       }
       if (legacy::legacy_fits(A.M, A.K, N)) {
         for (int m = 0; m < 5; ++m) {
