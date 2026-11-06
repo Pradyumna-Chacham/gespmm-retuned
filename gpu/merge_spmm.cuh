@@ -2,15 +2,19 @@
 // nonzeros of the merged CSR work list, include/merge_path.hpp) instead of the same number of rows, so
 // a long row is shared by many warps and skew no longer decides the kernel's length.
 //
-// Three kernels on one stream, all deterministic:
+// Two kernels on one stream (plus a tiny metadata kernel at build), all deterministic:
+//   merge_meta       once per matrix, after merge_partition: per segment, its tail run and head run (the
+//                    rows it takes part in finishing), from the helpers in include/merge_path.hpp.
 //   merge_partition  once per matrix (MergePlan::build): the work-list coordinate of every segment
 //                    boundary, so the SpMM itself does no searching. Timed as preprocessing.
 //   merge_spmm       one warp per (segment, column block). The warp stages up to 32 nonzeros at a time
 //                    with one coalesced load per lane and broadcasts them with shuffles (the paper's CRC,
 //                    in registers), keeps CF * VEC running sums per lane (the paper's CWM), writes every
 //                    row that ends in its segment with "=", and writes the unfinished last row to its
-//                    carry slot.
-//   merge_fixup      adds each row's carries into C in segment order, so the sum is the same on every run.
+//                    carry slot. A row carried across segments has participants: the segments that write
+//                    a carry for it and its owner. Each increments a per-(run, column block) counter
+//                    after its writes; the last to arrive adds the carries into C in segment order, so the
+//                    sum is the same on every run. Nobody waits (no deadlock, no scheduling assumption).
 #pragma once
 #include <climits>
 #include <cuda_runtime.h>
@@ -28,6 +32,15 @@ __global__ void merge_partition(int S, int M, int nnz, const int* __restrict__ r
   coord[s] = make_int2(c.row, c.nz);
 }
 
+__global__ void merge_meta(int S, int M, int nnz, const int* __restrict__ rowptr, const int2* __restrict__ coord,
+                           int4* __restrict__ meta) {
+  const int s = blockIdx.x * blockDim.x + threadIdx.x;
+  if (s >= S) return;
+  const merge::Coord c0{coord[s].x, coord[s].y}, c1{coord[s + 1].x, coord[s + 1].y};
+  const merge::Run t = merge::tail_run(c0, c1, rowptr, S, M, nnz);
+  meta[s] = make_int4(t.row, t.first, t.owner, merge::head_first(s, c0, c1, rowptr, S, M, nnz));
+}
+
 // SUB = lanes per segment (D-161): 32, or 16 / 8 so a warp works on 2 / 4 segments when N is small
 // and a full warp would leave lanes without columns (the merge-path twin of sub-warp rows, I-13). Each
 // group of SUB lanes runs its own segment: its own row counter, its own shuffles (masked to the group,
@@ -36,7 +49,8 @@ template <int CF, int RPB, int VEC, bool LDG, int SUB = 32>
 __global__ void __launch_bounds__(32 * RPB)
 merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __restrict__ colind,
            const float* __restrict__ val, const float* __restrict__ B, float* __restrict__ C,
-           const int2* __restrict__ coord, float* __restrict__ carry, int* __restrict__ carry_row) {
+           const int2* __restrict__ coord, float* __restrict__ carry, const int4* __restrict__ meta,
+           int* __restrict__ counters) {
   static_assert(SUB == 32 || SUB == 16 || SUB == 8, "SUB must be 32, 16 or 8");
   using V = typename VecT<VEC>::type;
   constexpr int kGroups = 32 / SUB;
@@ -52,6 +66,7 @@ merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __res
   const int col0 = blockIdx.y * kCols + lane * VEC;
   const bool full = (blockIdx.y + 1) * kCols <= N;
   const int2 c0 = coord[s], c1 = coord[s + 1];
+  const int4 m = meta[s];  // {tail row, tail first, tail owner, head first}
 
   float acc[CF * VEC];
 #pragma unroll
@@ -93,30 +108,40 @@ merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __res
     flush(C + size_t(r) * N + col0);
     ++r;
   }
-  int cr = -1;  // the unfinished last row, if this segment holds any of its nonzeros
-  if (c1.x < M && (c1.x == c0.x ? c0.y : rowptr[c1.x]) < c1.y) {
-    flush(carry + size_t(s) * N + col0);
-    cr = c1.x;
-  }
-  if (lane == 0 && blockIdx.y == 0) carry_row[s] = cr;
-}
+  if (m.x >= 0) flush(carry + size_t(s) * N + col0);  // the unfinished last row (tail run)
 
-// One block per segment: the first segment of each run of carries for the same row sums that run in
-// segment order and adds it to the row (its owner, a later segment, wrote the rest with "=").
-__global__ void merge_fixup(int S, int N, const int* __restrict__ carry_row, const float* __restrict__ carry,
-                            float* __restrict__ C) {
-  const int s = blockIdx.x;
-  const int r = carry_row[s];
-  if (r < 0 || (s > 0 && carry_row[s - 1] == r)) return;
-  for (int col = blockIdx.y * blockDim.x + threadIdx.x; col < N; col += gridDim.y * blockDim.x) {
-    float sum = 0.0f;
-    for (int t = s; t < S && carry_row[t] == r; ++t) sum += carry[size_t(t) * N + col];
-    C[size_t(r) * N + col] += sum;
-  }
+  // Segments first .. owner-1 carry for `row`, `owner` writes its part with "=". Every participant calls
+  // this after its writes (all lanes of the group); the last to arrive adds the carries into the row.
+  auto arrive = [&](int first, int owner, int row) {
+    __threadfence();  // this lane's C / carry stores are visible device-wide
+    __syncwarp(mask);
+    int* cnt = counters + size_t(first) * gridDim.y + blockIdx.y;
+    int old = 0;
+    if (lane == 0) old = atomicAdd(cnt, 1);
+    old = __shfl_sync(mask, old, 0, SUB);
+    if (old == owner - first) {  // last of owner - first + 1 participants
+      __threadfence();
+#pragma unroll
+      for (int c = 0; c < CF; ++c)
+#pragma unroll
+        for (int v = 0; v < VEC; ++v) {
+          const int col = col0 + SUB * VEC * c + v;
+          if (col < N) {
+            float sum = 0.0f;
+            for (int t = first; t < owner; ++t) sum += __ldcg(carry + size_t(t) * N + col);
+            float* cr = C + size_t(row) * N + col;
+            *cr = __ldcg(cr) + sum;
+          }
+        }
+      if (lane == 0) *cnt = 0;  // self-reset; the next launch is stream-ordered
+    }
+  };
+  if (m.w >= 0) arrive(m.w, s, c0.x);  // head: s owns its first row, which started in segment m.w
+  if (m.x >= 0) arrive(m.y, m.z, m.x);  // tail
 }
 
 using MergeFn = void (*)(int, int, int, const int*, const int*, const float*, const float*, float*, const int2*,
-                         float*, int*);
+                         float*, const int4*, int*);
 
 template <int CF, int RPB, int SUB>
 MergeFn pick_merge_vec(int vec) {
@@ -157,7 +182,8 @@ inline const void* merge_kernel_ptr(const KernelConfig& c) {
   return reinterpret_cast<const void*>(kernels::pick_merge(c.cf, c.rpb, c.vec, c.sub));
 }
 
-// Per-matrix state of the merge-path kernel: segment boundaries and the carry buffer.
+// Per-matrix state of the merge-path kernel: segment boundaries, the carry buffer, per-segment run
+// metadata and the arrival counters.
 class MergePlan {
  public:
   MergePlan() = default;
@@ -176,12 +202,15 @@ class MergePlan {
     if (S_ == 0) return 0.0f;
     cudaMalloc(&coord_, sizeof(int2) * size_t(S_ + 1));
     cudaMalloc(&carry_, sizeof(float) * size_t(S_) * size_t(max_n));
-    cudaMalloc(&carry_row_, sizeof(int) * size_t(S_));
+    cudaMalloc(&meta_, sizeof(int4) * size_t(S_));
+    cudaMalloc(&counters_, sizeof(int) * size_t(S_) * size_t((max_n + 7) / 8));  // narrowest column block: 8
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0);
     cudaEventCreate(&e1);
     cudaEventRecord(e0, stream);
     kernels::merge_partition<<<(S_ + 1 + 255) / 256, 256, 0, stream>>>(S_, M, nnz, d_rowptr, coord_);
+    kernels::merge_meta<<<(S_ + 255) / 256, 256, 0, stream>>>(S_, M, nnz, d_rowptr, coord_, meta_);
+    cudaMemsetAsync(counters_, 0, sizeof(int) * size_t(S_) * size_t((max_n + 7) / 8), stream);
     cudaEventRecord(e1, stream);
     cudaEventSynchronize(e1);
     float ms = 0.0f;
@@ -195,30 +224,33 @@ class MergePlan {
   int items() const { return items_; }
   int max_n() const { return max_n_; }
 
-  // Enqueues the SpMM and the fix-up. The caller checks config_valid(cfg, N) and N <= max_n().
+  // Enqueues the SpMM (fix-up fused in). The caller checks config_valid(cfg, N) and N <= max_n(). Launches
+  // of one plan must not overlap (shared carry buffer and counters).
   void launch(const KernelConfig& cfg, int N, const int* rowptr, const int* colind, const float* val, const float* B,
               float* C, cudaStream_t stream = 0) const {
     if (S_ == 0 || N == 0) return;
     kernels::MergeFn fn = kernels::pick_merge(cfg.cf, cfg.rpb, cfg.vec, cfg.sub);
     const int cols = cfg.sub * cfg.cf * cfg.vec, per_block = cfg.rpb * (32 / cfg.sub);  // segments per block
     fn<<<dim3((S_ + per_block - 1) / per_block, (N + cols - 1) / cols), dim3(32, cfg.rpb), 0, stream>>>(
-        S_, M_, N, rowptr, colind, val, B, C, coord_, carry_, carry_row_);
-    kernels::merge_fixup<<<dim3(S_, (N + 127) / 128), 128, 0, stream>>>(S_, N, carry_row_, carry_, C);
+        S_, M_, N, rowptr, colind, val, B, C, coord_, carry_, meta_, counters_);
   }
 
  private:
   void release() {
-    for (void* p : {static_cast<void*>(coord_), static_cast<void*>(carry_), static_cast<void*>(carry_row_)})
+    for (void* p : {static_cast<void*>(coord_), static_cast<void*>(carry_), static_cast<void*>(meta_),
+                    static_cast<void*>(counters_)})
       if (p) cudaFree(p);
     coord_ = nullptr;
     carry_ = nullptr;
-    carry_row_ = nullptr;
+    meta_ = nullptr;
+    counters_ = nullptr;
     S_ = 0;
   }
   int M_ = 0, S_ = 0, items_ = 0, max_n_ = 0;
   int2* coord_ = nullptr;
   float* carry_ = nullptr;
-  int* carry_row_ = nullptr;
+  int4* meta_ = nullptr;
+  int* counters_ = nullptr;
 };
 
 }  // namespace gespmm

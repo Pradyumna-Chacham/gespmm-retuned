@@ -2,6 +2,7 @@
 // no nonzeros and a single row, cutting the work list into S segments must (1) visit every nonzero
 // exactly once, (2) give every row exactly one owner segment, (3) give every segment the same number
 // of work items to within one, and (4) leave at most one carry per segment, for a row its owner comes after.
+// The fused fix-up's helpers (segment_of, tail_run, head_first) must agree with those definitions.
 #include <cstdio>
 #include <vector>
 
@@ -50,6 +51,71 @@ static void check_partition(const char* name, const std::vector<int>& rp, int S)
   ++checked;
 }
 
+// segment_of(d) is the largest s with segment_start(s) <= d, for every work item d.
+static void check_segment_of() {
+  for (int M : {0, 1, 5, 40})
+    for (int nnz : {0, 1, 7, 100})
+      for (int S : {1, 2, 3, 7, 16, 64, 300}) {
+        if (M + nnz == 0) continue;
+        bool ok = true;
+        for (long long d = 0; d < (long long)M + nnz; ++d) {
+          int want = 0;
+          while (want + 1 < S && merge::segment_start(want + 1, S, M, nnz) <= d) ++want;
+          ok &= merge::segment_of(d, S, M, nnz) == want;
+        }
+        CHECK(ok);
+        if (!ok) std::fprintf(stderr, "  segment_of wrong for M=%d nnz=%d S=%d\n", M, nnz, S);
+        ++checked;
+      }
+}
+
+// tail_run / head_first against the old definitions: carry_row[s] per segment, runs = maximal blocks
+// of equal carry_row, owner = run end + 1 (which must finish that row).
+// Only for S <= M + nnz (every segment has an item; MergePlan::build gives S = ceil((M + nnz) / items)):
+// with empty segments a run is no longer a contiguous block of equal carry_row.
+static void check_runs(const char* name, const std::vector<int>& rp, int S) {
+  const int M = int(rp.size()) - 1, nnz = rp.back();
+  if (S > M + nnz) return;
+  std::vector<merge::Coord> c(size_t(S) + 1);
+  for (int s = 0; s <= S; ++s) c[size_t(s)] = merge::search(merge::segment_start(s, S, M, nnz), rp.data(), M, nnz);
+  std::vector<int> carry_row(size_t(S), -1);
+  for (int s = 0; s < S; ++s) {
+    const merge::Coord c0 = c[size_t(s)], c1 = c[size_t(s) + 1];
+    if (c1.row < M && (c1.row == c0.row ? c0.nz : rp[size_t(c1.row)]) < c1.nz) carry_row[size_t(s)] = c1.row;
+  }
+  std::vector<int> run_first(size_t(S), -1), run_owner(size_t(S), -1);  // per segment with a carry
+  bool ok = true;
+  for (int s = 0; s < S;) {
+    if (carry_row[size_t(s)] < 0) {
+      ++s;
+      continue;
+    }
+    int e = s;
+    while (e + 1 < S && carry_row[size_t(e) + 1] == carry_row[size_t(s)]) ++e;
+    const int owner = e + 1, row = carry_row[size_t(s)];
+    ok &= owner < S && c[size_t(owner)].row <= row && row < c[size_t(owner) + 1].row;  // owner finishes the row
+    for (int t = s; t <= e; ++t) run_first[size_t(t)] = s, run_owner[size_t(t)] = owner;
+    s = e + 1;
+  }
+  for (int s = 0; s < S; ++s) {
+    const merge::Coord c0 = c[size_t(s)], c1 = c[size_t(s) + 1];
+    const merge::Run t = merge::tail_run(c0, c1, rp.data(), S, M, nnz);
+    ok &= t.row == carry_row[size_t(s)] && t.first == run_first[size_t(s)] && t.owner == run_owner[size_t(s)];
+    // head: s owns row c0.row, which a run that started in an earlier segment carried into s
+    int want = -1;
+    if (c0.row < c1.row)
+      for (int t2 = 0; t2 < s; ++t2)
+        if (carry_row[size_t(t2)] == c0.row && run_owner[size_t(t2)] == s) {
+          want = run_first[size_t(t2)];
+          break;
+        }
+    ok &= merge::head_first(s, c0, c1, rp.data(), S, M, nnz) == want;
+  }
+  CHECK(ok);
+  if (!ok) std::fprintf(stderr, "  %s, %d segments: tail_run / head_first broken\n", name, S);
+  ++checked;
+}
+
 int main() {
   SplitMix64 rng(11);
   std::vector<std::pair<const char*, std::vector<int>>> cases;
@@ -73,8 +139,12 @@ int main() {
   }
   for (auto& [name, len] : cases) {
     const std::vector<int> rp = rowptr_from(len);
-    for (int S : {1, 2, 3, 7, 16, 64, 1000, 5000}) check_partition(name, rp, S);
+    for (int S : {1, 2, 3, 7, 16, 64, 1000, 5000}) {
+      check_partition(name, rp, S);
+      check_runs(name, rp, S);
+    }
   }
+  check_segment_of();
   // Exhaustive search check on a small matrix: search(d) equals a sequential walk of the work list.
   const std::vector<int> rp = rowptr_from({2, 0, 3, 0, 0, 1});
   const int M = 6, nnz = 6;

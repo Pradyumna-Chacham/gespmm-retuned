@@ -2,6 +2,7 @@
 // each validated against the double-precision reference. Needs a GPU (ctest label "gpu").
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -285,10 +286,18 @@ int main() {
               if (!config_valid(mc, N)) continue;
               CHECK(launch_gespmm(mc, A.M, N, d_rowptr, d_colind, d_val, d_B, d_C) == cudaErrorInvalidValue);
               cudaGetLastError();
-              CUDA_REQUIRE(cudaMemset(d_C, 0xFF, size_t(A.M) * N * sizeof(float)));
-              mplans[k].launch(mc, N, d_rowptr, d_colind, d_val, d_B, d_C);
-              CUDA_REQUIRE(cudaGetLastError());
-              check_output(mc.name());
+              std::vector<float> first_run;  // launched twice: counters self-reset and results are deterministic
+              for (int rep = 0; rep < 2; ++rep) {
+                CUDA_REQUIRE(cudaMemset(d_C, 0xFF, size_t(A.M) * N * sizeof(float)));
+                mplans[k].launch(mc, N, d_rowptr, d_colind, d_val, d_B, d_C);
+                CUDA_REQUIRE(cudaGetLastError());
+                check_output(mc.name());  // leaves the output in C
+                if (rep == 0) first_run = C;
+              }
+              const bool same = C.empty() || std::memcmp(first_run.data(), C.data(), C.size() * sizeof(float)) == 0;
+              CHECK(same);
+              if (!same)
+                std::fprintf(stderr, "  %s N=%d %s: second launch differs bitwise\n", cs.name.c_str(), N, mc.name().c_str());
             }
       if (legacy::legacy_fits(A.M, A.K, N)) {
         for (int m = 0; m < 5; ++m) {
