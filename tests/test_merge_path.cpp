@@ -3,6 +3,7 @@
 // exactly once, (2) give every row exactly one owner segment, (3) give every segment the same number
 // of work items to within one, and (4) leave at most one carry per segment, for a row its owner comes after.
 // The fused fix-up's helpers (segment_of, tail_run, head_first) must agree with those definitions.
+#include <algorithm>
 #include <cstdio>
 #include <vector>
 
@@ -116,6 +117,31 @@ static void check_runs(const char* name, const std::vector<int>& rp, int S) {
   ++checked;
 }
 
+// merge_items_for_budget: a plan that fits keeps its items; otherwise the smallest items that fit.
+static void check_budget() {
+  for (long long L : {1LL, 7LL, 1000LL, 74000000LL})
+    for (int items : {1, 64, 256})
+      for (int max_n : {16, 128, 512}) {
+        const size_t seg = merge_bytes_per_segment(max_n);
+        for (size_t budget : {size_t(0), size_t(1), seg - 1, seg, 10 * seg, size_t(512) << 20}) {
+          const long long s_max = std::max<long long>(1, (long long)(budget / seg));
+          const int r = merge_items_for_budget(L, items, max_n, budget);
+          const long long S = (L + items - 1) / items;
+          if (S <= s_max) {
+            CHECK(r == items);  // (i) fits: unchanged
+          } else {
+            CHECK((L + r - 1) / r <= s_max);                        // (ii) fits ...
+            CHECK(r == 1 || (L + (r - 1) - 1) / (r - 1) > s_max);   // ... and minimal
+            if (budget < seg) CHECK(r == L);                        // (iii) S_max = 1
+          }
+          ++checked;
+        }
+      }
+  for (int items : {1, 64})  // (iv) empty work list
+    CHECK(merge_items_for_budget(0, items, 128, 0) == items);
+  ++checked;
+}
+
 int main() {
   SplitMix64 rng(11);
   std::vector<std::pair<const char*, std::vector<int>>> cases;
@@ -145,6 +171,7 @@ int main() {
     }
   }
   check_segment_of();
+  check_budget();
   // Exhaustive search check on a small matrix: search(d) equals a sequential walk of the work list.
   const std::vector<int> rp = rowptr_from({2, 0, 3, 0, 0, 1});
   const int M = 6, nnz = 6;

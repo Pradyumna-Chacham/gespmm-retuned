@@ -17,6 +17,7 @@
 //                    sum is the same on every run. Nobody waits (no deadlock, no scheduling assumption).
 #pragma once
 #include <climits>
+#include <cstdio>
 #include <cuda_runtime.h>
 
 #include "gespmm.cuh"
@@ -197,8 +198,12 @@ inline const void* merge_kernel_ptr(const KernelConfig& c) {
   return reinterpret_cast<const void*>(kernels::pick_merge(c.cf, c.rpb, c.vec, c.sub));
 }
 
+// Default cap on one plan's device memory (carry + counters + metadata + coordinates).
+constexpr size_t kMergeCarryBudget = size_t(512) << 20;
+
 // Per-matrix state of the merge-path kernel: segment boundaries, the carry buffer, per-segment run
-// metadata and the arrival counters.
+// metadata and the arrival counters. The memory budget (build's budget_bytes) applies per plan: items per
+// segment is raised until the plan fits, so a caller holding several plans spends one budget on each.
 class MergePlan {
  public:
   MergePlan() = default;
@@ -208,12 +213,18 @@ class MergePlan {
 
   // d_rowptr is the device CSR row pointer; items = rows + nonzeros per segment (per warp); max_n sizes
   // the carry buffer (segments x max_n floats). Returns the partition time in ms (preprocessing).
-  float build(int M, int nnz, const int* d_rowptr, int items, int max_n, cudaStream_t stream = 0) {
+  float build(int M, int nnz, const int* d_rowptr, int items, int max_n, cudaStream_t stream = 0,
+              size_t budget_bytes = kMergeCarryBudget) {
     release();
     M_ = M;
-    items_ = items;
+    requested_items_ = items;
     const long long L = (long long)M + nnz;
+    items = merge_items_for_budget(L, items, max_n, budget_bytes);
+    items_ = items;
     S_ = L == 0 ? 0 : int((L + items - 1) / items);
+    if (items != requested_items_)
+      std::fprintf(stderr, "merge plan: carry budget %zu MiB: items %d -> %d (%d segments, %zu MiB)\n",
+                   budget_bytes >> 20, requested_items_, items, S_, (size_t(S_) * merge_bytes_per_segment(max_n)) >> 20);
     if (S_ == 0) return 0.0f;
     cudaMalloc(&coord_, sizeof(int2) * size_t(S_ + 1));
     cudaMalloc(&carry_, sizeof(float) * size_t(S_) * size_t(max_n));
@@ -236,7 +247,8 @@ class MergePlan {
     return ms;
   }
   int segments() const { return S_; }
-  int items() const { return items_; }
+  int items() const { return items_; }  // effective (after the budget)
+  int requested_items() const { return requested_items_; }
   int max_n() const { return max_n_; }
 
   // Enqueues the SpMM (fix-up fused in). The caller checks config_valid(cfg, N) and N <= max_n(). Launches
@@ -261,7 +273,7 @@ class MergePlan {
     counters_ = nullptr;
     S_ = 0;
   }
-  int M_ = 0, S_ = 0, items_ = 0, max_n_ = 0;
+  int M_ = 0, S_ = 0, items_ = 0, requested_items_ = 0, max_n_ = 0;
   int2* coord_ = nullptr;
   float* carry_ = nullptr;
   int4* meta_ = nullptr;

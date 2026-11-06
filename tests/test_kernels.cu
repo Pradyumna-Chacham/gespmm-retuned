@@ -140,6 +140,11 @@ int main() {
     std::vector<MergePlan> mplans(merge_items.size());
     for (size_t k = 0; k < merge_items.size(); ++k)
       mplans[k].build(A.M, int(A.nnz), d_rowptr, merge_items[k], Ns.back());
+    // carry memory cap: a budget of 7 segments forces the items to be raised
+    const size_t cap_budget = 7 * merge_bytes_per_segment(Ns.back());
+    MergePlan cap_plan;
+    cap_plan.build(A.M, int(A.nnz), d_rowptr, 32, Ns.back(), 0, cap_budget);
+    CHECK(cap_plan.items() == merge_items_for_budget((long long)A.M + A.nnz, 32, Ns.back(), cap_budget));
     CUDA_REQUIRE(cudaDeviceSynchronize());
     CHECK(splan.n_short() + splan.n_long() == A.M);
     CUDA_REQUIRE(cudaGetLastError());
@@ -300,6 +305,25 @@ int main() {
               if (!same)
                 std::fprintf(stderr, "  %s N=%d %s: second launch differs bitwise\n", cs.name.c_str(), N, mc.name().c_str());
             }
+      for (int sub : {32, 8}) {  // capped plan: items raised by the budget
+        if (sub == 8 && N > 32) continue;
+        KernelConfig mc{true, 1, 4, 1, true, false};
+        mc.sub = sub;
+        mc.merge = cap_plan.items();
+        if (!config_valid(mc, N)) continue;
+        std::vector<float> first_run;
+        for (int rep = 0; rep < 2; ++rep) {
+          CUDA_REQUIRE(cudaMemset(d_C, 0xFF, size_t(A.M) * N * sizeof(float)));
+          cap_plan.launch(mc, N, d_rowptr, d_colind, d_val, d_B, d_C);
+          CUDA_REQUIRE(cudaGetLastError());
+          check_output(mc.name() + "_cap");
+          if (rep == 0) first_run = C;
+        }
+        const bool same = C.empty() || std::memcmp(first_run.data(), C.data(), C.size() * sizeof(float)) == 0;
+        CHECK(same);
+        if (!same)
+          std::fprintf(stderr, "  %s N=%d %s capped: second launch differs bitwise\n", cs.name.c_str(), N, mc.name().c_str());
+      }
       if (legacy::legacy_fits(A.M, A.K, N)) {
         for (int m = 0; m < 5; ++m) {
           CUDA_REQUIRE(cudaMemset(d_C, 0xFF, size_t(A.M) * N * sizeof(float)));

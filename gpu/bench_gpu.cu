@@ -15,6 +15,8 @@
 //                          x SUB {32,16,8}, no idle columns, SUB 16/8 only at N <= 32); K no longer counts
 //                          configs (default 3 with --autotune, else 0)
 //   --merge-items LIST     merge segment sizes; overrides both defaults (1d: 64,256; 1e: 64,256,1024)
+//   --merge-carry-mb MB    cap on one merge plan's device memory (default 512); items per segment is raised to fit and
+//                          logged. GPU merge rows put the effective items per segment in the CSV `chunk` column
 //   --merge-grid           with --autotune-style runs: follow-up 1e, every valid merge config (SUB x CF x VEC x RPB,
 //                          no idle columns) at every merge items size (default off; merge-only extra runs)
 //   --ldg-ablation         re-run the fastest crc config of each N with the other LDG setting
@@ -115,6 +117,7 @@ struct Options {
   std::string matrix, out, variants = "legacy,paper,cusparse", device_name, exp = "adhoc";
   std::vector<int> Ns = {128, 256, 512};
   int device = 0, warmup = 10, trials = 5, swizzle_top = -1, split_top = -1, tile64_top = -1, merge_top = -1;
+  int merge_carry_mb = 512;  // --merge-carry-mb
   bool merge_grid = false;  // --merge-grid: follow-up 1e, the full merge CF/VEC/RPB grid
   std::vector<int> merge_items;  // --merge-items: overrides the per-follow-up defaults (1d {64,256}, 1e {64,256,1024}) when non-empty
   double target_ms = 50;
@@ -266,6 +269,7 @@ Options parse_args(int argc, char** argv) {
     else if (k == "--split-top") o.split_top = std::atoi(val().c_str());
     else if (k == "--tile64-top") o.tile64_top = std::atoi(val().c_str());
     else if (k == "--merge-top") o.merge_top = std::atoi(val().c_str());
+    else if (k == "--merge-carry-mb") o.merge_carry_mb = std::atoi(val().c_str());
     else if (k == "--merge-grid") o.merge_grid = true;
     else if (k == "--merge-items") {
       o.merge_items.clear();
@@ -557,9 +561,13 @@ struct Bench {
     auto& p = mplans[items];
     if (!p) {
       p.reset(new MergePlan);
-      merge_ms[items] = p->build(A.M, int(A.nnz), d_rowptr, items, max_n);
-      std::fprintf(stderr, "merge plan: %d items per segment, %d segments, %.3f ms\n", items, p->segments(),
-                   merge_ms[items]);
+      merge_ms[items] = p->build(A.M, int(A.nnz), d_rowptr, items, max_n, 0, size_t(o.merge_carry_mb) << 20);
+      if (p->items() != items)
+        std::fprintf(stderr, "merge plan: %d -> %d items per segment, %d segments, %.3f ms\n", items, p->items(),
+                     p->segments(), merge_ms[items]);
+      else
+        std::fprintf(stderr, "merge plan: %d items per segment, %d segments, %.3f ms\n", items, p->segments(),
+                     merge_ms[items]);
     }
     return p.get();
   }
@@ -707,6 +715,7 @@ struct Bench {
       } else if (cfg.merge) {  // partition (once per size, preprocessing), SpMM, carry fix-up
         MergePlan* mp = merge_plan(cfg.merge);
         r.preprocess_ms = merge_ms[cfg.merge];
+        r.chunk = mp->items();
         launch = [=] { mp->launch(cfg, N, d_rowptr, d_colind, d_val, d_B, d_C, cur_stream); };
       } else if (cfg.split) {  // three kernels: short rows, chunks, reduction (its own row order: no RowPerm)
         r.preprocess_ms = split_ms;
