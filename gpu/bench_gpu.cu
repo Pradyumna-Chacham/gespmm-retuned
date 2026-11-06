@@ -11,8 +11,12 @@
 //                          instantiated (CF 1-2, RPB 4/8; default 3 with --autotune)
 //   --split-top K          re-run the K fastest crc configs of each N with long-row split, `_sp1`, when the
 //                          matrix has rows longer than 512 nonzeros (default 3 with --autotune)
+//   --merge-top K          K > 0 runs follow-up 1d, the fixed merge shortlist (D-164: CF {1,2} x RPB {2,4} x VEC {1,2,4}
+//                          x SUB {32,16,8}, no idle columns, SUB 16/8 only at N <= 32); K no longer counts
+//                          configs (default 3 with --autotune, else 0)
+//   --merge-items LIST     merge segment sizes; overrides both defaults (1d: 64,256; 1e: 64,256,1024)
 //   --merge-grid           with --autotune-style runs: follow-up 1e, every valid merge config (SUB x CF x VEC x RPB,
-//                          no idle columns) at every --merge-items size (default off; merge-only extra runs)
+//                          no idle columns) at every merge items size (default off; merge-only extra runs)
 //   --ldg-ablation         re-run the fastest crc config of each N with the other LDG setting
 //   --exp ID               experiment id recorded in every row (default adhoc)
 //   --skip-existing        exit at once if <out>.done exists (resume after a failed array)
@@ -112,7 +116,7 @@ struct Options {
   std::vector<int> Ns = {128, 256, 512};
   int device = 0, warmup = 10, trials = 5, swizzle_top = -1, split_top = -1, tile64_top = -1, merge_top = -1;
   bool merge_grid = false;  // --merge-grid: follow-up 1e, the full merge CF/VEC/RPB grid
-  std::vector<int> merge_items = {64, 256, 1024};  // --merge-items: segment sizes the merge follow-up tries
+  std::vector<int> merge_items;  // --merge-items: overrides the per-follow-up defaults (1d {64,256}, 1e {64,256,1024}) when non-empty
   double target_ms = 50;
   bool autotune = false, ldg_ablation = false, skip_existing = false, profile = false;
   bool cold = false, graph = false, device_set = false;
@@ -210,6 +214,13 @@ std::vector<Variant> parse_variants(const std::string& spec) {
 // configs (16 / 8 lanes per row) when N <= 32.
 // A block column spans 32*CF*VEC outputs; configs wider than N only idle lanes, except the
 // narrowest one, which must exist for small N.
+// Merge configs run only when no lane column idles (D-164, shared by follow-ups 1d and 1e): a SUB 32 config must fit
+// within N (or be the narrowest CF 1 / VEC 1 one); SUB 16/8 configs exist only at N <= 32 and must fit within N.
+static inline bool merge_cols_ok(int sub, int cf, int vec, int N) {
+  const bool narrow = sub * cf * vec <= N;
+  return sub == 32 ? (narrow || (cf == 1 && vec == 1)) : (N <= 32 && narrow);
+}
+
 std::vector<Variant> autotune_grid(int N) {
   std::vector<Variant> v;
   for (int cf : {1, 2, 4, 8}) {
@@ -1098,44 +1109,32 @@ int main(int argc, char** argv) {
       ++tried;
       if (seen.insert(c.name()).second) b.run(ours(c), N, d_B, d_C, B, cr, hC.get());
     }
-    // Follow-up 1d: merge path (D-159). The fastest configs as merge configs at each segment size, plus one
-    // fixed merge config per N, so every matrix gets merge rows even when its winners can't be merge configs
-    // (sub-warp winners at small N, CF 8, RPB not 4/8).
+    // Follow-up 1d: merge path (D-159, D-164). A fixed shortlist, independent of the row-split ranking:
+    // SUB {32,16,8} x CF {1,2} x VEC {1,2,4} x RPB {2,4} x items (default {64,256}), no idle columns.
+    // --merge-top K > 0 is only the on/off switch.
     if (!o.f16 && !o.op_max && o.merge_top > 0) {
-      std::vector<KernelConfig> bases;
-      for (int k = 0; k < int(crc_times.size()) && int(bases.size()) < o.merge_top; ++k) {
-        KernelConfig c = crc_times[size_t(k)].second;
-        c.swizzle = false; c.split = false; c.tile = 32; c.ldg = true;  // sub-warp winners keep their lanes (D-161)
-        if (c.rpb != 4 && c.rpb != 8) c.rpb = c.rpb < 4 ? 4 : 8;
-        bases.push_back(c);
-      }
-      KernelConfig fixed{true, 1, 8, 1, true, false};
-      for (int vec : {4, 2})
-        if (N % vec == 0 && 32 * vec <= N) { fixed.vec = vec; break; }
-      bases.push_back(fixed);
-      if (N <= 32) {  // narrow features: 16 / 8 lanes per segment, CF 1, VEC filling N
-        for (int sub : {16, 8}) {
-          KernelConfig f{true, 1, 4, 1, true, false};
-          f.sub = sub;
-          if (N % 2 == 0 && sub * 2 <= N) f.vec = 2;
-          bases.push_back(f);
-        }
-      }
-      for (KernelConfig c : bases)
-        for (int items : o.merge_items) {
-          c.merge = items;
-          if (config_valid(c, N) && seen.insert(c.name()).second) b.run(ours(c), N, d_B, d_C, B, cr, hC.get());
-        }
+      const std::vector<int> items1d = o.merge_items.empty() ? std::vector<int>{64, 256} : o.merge_items;
+      for (int sub : {32, 16, 8})
+        for (int cf : {1, 2})
+          for (int vec : {1, 2, 4})
+            for (int rpb : {2, 4})
+              for (int items : items1d) {
+                if (!merge_cols_ok(sub, cf, vec, N)) continue;
+                KernelConfig c{true, cf, rpb, vec, true, false};
+                c.sub = sub;
+                c.merge = items;
+                if (config_valid(c, N) && seen.insert(c.name()).second) b.run(ours(c), N, d_B, d_C, B, cr, hC.get());
+              }
     }
     // Follow-up 1e: the full merge grid (--merge-grid), every valid config with no idle columns.
     if (o.merge_grid && !o.f16 && !o.op_max) {
+      const std::vector<int> items1e = o.merge_items.empty() ? std::vector<int>{64, 256, 1024} : o.merge_items;
       for (int sub : {32, 16, 8})
         for (int cf : {1, 2, 4, 8})
           for (int vec : {1, 2, 4}) {
-            const bool narrow = sub * cf * vec <= N;
-            if (sub == 32 ? (!narrow && !(cf == 1 && vec == 1)) : (N > 32 || !narrow)) continue;
+            if (!merge_cols_ok(sub, cf, vec, N)) continue;
             for (int rpb : {1, 2, 4, 8, 16})
-              for (int items : o.merge_items) {
+              for (int items : items1e) {
                 KernelConfig c{true, cf, rpb, vec, true, false};
                 c.sub = sub;
                 c.merge = items;
