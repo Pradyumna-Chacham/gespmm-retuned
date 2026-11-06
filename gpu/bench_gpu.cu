@@ -11,6 +11,8 @@
 //                          instantiated (CF 1-2, RPB 4/8; default 3 with --autotune)
 //   --split-top K          re-run the K fastest crc configs of each N with long-row split, `_sp1`, when the
 //                          matrix has rows longer than 512 nonzeros (default 3 with --autotune)
+//   --merge-grid           with --autotune-style runs: follow-up 1e, every valid merge config (SUB x CF x VEC x RPB,
+//                          no idle columns) at every --merge-items size (default off; merge-only extra runs)
 //   --ldg-ablation         re-run the fastest crc config of each N with the other LDG setting
 //   --exp ID               experiment id recorded in every row (default adhoc)
 //   --skip-existing        exit at once if <out>.done exists (resume after a failed array)
@@ -45,7 +47,8 @@
 //   crc_cfX_rpbY[_vV][_ldgL][_swS][_spP]   our Algorithms 2+3 (defaults v1, ldg1, sw0, sp0; sp1 = long rows
 //                                          split across warps, SplitPlan in gespmm.cuh)
 //   crc_cfX_rpbY_vV_ldg1_sw0_mpI           merge path (D-159): I rows + nonzeros per warp segment, deterministic
-//                                          carry fix-up (MergePlan in merge_spmm.cuh; CF 1/2/4, RPB 4/8, VEC 1/2/4)
+//                                          carry fix-up (MergePlan in merge_spmm.cuh; SUB 32: CF 1/2/4/8, VEC 1/2/4, not CF 8 + VEC 4;
+//                                          SUB 16/8: CF 1/2, VEC 1/2; RPB 1/2/4/8/16)
 //   cusparse | cusparse_default | cusparse_csr_alg{1,2,3}
 //   selector                               the learned selector's choice for this matrix and N
 //                                          (include/selector_generated.hpp); row variant = "selector"
@@ -108,6 +111,7 @@ struct Options {
   std::string matrix, out, variants = "legacy,paper,cusparse", device_name, exp = "adhoc";
   std::vector<int> Ns = {128, 256, 512};
   int device = 0, warmup = 10, trials = 5, swizzle_top = -1, split_top = -1, tile64_top = -1, merge_top = -1;
+  bool merge_grid = false;  // --merge-grid: follow-up 1e, the full merge CF/VEC/RPB grid
   std::vector<int> merge_items = {64, 256, 1024};  // --merge-items: segment sizes the merge follow-up tries
   double target_ms = 50;
   bool autotune = false, ldg_ablation = false, skip_existing = false, profile = false;
@@ -251,6 +255,7 @@ Options parse_args(int argc, char** argv) {
     else if (k == "--split-top") o.split_top = std::atoi(val().c_str());
     else if (k == "--tile64-top") o.tile64_top = std::atoi(val().c_str());
     else if (k == "--merge-top") o.merge_top = std::atoi(val().c_str());
+    else if (k == "--merge-grid") o.merge_grid = true;
     else if (k == "--merge-items") {
       o.merge_items.clear();
       for (const auto& s : split(val())) o.merge_items.push_back(std::atoi(s.c_str()));
@@ -1121,6 +1126,22 @@ int main(int argc, char** argv) {
           c.merge = items;
           if (config_valid(c, N) && seen.insert(c.name()).second) b.run(ours(c), N, d_B, d_C, B, cr, hC.get());
         }
+    }
+    // Follow-up 1e: the full merge grid (--merge-grid), every valid config with no idle columns.
+    if (o.merge_grid && !o.f16 && !o.op_max) {
+      for (int sub : {32, 16, 8})
+        for (int cf : {1, 2, 4, 8})
+          for (int vec : {1, 2, 4}) {
+            const bool narrow = sub * cf * vec <= N;
+            if (sub == 32 ? (!narrow && !(cf == 1 && vec == 1)) : (N > 32 || !narrow)) continue;
+            for (int rpb : {1, 2, 4, 8, 16})
+              for (int items : o.merge_items) {
+                KernelConfig c{true, cf, rpb, vec, true, false};
+                c.sub = sub;
+                c.merge = items;
+                if (config_valid(c, N) && seen.insert(c.name()).second) b.run(ours(c), N, d_B, d_C, B, cr, hC.get());
+              }
+          }
     }
     // Follow-up 2: the fastest config with the other LDG setting.
     if (o.ldg_ablation && !o.f16 && !o.op_max && !crc_times.empty()) {

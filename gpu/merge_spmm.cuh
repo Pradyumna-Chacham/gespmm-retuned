@@ -148,24 +148,39 @@ MergeFn pick_merge_vec(int vec) {
   switch (vec) {
     case 1: return &merge_spmm<CF, RPB, 1, true, SUB>;
     case 2: return &merge_spmm<CF, RPB, 2, true, SUB>;
-    case 4: return SUB == 32 ? &merge_spmm<CF, RPB, 4, true, 32> : nullptr;
+    case 4:
+      if constexpr (SUB == 32 && CF != 8) return &merge_spmm<CF, RPB, 4, true, 32>;
+      else return nullptr;
+    default: return nullptr;
+  }
+}
+
+// RPB (warps per block) 1 / 2 / 4 / 8 / 16 for one (CF, SUB).
+template <int CF, int SUB>
+MergeFn pick_merge_rpb(int rpb, int vec) {
+  switch (rpb) {
+    case 1: return pick_merge_vec<CF, 1, SUB>(vec);
+    case 2: return pick_merge_vec<CF, 2, SUB>(vec);
+    case 4: return pick_merge_vec<CF, 4, SUB>(vec);
+    case 8: return pick_merge_vec<CF, 8, SUB>(vec);
+    case 16: return pick_merge_vec<CF, 16, SUB>(vec);
     default: return nullptr;
   }
 }
 
 template <int SUB>
 MergeFn pick_merge_sub(int cf, int rpb, int vec) {
-  if (rpb != 4 && rpb != 8) return nullptr;
   switch (cf) {
-    case 1: return rpb == 4 ? pick_merge_vec<1, 4, SUB>(vec) : pick_merge_vec<1, 8, SUB>(vec);
-    case 2: return rpb == 4 ? pick_merge_vec<2, 4, SUB>(vec) : pick_merge_vec<2, 8, SUB>(vec);
-    case 4: return SUB == 32 ? (rpb == 4 ? pick_merge_vec<4, 4, 32>(vec) : pick_merge_vec<4, 8, 32>(vec)) : nullptr;
+    case 1: return pick_merge_rpb<1, SUB>(rpb, vec);
+    case 2: return pick_merge_rpb<2, SUB>(rpb, vec);
+    case 4: return SUB == 32 ? pick_merge_rpb<4, 32>(rpb, vec) : nullptr;
+    case 8: return SUB == 32 ? pick_merge_rpb<8, 32>(rpb, vec) : nullptr;
     default: return nullptr;
   }
 }
 
-// Instantiated: SUB 32 with CF 1 / 2 / 4 and VEC 1 / 2 / 4; SUB 16 / 8 with CF 1 / 2 and VEC 1 / 2;
-// RPB (warps per block) 4 / 8; read-only loads.
+// Instantiated: SUB 32 with CF 1 / 2 / 4 and VEC 1 / 2 / 4, plus CF 8 with VEC 1 / 2; SUB 16 / 8 with
+// CF 1 / 2 and VEC 1 / 2; RPB (warps per block) 1 / 2 / 4 / 8 / 16 for all; read-only loads.
 inline MergeFn pick_merge(int cf, int rpb, int vec, int sub = 32) {
   switch (sub) {
     case 32: return pick_merge_sub<32>(cf, rpb, vec);

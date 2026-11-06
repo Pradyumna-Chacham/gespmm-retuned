@@ -509,11 +509,12 @@ inline bool config_valid(const KernelConfig& c, int N) {
   if (!c.crc)
     return kernels::pick_naive(c.cf) && c.rpb >= 1 && c.rpb <= 32 && c.vec == 1 && !c.swizzle && c.sub == 32 && !c.half &&
            !c.max;
-  if (c.merge)  // the set instantiated by kernels::pick_merge (gpu/merge_spmm.cuh): SUB 32 with CF/VEC 1-4,
-                // SUB 16/8 with CF/VEC 1-2 (D-161)
+  if (c.merge)  // the set instantiated by kernels::pick_merge (gpu/merge_spmm.cuh): SUB 32 with CF 1/2/4/8 and VEC 1/2/4
+                // (not CF 8 with VEC 4), SUB 16/8 with CF/VEC 1-2 (D-161); RPB 1/2/4/8/16
     return c.merge >= 1 && c.tile == 32 && !c.half && !c.max && !c.split && !c.swizzle && c.ldg &&
-           (c.rpb == 4 || c.rpb == 8) &&
-           (c.sub == 32 ? (c.cf == 1 || c.cf == 2 || c.cf == 4) && (c.vec == 1 || c.vec == 2 || c.vec == 4)
+           (c.rpb == 1 || c.rpb == 2 || c.rpb == 4 || c.rpb == 8 || c.rpb == 16) &&
+           (c.sub == 32 ? (c.cf == 1 || c.cf == 2 || c.cf == 4 || c.cf == 8) && (c.vec == 1 || c.vec == 2 || c.vec == 4) &&
+                              !(c.cf == 8 && c.vec == 4)
                         : (c.sub == 16 || c.sub == 8) && (c.cf == 1 || c.cf == 2) && (c.vec == 1 || c.vec == 2)) &&
            N % c.vec == 0;
   if (c.tile != 32)

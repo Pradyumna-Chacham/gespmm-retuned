@@ -277,13 +277,14 @@ int main() {
       }
       for (size_t k = 0; k < mplans.size(); ++k)  // merge path: every instantiated config x segment size
         for (int sub : {32, 16, 8})
-        for (int cf : {1, 2, 4})
-          for (int rpb : {4, 8})
+        for (int cf : {1, 2, 4, 8})
+          for (int rpb : {1, 2, 4, 8, 16})
             for (int vec : {1, 2, 4}) {
               KernelConfig mc{true, cf, rpb, vec, true, false};
               mc.sub = sub;
               mc.merge = merge_items[k];
               if (!config_valid(mc, N)) continue;
+              CHECK(kernels::pick_merge(mc.cf, mc.rpb, mc.vec, mc.sub) != nullptr);
               CHECK(launch_gespmm(mc, A.M, N, d_rowptr, d_colind, d_val, d_B, d_C) == cudaErrorInvalidValue);
               cudaGetLastError();
               std::vector<float> first_run;  // launched twice: counters self-reset and results are deterministic
