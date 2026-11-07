@@ -11,6 +11,10 @@
 //                          instantiated (CF 1-2, RPB 4/8; default 3 with --autotune)
 //   --split-top K          re-run the K fastest crc configs of each N with long-row split, `_sp1`, when the
 //                          matrix has rows longer than 512 nonzeros (default 3 with --autotune)
+//   --bin-top K            re-run the K fastest crc configs of each N (full warps, sub 32) with row binning, `_bin1`
+//                          (BinPlan in gespmm.cuh: rows binned by length 0-8 / 9-16 / 17-512 / chunked; at N <= 32
+//                          the short bins run on 8 / 16-lane sub-warps, at N > 32 it equals split + swizzle;
+//                          default 3 with --autotune)
 //   --merge-top K          K > 0 runs follow-up 1d, the fixed merge shortlist (D-164: CF {1,2} x RPB {2,4} x VEC {1,2,4}
 //                          x SUB {32,16,8}, no idle columns, SUB 16/8 only at N <= 32); K no longer counts
 //                          configs (default 3 with --autotune, else 0)
@@ -60,8 +64,9 @@
 //   paper                                  ours at the paper's settings: naive_cf1_rpb8 and
 //                                          crc_cf{1,2,4,8}_rpb8_v1_ldg0_sw0
 //   naive_cfX_rpbY                         our Algorithm 1
-//   crc_cfX_rpbY[_vV][_ldgL][_swS][_spP]   our Algorithms 2+3 (defaults v1, ldg1, sw0, sp0; sp1 = long rows
-//                                          split across warps, SplitPlan in gespmm.cuh)
+//   crc_cfX_rpbY[_vV][_ldgL][_swS][_spP][_binB]  our Algorithms 2+3 (defaults v1, ldg1, sw0, sp0, bin0; sp1 = long
+//                                          rows split across warps, SplitPlan in gespmm.cuh; bin1 = row binning,
+//                                          BinPlan in gespmm.cuh, sub 32 and LDG on only)
 //   crc_cfX_rpbY_vV_ldg1_sw0_mpI           merge path (D-159): I rows + nonzeros per warp segment, deterministic
 //                                          carry fix-up (MergePlan in merge_spmm.cuh; SUB 32: CF 1/2/4/8, VEC 1/2/4, not CF 8 + VEC 4;
 //                                          SUB 16/8: CF 1/2, VEC 1/2; RPB 1/2/4/8/16)
@@ -127,7 +132,7 @@ namespace {
 struct Options {
   std::string matrix, out, variants = "legacy,paper,cusparse", device_name, exp = "adhoc";
   std::vector<int> Ns = {128, 256, 512};
-  int device = 0, warmup = 10, trials = 5, swizzle_top = -1, split_top = -1, tile64_top = -1, merge_top = -1;
+  int device = 0, warmup = 10, trials = 5, swizzle_top = -1, split_top = -1, bin_top = -1, tile64_top = -1, merge_top = -1;
   int merge_carry_mb = 512;  // --merge-carry-mb
   bool merge_atomic = false;  // --merge-atomic: follow-up 1d also runs each config's atomic twin
   bool merge_fixup = false;  // --merge-fixup: follow-up 1d also runs each config's two-kernel (_mpf) twin
@@ -184,6 +189,7 @@ bool parse_crc(const std::string& t, KernelConfig& c) {
     else if (std::sscanf(rest.c_str(), "_ldg%d%n", &v, &m) == 1) c.ldg = v != 0;
     else if (std::sscanf(rest.c_str(), "_sw%d%n", &v, &m) == 1) c.swizzle = v != 0;
     else if (std::sscanf(rest.c_str(), "_sp%d%n", &v, &m) == 1) c.split = v != 0;
+    else if (std::sscanf(rest.c_str(), "_bin%d%n", &v, &m) == 1) c.bins = v != 0;
     else if (std::sscanf(rest.c_str(), "_sub%d%n", &v, &m) == 1) c.sub = v;
     else if (std::sscanf(rest.c_str(), "_t%d%n", &v, &m) == 1) c.tile = v;
     else if (std::sscanf(rest.c_str(), "_mpf%d%n", &v, &m) == 1) { c.merge = v; c.mfix = true; }
@@ -282,6 +288,7 @@ Options parse_args(int argc, char** argv) {
     else if (k == "--autotune") o.autotune = true;
     else if (k == "--swizzle-top") o.swizzle_top = std::atoi(val().c_str());
     else if (k == "--split-top") o.split_top = std::atoi(val().c_str());
+    else if (k == "--bin-top") o.bin_top = std::atoi(val().c_str());
     else if (k == "--tile64-top") o.tile64_top = std::atoi(val().c_str());
     else if (k == "--merge-top") o.merge_top = std::atoi(val().c_str());
     else if (k == "--merge-carry-mb") o.merge_carry_mb = std::atoi(val().c_str());
@@ -329,6 +336,7 @@ Options parse_args(int argc, char** argv) {
   if (o.matrix.empty() || o.out.empty()) throw std::runtime_error("--matrix and --out are required");
   if (o.swizzle_top < 0) o.swizzle_top = o.autotune ? 3 : 0;
   if (o.split_top < 0) o.split_top = o.autotune ? 3 : 0;
+  if (o.bin_top < 0) o.bin_top = o.autotune ? 3 : 0;
   if (o.tile64_top < 0) o.tile64_top = o.autotune ? 3 : 0;
   if (o.merge_top < 0) o.merge_top = o.autotune ? 3 : 0;
   if (o.f16 && o.op_max) throw std::runtime_error("--precision f16 and --op max can't be combined (no fp16 max kernels)");
@@ -569,6 +577,8 @@ struct Bench {
   float perm_ms = 0;
   SplitPlan splan;  // long-row split (I-20), built once per matrix
   float split_ms = 0;
+  BinPlan bplan;  // row binning (A1), built once per matrix
+  float bin_ms = 0;
   // merge path (D-159): one plan per segment size, built on first use; its partition time is the
   // preprocessing cost reported for every merge row of that size
   std::map<int, std::unique_ptr<MergePlan>> mplans;
@@ -773,6 +783,10 @@ struct Bench {
         r.preprocess_ms = split_ms;
         const SplitPlan* sp = &splan;
         launch = [=] { sp->launch(cfg, N, d_rowptr, d_colind, d_val, d_B, d_C, cur_stream); };
+      } else if (cfg.bins) {  // chunks, bins (sub-warps at N <= 32), reduction (its own row order: no RowPerm)
+        r.preprocess_ms = bin_ms;
+        const BinPlan* bp = &bplan;
+        launch = [=] { bp->launch(cfg, N, d_rowptr, d_colind, d_val, d_B, d_C, cur_stream); };
       } else {
         launch = [=] { launch_gespmm(cfg, A.M, N, d_rowptr, d_colind, d_val, d_B, d_C, p, cur_stream); };
       }
@@ -782,7 +796,9 @@ struct Bench {
         r.grid_x = (segs + per_block - 1) / per_block; r.grid_y = (N + cols - 1) / cols; r.block_x = 32; r.block_y = cfg.rpb;
         fill_resources(r, merge_kernel_ptr(cfg), 0);
       } else {
-        const dim3 g = grid_of(cfg, A.M, N), b = block_of(cfg);
+        // bins: grid of the B3 launch (N <= 32) or the all-short launch (N > 32)
+        const int rows = !cfg.bins ? A.M : N > 32 ? bplan.n_all_short() : bplan.n_bin(3);
+        const dim3 g = grid_of(cfg, rows, N), b = block_of(cfg);
         r.grid_x = int(g.x); r.grid_y = int(g.y); r.block_x = int(b.x); r.block_y = int(b.y);
         fill_resources(r, kernel_ptr(cfg), 0);
       }
@@ -853,7 +869,7 @@ struct Bench {
     }
 
     if (!o.trace.empty()) {  // per-warp timelines (I-10); no timing rows
-      if (v.kind == Kind::Ours && v.cfg.crc && !v.cfg.split && !v.cfg.merge && v.cfg.sub == 32) {
+      if (v.kind == Kind::Ours && v.cfg.crc && !v.cfg.split && !v.cfg.bins && !v.cfg.merge && v.cfg.sub == 32) {
         for (int sw = 0; sw < 2; ++sw) write_trace(v, N, d_B, d_C, sw);
         r.timing_mode = "trace";
         csv->write(r);
@@ -1044,10 +1060,15 @@ int main(int argc, char** argv) {
   b.perm_ms = b.perm.build(b.d_rowptr, A.M, b.feat.max_deg);  // swizzle preprocessing, once per matrix
   b.split_ms = b.splan.build(A.M, A.rowptr.data(), A.colind.data(), A.val.data(),
                              *std::max_element(o.Ns.begin(), o.Ns.end()));  // long-row split plan (I-20)
+  b.bin_ms = b.bplan.build(A.M, A.rowptr.data(), A.colind.data(), A.val.data(),
+                           *std::max_element(o.Ns.begin(), o.Ns.end()));  // row-binning plan (A1)
   b.max_n = *std::max_element(o.Ns.begin(), o.Ns.end());  // sizes the merge plans' carry buffers
   if (b.splan.n_long())
     std::fprintf(stderr, "split plan: %d long rows (> %d nnz) in %d chunks, %.2f ms\n", b.splan.n_long(), kSplitChunk,
                  b.splan.n_chunks(), b.split_ms);
+  std::fprintf(stderr, "bin plan: B1 %d, B2 %d, B3 %d rows, %d long rows (> %d nnz) in %d chunks, %.2f ms\n",
+               b.bplan.n_bin(1), b.bplan.n_bin(2), b.bplan.n_bin(3), b.bplan.n_long(), kSplitChunk, b.bplan.n_chunks(),
+               b.bin_ms);
   if (o.f16) {  // fp16 copy of A's values for cuSPARSE (ours keeps A in fp32)
     std::vector<__half> vh(std::max<size_t>(1, size_t(A.nnz)));
     for (size_t k = 0; k < size_t(A.nnz); ++k) vh[k] = __float2half_rn(A.val[k]);
@@ -1150,7 +1171,7 @@ int main(int argc, char** argv) {
     std::vector<std::pair<double, KernelConfig>> crc_times;  // for the follow-up passes
     for (const auto& v : vs) {
       ResultRow r = b.run(v, N, d_B, d_C, B, cr, hC.get());
-      if (!o.profile && v.kind == Kind::Ours && v.cfg.crc && !v.cfg.swizzle && !v.cfg.split && r.correct == 1 && r.status == "ok")
+      if (!o.profile && v.kind == Kind::Ours && v.cfg.crc && !v.cfg.swizzle && !v.cfg.split && !v.cfg.bins && r.correct == 1 && r.status == "ok")
         crc_times.push_back({r.time_ms_med, v.cfg});
     }
     std::sort(crc_times.begin(), crc_times.end(), [](const auto& a, const auto& b2) { return a.first < b2.first; });
@@ -1171,6 +1192,14 @@ int main(int argc, char** argv) {
     for (int k = 0, tried = 0; !o.f16 && !o.op_max && tried < o.tile64_top && k < int(crc_times.size()); ++k) {
       KernelConfig c = crc_times[size_t(k)].second;
       c.tile = 64;
+      if (c.sub != 32 || !config_valid(c, N)) continue;
+      ++tried;
+      if (seen.insert(c.name()).second) b.run(ours(c), N, d_B, d_C, B, cr, hC.get());
+    }
+    // Follow-up 1f: the fastest full-warp configs with row binning (A1): sub-warps for short rows at N <= 32.
+    for (int k = 0, tried = 0; !o.f16 && !o.op_max && tried < o.bin_top && k < int(crc_times.size()); ++k) {
+      KernelConfig c = crc_times[size_t(k)].second;
+      c.bins = true;
       if (c.sub != 32 || !config_valid(c, N)) continue;
       ++tried;
       if (seen.insert(c.name()).second) b.run(ours(c), N, d_B, d_C, B, cr, hC.get());

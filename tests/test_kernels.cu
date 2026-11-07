@@ -59,6 +59,13 @@ static std::vector<Case> make_cases() {
   cs.push_back({"single", from_lengths({1}, 1, 12)});
   // long-row split (I-20): rows at and around the 512-nonzero chunk size, next to short and empty rows
   cs.push_back({"split_edges", from_lengths({511, 512, 513, 3, 0, 1024, 1025, 2000, 1, 0}, 3000, 14)});
+  // row binning (A1): lengths at and around every bin edge (0 | 1-8 | 9-16 | 17-512 | > 512), cycled so each bin gets several rows
+  {
+    const std::vector<int> edge = {0, 1, 8, 9, 16, 17, 511, 512, 513, 1025, 3, 0, 2, 33};
+    std::vector<int> len;
+    for (int i = 0; i < 3 * int(edge.size()); ++i) len.push_back(edge[size_t(i) % edge.size()]);
+    cs.push_back({"bin_edges", from_lengths(len, 2000, 15)});
+  }
   cs.push_back({"empty", from_lengths({0, 0, 0, 0, 0}, 5, 13)});
   {
     GenParams p;
@@ -136,6 +143,8 @@ int main() {
     perm.build(d_rowptr, A.M, max_len);
     SplitPlan splan;
     splan.build(A.M, A.rowptr.data(), A.colind.data(), A.val.data(), Ns.back());
+    BinPlan bplan;
+    bplan.build(A.M, A.rowptr.data(), A.colind.data(), A.val.data(), Ns.back());
     // merge path (D-159): segment sizes from one warp's worth of nonzeros to many rows per segment
     const std::vector<int> merge_items = {32, 100, 256};
     std::vector<MergePlan> mplans(merge_items.size());
@@ -148,6 +157,8 @@ int main() {
     CHECK(cap_plan.items() == merge_items_for_budget((long long)A.M + A.nnz, 32, Ns.back(), cap_budget));
     CUDA_REQUIRE(cudaDeviceSynchronize());
     CHECK(splan.n_short() + splan.n_long() == A.M);
+    CHECK(bplan.n_bin(1) + bplan.n_bin(2) + bplan.n_bin(3) + bplan.n_long() == A.M);
+    CHECK(bplan.n_all_short() == bplan.n_bin(1) + bplan.n_bin(2) + bplan.n_bin(3));
     CUDA_REQUIRE(cudaGetLastError());
     {  // the permutation must be a permutation, sorted by row length descending
       std::vector<int> h(size_t(A.M));
@@ -213,6 +224,29 @@ int main() {
           splan.launch(sc, N, d_rowptr, d_colind, d_val, d_B, d_C);
           CUDA_REQUIRE(cudaGetLastError());
           check_output(sc.name());
+        }
+        if (cfg.crc && cfg.tile == 32 && cfg.sub == 32) {  // row binning (A1): sub-warps for short rows at N <= 32
+          KernelConfig bc = cfg;
+          bc.bins = true;
+          CHECK(launch_gespmm(bc, A.M, N, d_rowptr, d_colind, d_val, d_B, d_C, perm.perm()) == cudaErrorInvalidValue);
+          cudaGetLastError();
+          if (!config_valid(bc, N)) {
+            ++rejected;
+          } else {
+            CUDA_REQUIRE(cudaMemset(d_C, 0xFF, size_t(A.M) * N * sizeof(float)));
+            bplan.launch(bc, N, d_rowptr, d_colind, d_val, d_B, d_C);
+            CUDA_REQUIRE(cudaGetLastError());
+            check_output(bc.name());
+            const std::vector<float> first = C;
+            CUDA_REQUIRE(cudaMemset(d_C, 0xFF, size_t(A.M) * N * sizeof(float)));
+            bplan.launch(bc, N, d_rowptr, d_colind, d_val, d_B, d_C);
+            CUDA_REQUIRE(cudaGetLastError());
+            CUDA_REQUIRE(cudaDeviceSynchronize());
+            CUDA_REQUIRE(cudaMemcpy(C.data(), d_C, C.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            const bool same = C.empty() || std::memcmp(first.data(), C.data(), C.size() * sizeof(float)) == 0;
+            CHECK(same);
+            if (!same) std::fprintf(stderr, "  %s N=%d %s: second launch differs bitwise\n", cs.name.c_str(), N, bc.name().c_str());
+          }
         }
         KernelConfig mc = cfg;  // max aggregation (I-16), where instantiated
         mc.max = true;

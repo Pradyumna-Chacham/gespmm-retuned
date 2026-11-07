@@ -50,6 +50,7 @@ struct KernelConfig {
   int merge = 0;       // merge path (D-159): rows + nonzeros per warp segment; 0 = row split (gpu/merge_spmm.cuh)
   bool matomic = false;  // merge only: atomicAdd ablation (non-deterministic; CF 1/2, RPB 2/4), label _mpa
   bool mfix = false;     // merge only: two-kernel deterministic fix-up (merge_fixup_runs), label _mpf; excludes matomic
+  bool bins = false;     // row binning by length (A1, BinPlan): sub-warps for short rows at N <= 32; sub must be 32, label _bin1
 
   // Columns covered by one block column.
   int cols_per_block() const { return sub * cf * vec; }
@@ -58,7 +59,7 @@ struct KernelConfig {
   std::string name() const {
     if (!crc) return "naive_cf" + std::to_string(cf) + "_rpb" + std::to_string(rpb);
     return "crc_cf" + std::to_string(cf) + "_rpb" + std::to_string(rpb) + "_v" + std::to_string(vec) +
-           "_ldg" + std::to_string(int(ldg)) + "_sw" + std::to_string(int(swizzle)) + (split ? "_sp1" : "") +
+           "_ldg" + std::to_string(int(ldg)) + "_sw" + std::to_string(int(swizzle)) + (split ? "_sp1" : "") + (bins ? "_bin1" : "") +
            (sub != 32 ? "_sub" + std::to_string(sub) : "") + (half ? "_f16" : "") + (max ? "_max" : "") + (tile != 32 ? "_t" + std::to_string(tile) : "") +
            (merge ? (matomic ? "_mpa" : mfix ? "_mpf" : "_mp") + std::to_string(merge) : "");
   }
@@ -506,6 +507,21 @@ inline NaiveFn pick_naive(int cf) {
 
 }  // namespace kernels
 
+// Config for a binned sub-warp launch (A1): cfg with `sub` lanes per row. Same clamp rule as clamp_config
+// in include/selector_generated.hpp (not included here); CF and VEC end up in {1, 2}, which pick_crc has.
+inline KernelConfig bin_sub_config(KernelConfig c, int sub, int N) {
+  c.bins = false;
+  c.sub = sub;
+  c.cf = std::min(c.cf, 2);
+  c.vec = std::min(c.vec, 2);
+  while (c.sub * c.cf * c.vec > N && (c.cf > 1 || c.vec > 1)) {
+    if (c.vec > 1) c.vec /= 2;
+    else c.cf /= 2;
+  }
+  if (N % c.vec) c.vec = 1;
+  return c;
+}
+
 // Is this configuration valid for this N? (VEC must divide N; naive has no VEC/LDG/swizzle.)
 inline bool config_valid(const KernelConfig& c, int N) {
   if (!c.crc)
@@ -515,6 +531,16 @@ inline bool config_valid(const KernelConfig& c, int N) {
   if (c.mfix && !c.merge) return false;
   if (c.matomic && c.mfix) return false;
   if ((c.matomic || c.mfix) && !((c.cf == 1 || c.cf == 2) && (c.rpb == 2 || c.rpb == 4))) return false;
+  if (c.bins) {  // BinPlan: full-warp cfg plus sub-warp twins (sub 16 / 8, LDG) at N <= 32
+    if (c.sub != 32 || c.tile != 32 || !c.ldg || c.half || c.max || c.split || c.swizzle || c.merge) return false;
+    if (!kernels::pick_crc(c.cf, c.rpb, c.vec, c.ldg, 32) || N % c.vec != 0) return false;
+    if (N <= 32)
+      for (int sub : {16, 8}) {
+        const KernelConfig s = bin_sub_config(c, sub, N);
+        if (!kernels::pick_crc(s.cf, s.rpb, s.vec, s.ldg, sub) || N % s.vec != 0) return false;
+      }
+    return true;
+  }
   if (c.merge)  // the set instantiated by kernels::pick_merge (gpu/merge_spmm.cuh): SUB 32 with CF 1/2/4/8 and VEC 1/2/4
                 // (not CF 8 with VEC 4), SUB 16/8 with CF/VEC 1-2 (D-161); RPB 1/2/4/8/16
     return c.merge >= 1 && c.tile == 32 && !c.half && !c.max && !c.split && !c.swizzle && c.ldg &&
@@ -552,7 +578,7 @@ inline const void* kernel_ptr(const KernelConfig& c) {
 inline cudaError_t launch_gespmm(const KernelConfig& cfg, int M, int N, const int* rowptr, const int* colind,
                                  const float* val, const float* B, float* C, const int* perm = nullptr,
                                  cudaStream_t stream = 0) {
-  if (!config_valid(cfg, N) || (cfg.swizzle && !perm) || cfg.split || cfg.half || cfg.merge)  // own launchers
+  if (!config_valid(cfg, N) || (cfg.swizzle && !perm) || cfg.split || cfg.bins || cfg.half || cfg.merge)  // own launchers
     return cudaErrorInvalidValue;
   if (M == 0 || N == 0) return cudaSuccess;
   const dim3 grid = grid_of(cfg, M, N), block = block_of(cfg);
@@ -681,6 +707,121 @@ class SplitPlan {
   int *short_ = nullptr, *short_sorted_ = nullptr, *long_ = nullptr, *off_ = nullptr, *crow_ = nullptr, *ccol_ = nullptr;
   float *cval_ = nullptr, *partial_ = nullptr;
   int n_short_ = 0, n_long_ = 0, n_chunks_ = 0, max_n_ = 0;
+};
+
+// ---------------------------------------------------------------- row binning (A1)
+// Rows are binned by length: B1 0-8 (empty rows fold in: crc writes zeros), B2 9-16, B3 17-kSplitChunk,
+// B4 longer (chunked exactly like SplitPlan). Each bin is sorted longest first. At N <= 32, B1 / B2 run on
+// 8 / 16-lane sub-warps (bin_sub_config) and B3 on full warps; at N > 32 sub-warps are invalid, so B1-B3 are
+// one longest-first launch (= split + swizzle). All launches reuse the crc kernel with a row list, on one
+// stream in a fixed order, no atomics.
+class BinPlan {
+ public:
+  BinPlan() = default;
+  BinPlan(const BinPlan&) = delete;
+  BinPlan& operator=(const BinPlan&) = delete;
+  ~BinPlan() { release(); }
+
+  // Built from the host CSR; max_n sizes the partial buffer. Returns build + upload time in ms.
+  float build(int M, const int* rowptr, const int* colind, const float* val, int max_n) {
+    release();
+    const auto t0 = std::chrono::steady_clock::now();  // uploads are synchronous: this covers them
+    std::vector<int> bin[4], longs, off{0}, crow{0}, ccol;  // bin[1..3] used
+    std::vector<float> cval;
+    for (int i = 0; i < M; ++i) {
+      const int lo = rowptr[i], hi = rowptr[i + 1], len = hi - lo;
+      if (len <= kSplitChunk) {
+        bin[len <= 8 ? 1 : len <= 16 ? 2 : 3].push_back(i);
+        continue;
+      }
+      longs.push_back(i);
+      for (int p = lo; p < hi; p += kSplitChunk) crow.push_back(crow.back() + std::min(kSplitChunk, hi - p));
+      ccol.insert(ccol.end(), colind + lo, colind + hi);
+      cval.insert(cval.end(), val + lo, val + hi);
+      off.push_back(int(crow.size()) - 1);
+    }
+    auto longest_first = [&](std::vector<int>& v) {  // ties keep row order
+      std::stable_sort(v.begin(), v.end(), [&](int a, int b) { return rowptr[a + 1] - rowptr[a] > rowptr[b + 1] - rowptr[b]; });
+    };
+    std::vector<int> all;
+    for (int b = 1; b <= 3; ++b) all.insert(all.end(), bin[b].begin(), bin[b].end());
+    longest_first(all);
+    for (int b = 1; b <= 3; ++b) longest_first(bin[b]);
+    for (int b = 1; b <= 3; ++b) n_bin_[b] = int(bin[b].size());
+    n_all_ = int(all.size());
+    n_long_ = int(longs.size());
+    n_chunks_ = int(crow.size()) - 1;
+    auto up = [](auto*& d, const auto& h) {
+      if (h.empty()) return;
+      cudaMalloc(&d, sizeof(h[0]) * h.size());
+      cudaMemcpy(d, h.data(), sizeof(h[0]) * h.size(), cudaMemcpyHostToDevice);
+    };
+    for (int b = 1; b <= 3; ++b) up(bin_[b], bin[b]);
+    up(all_short_sorted_, all);
+    if (n_long_) {
+      up(long_, longs);
+      up(off_, off);
+      up(crow_, crow);
+      up(ccol_, ccol);
+      up(cval_, cval);
+      cudaMalloc(&partial_, sizeof(float) * size_t(n_chunks_) * size_t(max_n));
+    }
+    max_n_ = max_n;
+    return float(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  }
+  int n_bin(int b) const { return n_bin_[b]; }  // b = 1..3
+  int n_all_short() const { return n_all_; }
+  int n_long() const { return n_long_; }
+  int n_chunks() const { return n_chunks_; }
+  int max_n() const { return max_n_; }
+
+  // Enqueues the launches, in this order: chunks (B4), then N <= 32: B3 (cfg), B2 (sub 16), B1 (sub 8);
+  // N > 32: all short rows in one cfg launch; last reduce_chunks. Empty lists are skipped. The caller
+  // checks config_valid(cfg, N) with cfg.bins and N <= max_n().
+  void launch(const KernelConfig& cfg, int N, const int* rowptr, const int* colind, const float* val, const float* B,
+              float* C, cudaStream_t stream = 0) const {
+    KernelConfig c = cfg;
+    c.bins = false;
+    const kernels::CrcFn fn = kernels::pick_crc(c.cf, c.rpb, c.vec, c.ldg, 32);
+    const dim3 block = block_of(c);
+    if (n_chunks_)
+      fn<<<grid_of(c, n_chunks_, N), block, 0, stream>>>(n_chunks_, N, crow_, ccol_, cval_, B, partial_, nullptr);
+    if (N > 32) {
+      if (n_all_)
+        fn<<<grid_of(c, n_all_, N), block, 0, stream>>>(n_all_, N, rowptr, colind, val, B, C, all_short_sorted_);
+    } else {
+      if (n_bin_[3])
+        fn<<<grid_of(c, n_bin_[3], N), block, 0, stream>>>(n_bin_[3], N, rowptr, colind, val, B, C, bin_[3]);
+      for (int b = 2; b >= 1; --b) {
+        if (!n_bin_[b]) continue;
+        const int sub = b == 2 ? 16 : 8;
+        const KernelConfig s = bin_sub_config(c, sub, N);
+        kernels::pick_crc(s.cf, s.rpb, s.vec, s.ldg, sub)<<<grid_of(s, n_bin_[b], N), block_of(s), 0, stream>>>(
+            n_bin_[b], N, rowptr, colind, val, B, C, bin_[b]);
+      }
+    }
+    if (n_chunks_)
+      kernels::reduce_chunks<<<dim3(n_long_, (N + 127) / 128), 128, 0, stream>>>(n_long_, N, long_, off_, partial_, C);
+  }
+
+ private:
+  void release() {
+    for (void* p : {static_cast<void*>(bin_[1]), static_cast<void*>(bin_[2]), static_cast<void*>(bin_[3]),
+                    static_cast<void*>(all_short_sorted_), static_cast<void*>(long_), static_cast<void*>(off_),
+                    static_cast<void*>(crow_), static_cast<void*>(ccol_), static_cast<void*>(cval_),
+                    static_cast<void*>(partial_)})
+      if (p) cudaFree(p);
+    bin_[0] = bin_[1] = bin_[2] = bin_[3] = nullptr;
+    all_short_sorted_ = long_ = off_ = crow_ = ccol_ = nullptr;
+    cval_ = partial_ = nullptr;
+    n_bin_[0] = n_bin_[1] = n_bin_[2] = n_bin_[3] = 0;
+    n_all_ = n_long_ = n_chunks_ = 0;
+  }
+  int* bin_[4] = {nullptr, nullptr, nullptr, nullptr};
+  int *all_short_sorted_ = nullptr, *long_ = nullptr, *off_ = nullptr, *crow_ = nullptr, *ccol_ = nullptr;
+  float *cval_ = nullptr, *partial_ = nullptr;
+  int n_bin_[4] = {0, 0, 0, 0};
+  int n_all_ = 0, n_long_ = 0, n_chunks_ = 0, max_n_ = 0;
 };
 
 // Row swizzle (Sputnik): row ids sorted by length, longest first. Warps then take rows in that

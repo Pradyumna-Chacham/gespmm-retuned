@@ -47,6 +47,7 @@ def pooled(df: pd.DataFrame, backend: str, timing_mode: str | None = None) -> pd
         regs=("regs_per_thread", "first"), occ=("occ_theoretical", "first"), blocks_per_sm=("blocks_per_sm", "first"),
         waves=("waves", "median"))
     agg["split"] = agg["variant"].astype(str).str.contains("_sp1", regex=False).astype(int)  # long-row split (I-20)
+    agg["bins"] = agg["variant"].astype(str).str.contains("_bin1", regex=False).astype(int)  # row binning (A1)
     agg["sub"] = agg["variant"].astype(str).str.extract(r"_sub(\d+)")[0].fillna(32).astype(int)  # sub-warp (I-13)
     agg["tile"] = agg["variant"].astype(str).str.extract(r"_t(\d+)$")[0].fillna(32).astype(int)  # column tile (I-17)
     agg["merge"] = agg["variant"].astype(str).str.extract(r"_mp[fa]?(\d+)$")[0].fillna(0).astype(int)  # merge path (D-159; _mpf D-167, _mpa D-166)
@@ -55,7 +56,7 @@ def pooled(df: pd.DataFrame, backend: str, timing_mode: str | None = None) -> pd
 
 OPTIONAL_GPU_COLS = ("t_cusparse_best", "t_tuned", "t_tuned_nosw", "t_tuned_sw", "swizzle_preprocess_ms", "t_tuned_sp",
                      "split_preprocess_ms", "t_tuned_sub", "t_tuned_fullwarp", "t_tuned_t64", "t_best_vec1",
-                     "t_tuned_merge", "t_tuned_rowsplit", "merge_preprocess_ms")
+                     "t_tuned_merge", "t_tuned_rowsplit", "merge_preprocess_ms", "t_tuned_bin")
 
 
 def gpu_table(df: pd.DataFrame) -> pd.DataFrame:
@@ -86,7 +87,7 @@ def gpu_table(df: pd.DataFrame) -> pd.DataFrame:
             if len(sw_):  # sub-warp mapping vs the best full-warp config (N <= 32)
                 r["t_tuned_sub"] = sw_["t"].min()
                 r["t_tuned_fullwarp"] = full["t"].min() if len(full) else np.nan
-            plain = (ours["split"] != 1) & (ours["sub"] == 32) & (ours["tile"] == 32) & (ours["merge"] == 0)
+            plain = (ours["split"] != 1) & (ours["bins"] != 1) & (ours["sub"] == 32) & (ours["tile"] == 32) & (ours["merge"] == 0)
             ns = ours[(ours["swizzle"] != 1) & plain]
             if len(ns):
                 r["t_tuned_nosw"] = ns["t"].min()
@@ -94,6 +95,9 @@ def gpu_table(df: pd.DataFrame) -> pd.DataFrame:
             if len(sp):  # long-row split vs the best plain config
                 r["t_tuned_sp"] = sp["t"].min()
                 r["split_preprocess_ms"] = sp["preprocess_ms"].median()
+            bn = ours[ours["bins"] == 1]
+            if len(bn):  # row binning (A1)
+                r["t_tuned_bin"] = bn["t"].min()
             mp = ours[ours["merge"] > 0]
             if len(mp):  # merge path (D-159) vs the best row-split config of any kind
                 r["t_tuned_merge"] = mp["t"].min()
