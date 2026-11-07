@@ -29,6 +29,7 @@ def close(a, b, what, rtol=1e-4, atol=1e-5):
 
 
 def check(name, A: sp.csr_matrix, Ns, configs):
+    global failures
     g = Graph.from_scipy(A)
     ref = g.torch_csr()
     print(f"{name}: {A.shape[0]}x{A.shape[1]}, nnz {A.nnz}")
@@ -55,6 +56,17 @@ def check(name, A: sp.csr_matrix, Ns, configs):
             (gx,) = torch.autograd.grad(got, X, dY)
             close(got, want.detach(), f"N={N} {cfg} forward")
             close(gx, gx_ref, f"N={N} {cfg} backward (A^T)")
+            if isinstance(cfg, str) and cfg == "merge" or (isinstance(cfg, tuple) and len(cfg) == 5):
+                again = spmm(g, X, cfg)  # merge is deterministic: bitwise identical on a second run
+                same = torch.equal(got, again)
+                print(f"  {'ok  ' if same else 'FAIL'} N={N} {cfg} deterministic (second forward equal)")
+                failures += not same
+        try:
+            spmm(g, X, "merge", reduce="max")
+            print(f"  FAIL N={N} merge + max did not raise")
+            failures += 1
+        except ValueError:
+            print(f"  ok   N={N} merge + max raises ValueError")
 
 
 def main():
@@ -64,6 +76,7 @@ def main():
     torch.manual_seed(0)
     rng = np.random.default_rng(0)
     configs = ["selector", "paper", (1, 1, 4), (4, 16, 1), (8, 2, 2), (2, 4, 1, 8), (1, 2, 2, 16)]  # last two: sub-warp
+    configs += ["merge", (1, 2, 1, 32, 32), (2, 4, 2, 32, 128), (1, 1, 4, 32, 64), (1, 2, 2, 16, 32), (2, 2, 1, 8, 32)]  # merge path
     # rectangular, empty rows, one long row
     A = sp.random(300, 500, density=0.02, format="csr", random_state=1, dtype=np.float32)
     A = sp.vstack([A, sp.csr_matrix((5, 500), dtype=np.float32), sp.csr_matrix(rng.random((1, 500)).astype(np.float32))]).tocsr()

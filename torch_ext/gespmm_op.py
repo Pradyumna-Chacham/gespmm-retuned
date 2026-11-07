@@ -5,6 +5,12 @@
     Y = spmm(g, X)                       # A @ X, differentiable w.r.t. X (backward uses A^T)
     Y = spmm(g, X, config="paper")       # the paper's CF 2 / RPB 8 / VEC 1
     Y = spmm(g, X, config=(1, 4, 1))     # an explicit (cf, rpb, vec[, sub])
+    Y = spmm(g, X, config="merge")       # merge path (deterministic, sum only): MERGE = (1, 2, 2, 8, 32)
+    Y = spmm(g, X, config=(1, 2, 2, 8, 64))  # (cf, rpb, vec, sub, items): items 0 = row split, >= 1 = merge
+                                         # path with that many rows + nonzeros per segment
+
+Merge path keeps one plan per matrix (and per transpose) and items value, built lazily on first use and
+rebuilt when N outgrows it; do not use one Graph on two streams at once. reduce="max" needs row split.
 
 The default config is the learned selector compiled into include/selector_generated.hpp.
 The extension is built just-in-time on first use (cached under ~/.cache/torch_extensions).
@@ -12,7 +18,7 @@ The extension is built just-in-time on first use (cached under ~/.cache/torch_ex
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import torch
@@ -21,6 +27,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _REPO = os.path.dirname(_HERE)
 _ext = None
 PAPER = (2, 8, 1)
+MERGE = (1, 2, 2, 8, 32)  # (cf, rpb, vec, sub, items): D-168's single size 32; SUB 8 / VEC 2 at small N
 
 
 def ext():
@@ -38,7 +45,8 @@ def ext():
         incs = ([sel_dir] if sel_dir else []) + [os.path.join(_REPO, "include"), os.path.join(_REPO, "gpu")]
         h = hashlib.sha1()
         sel = os.path.join(sel_dir, "selector_generated.hpp") if sel_dir else os.path.join(_REPO, "include/selector_generated.hpp")
-        for path in (sel, *(os.path.join(_REPO, r) for r in ("include/features.hpp", "include/csr.hpp", "gpu/gespmm.cuh"))):
+        for path in (sel, *(os.path.join(_REPO, r) for r in ("include/features.hpp", "include/csr.hpp", "gpu/gespmm.cuh",
+                                                                   "gpu/merge_spmm.cuh", "include/merge_path.hpp"))):
             with open(path, "rb") as f:
                 h.update(f.read())
         stamp = f"-DGESPMM_HEADERS_SHA1={h.hexdigest()[:16]}"
@@ -73,6 +81,7 @@ class _Csr:
     M: int
     K: int
     feats: tuple  # (mean_deg, cov, frac_lt32, M) for the selector
+    _plans: dict = field(default_factory=dict, repr=False)  # requested items -> MergePlan
 
     @staticmethod
     def build(rowptr: np.ndarray, colind: np.ndarray, val: np.ndarray, K: int, device) -> "_Csr":
@@ -84,16 +93,32 @@ class _Csr:
         t = lambda a, dt: torch.as_tensor(np.ascontiguousarray(a), dtype=dt, device=device)  # noqa: E731
         return _Csr(t(rowptr, torch.int32), t(colind, torch.int32), t(val, torch.float32), M, K, feats)
 
-    def config(self, n: int, config) -> tuple[int, int, int, int]:
+    def config(self, n: int, config) -> tuple[int, int, int, int, int]:
+        """(cf, rpb, vec, sub, items) for width n; items 0 = row split, >= 1 = merge path."""
         if config == "selector":
-            return tuple(ext().select(*self.feats[:3], self.feats[3], n))
+            return (*ext().select(*self.feats[:3], self.feats[3], n), 0)
         if config == "paper":
-            return clamp(*PAPER, 32, n)
-        cfg = tuple(config)
-        return clamp(*cfg, n) if len(cfg) == 4 else clamp(*cfg, 32, n)  # (cf, rpb, vec[, sub])
+            return (*clamp(*PAPER, 32, n), 0)
+        cfg = MERGE if config == "merge" else tuple(config)
+        if len(cfg) == 5:
+            return (*clamp(*cfg[:4], n), int(cfg[4]))
+        return (*(clamp(*cfg, n) if len(cfg) == 4 else clamp(*cfg, 32, n)), 0)  # (cf, rpb, vec[, sub])
+
+    def _plan(self, items: int, n: int):
+        """The merge plan for this matrix and `items`, built on first use and rebuilt wider when n > its max_n."""
+        plan = self._plans.get(items)
+        if plan is None or plan.max_n < n:
+            max_n = max(plan.max_n if plan is not None else 0, 1 << (n - 1).bit_length())
+            plan = self._plans[items] = ext().merge_plan(self.rowptr, int(self.colind.numel()), items, max_n)
+        return plan
 
     def mm(self, B: torch.Tensor, config, reduce: str = "sum") -> torch.Tensor:
-        cf, rpb, vec, sub = self.config(B.shape[1], config)
+        cf, rpb, vec, sub, items = self.config(B.shape[1], config)
+        if items > 0:
+            if reduce == "max":
+                raise ValueError("merge path supports reduce='sum' only")
+            return ext().spmm_merge(self.rowptr, self.colind, self.val, B.contiguous(), self._plan(items, B.shape[1]),
+                                    cf, rpb, vec, sub)
         if reduce == "max":  # max kernels: full warps, CF <= 4 (gespmm.cuh, pick_crc_max)
             cf, sub = min(cf, 4), 32
         return ext().spmm(self.rowptr, self.colind, self.val, B.contiguous(), cf, rpb, vec, sub, reduce == "max")

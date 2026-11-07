@@ -364,6 +364,7 @@ class MergePlan {
               size_t budget_bytes = kMergeCarryBudget) {
     release();
     M_ = M;
+    max_n_ = max_n;  // set before the empty-matrix return, so callers see the width they asked for
     requested_items_ = items;
     const long long L = (long long)M + nnz;
     items = merge_items_for_budget(L, items, max_n, budget_bytes);
@@ -390,9 +391,9 @@ class MergePlan {
     cudaEventElapsedTime(&ms, e0, e1);
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
-    max_n_ = max_n;
     return ms;
   }
+  int rows() const { return M_; }
   int segments() const { return S_; }
   int items() const { return items_; }  // effective (after the budget)
   int requested_items() const { return requested_items_; }

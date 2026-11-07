@@ -3,13 +3,21 @@
 //
 //   spmm(rowptr int32[M+1], colind int32[nnz], val float32[nnz], B float32[K, N], cf, rpb, vec) -> C [M, N]
 //   spmm_max_backward(rowptr, colind, val, B, C, dC) -> dB [K, N]   (gradient of max aggregation)
+//   merge_plan(rowptr int32[M+1], nnz, items, max_n) -> MergePlan   (merge-path partition of one matrix; the
+//       object owns its device buffers and frees them when Python drops it)
+//   spmm_merge(rowptr, colind, val, B, plan, cf, rpb, vec, sub) -> C [M, N]   (merge-path SpMM, sum only,
+//       deterministic; N <= plan.max_n)
 //   select(mean_deg, cov, frac_lt32, M, N) -> [cf, rpb, vec, sub]
 // All tensors must be CUDA, contiguous, row-major. The kernel runs on PyTorch's current stream.
+// One plan's launches must not overlap (shared carry buffer and counters), so don't use one Graph's merge
+// plan on two streams at once.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 
 #include "gespmm.cuh"
+#include "merge_spmm.cuh"
+#include <memory>
 #include "selector_generated.hpp"
 
 namespace {
@@ -63,6 +71,46 @@ torch::Tensor spmm_max_backward(torch::Tensor rowptr, torch::Tensor colind, torc
   return dB;
 }
 
+std::unique_ptr<gespmm::MergePlan> merge_plan(torch::Tensor rowptr, int64_t nnz, int64_t items, int64_t max_n) {
+  check(rowptr, "rowptr", torch::kInt32);
+  TORCH_CHECK(rowptr.dim() == 1 && rowptr.numel() >= 1, "rowptr must be 1-D with M + 1 entries");
+  TORCH_CHECK(nnz >= 0, "nnz must be >= 0");
+  TORCH_CHECK(items >= 1, "items must be >= 1");
+  TORCH_CHECK(max_n >= 1, "max_n must be >= 1");
+  const c10::cuda::CUDAGuard guard(rowptr.device());
+  const int M = int(rowptr.numel()) - 1;
+  auto plan = std::make_unique<gespmm::MergePlan>();
+  plan->build(M, int(nnz), rowptr.data_ptr<int>(), int(items), int(max_n), at::cuda::getCurrentCUDAStream());
+  const cudaError_t e = cudaGetLastError();
+  TORCH_CHECK(e == cudaSuccess, "merge plan build failed: ", cudaGetErrorString(e));
+  return plan;
+}
+
+torch::Tensor spmm_merge(torch::Tensor rowptr, torch::Tensor colind, torch::Tensor val, torch::Tensor B,
+                         gespmm::MergePlan& plan, int64_t cf, int64_t rpb, int64_t vec, int64_t sub) {
+  check(rowptr, "rowptr", torch::kInt32);
+  check(colind, "colind", torch::kInt32);
+  check(val, "val", torch::kFloat32);
+  check(B, "B", torch::kFloat32);
+  TORCH_CHECK(B.dim() == 2, "B must be 2-D [K, N]");
+  TORCH_CHECK(colind.numel() == val.numel(), "colind and val differ in length");
+  const c10::cuda::CUDAGuard guard(B.device());
+  const int M = int(rowptr.numel()) - 1, N = int(B.size(1));
+  TORCH_CHECK(plan.rows() == M, "merge plan was built for ", plan.rows(), " rows, the matrix has ", M);
+  TORCH_CHECK(N <= plan.max_n(), "N=", N, " exceeds the merge plan's max_n=", plan.max_n());
+  gespmm::KernelConfig cfg{true, int(cf), int(rpb), int(vec), true, false};
+  cfg.sub = int(sub);
+  cfg.merge = plan.items();  // effective items (after the carry budget)
+  TORCH_CHECK(gespmm::config_valid(cfg, N), "invalid merge config cf=", cf, " rpb=", rpb, " vec=", vec, " sub=", sub,
+              " for N=", N);
+  auto C = torch::empty({M, N}, B.options());  // merge writes every row (empty rows as zeros)
+  plan.launch(cfg, N, rowptr.data_ptr<int>(), colind.data_ptr<int>(), val.data_ptr<float>(), B.data_ptr<float>(),
+              C.data_ptr<float>(), at::cuda::getCurrentCUDAStream());
+  const cudaError_t e = cudaGetLastError();
+  TORCH_CHECK(e == cudaSuccess, "merge spmm launch failed: ", cudaGetErrorString(e));
+  return C;
+}
+
 std::vector<int64_t> select_py(double mean_deg, double cov, double frac_lt32, int64_t M, int64_t N) {
   gespmm::Features f;
   f.mean_deg = mean_deg;
@@ -77,6 +125,14 @@ std::vector<int64_t> select_py(double mean_deg, double cov, double frac_lt32, in
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("spmm", &spmm, "C = A (CSR) @ B with our GE-SpMM kernel (max = true: C[i,j] = max_k a_ik B[k,j])");
+  py::class_<gespmm::MergePlan, std::unique_ptr<gespmm::MergePlan>>(m, "MergePlan")
+      .def_property_readonly("segments", &gespmm::MergePlan::segments)
+      .def_property_readonly("items", &gespmm::MergePlan::items)
+      .def_property_readonly("requested_items", &gespmm::MergePlan::requested_items)
+      .def_property_readonly("max_n", &gespmm::MergePlan::max_n)
+      .def_property_readonly("rows", &gespmm::MergePlan::rows);
+  m.def("merge_plan", &merge_plan, "merge-path partition of a CSR matrix (rows + nonzeros per segment = items)");
+  m.def("spmm_merge", &spmm_merge, "C = A (CSR) @ B by merge path with a prebuilt plan (sum, deterministic)");
   m.def("spmm_max_backward", &spmm_max_backward, "dB for max aggregation (gradient to each maximum's edge)");
   m.def("select", &select_py, "learned selector: (cf, rpb, vec, sub) for these features and N");
 }

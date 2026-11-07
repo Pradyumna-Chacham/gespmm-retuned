@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""End-to-end relevance (experiment X11): a 2-layer GCN (Kipf & Welling) trained with three
+"""End-to-end relevance (experiment X11): a 2-layer GCN (Kipf & Welling) trained with four
 aggregation backends, timed per training epoch and per aggregation call.
 
   python torch_ext/bench_gcn.py --out results/raw/X11/torch_gcn.csv [--graphs cora,citeseer,pubmed,grid_d16_cov1]
 
-Backends: ours with the learned selector, ours at the paper's CF 2 / RPB 8 / VEC 1, and
+Backends: ours with the learned selector, ours at the paper's CF 2 / RPB 8 / VEC 1, ours with merge path, and
 torch.sparse.mm on a CSR tensor (cuSPARSE). The adjacency is A_hat = D^-1/2 (A+I) D^-1/2 of each
 graph's structure. Node features and labels are random with the real datasets' dimensions: our
 graph files hold only the structure, and timing does not depend on feature values. Before timing,
@@ -29,13 +29,14 @@ from gespmm_op import Graph, spmm  # noqa: E402
 
 # (input feature width, classes) of the real datasets; synthetic graphs use 128 / 16
 DIMS = {"cora": (1433, 7), "citeseer": (3703, 6), "pubmed": (500, 3)}
+CONFIG = {"ours_selector": "selector", "ours_paper": "paper", "ours_merge": "merge"}
 WHERE = {"cora": "gnn", "citeseer": "gnn", "pubmed": "gnn"}
 
 
 def aggregate(backend, g, A_torch, H):
     if backend == "torch_sparse":
         return torch.sparse.mm(A_torch, H)
-    return spmm(g, H, "selector" if backend == "ours_selector" else "paper")
+    return spmm(g, H, CONFIG[backend])
 
 
 def epoch_fn(backend, g, A_torch, X, y, W1, W2, opt):
@@ -93,7 +94,7 @@ def main():
             W1_0 = torch.randn(f_in, hidden, device="cuda", generator=gen) * (1.0 / f_in ** 0.5)
             W2_0 = torch.randn(hidden, classes, device="cuda", generator=gen) * (1.0 / hidden ** 0.5)
             ref = None
-            for backend in ("torch_sparse", "ours_selector", "ours_paper"):
+            for backend in ("torch_sparse", "ours_selector", "ours_paper", "ours_merge"):
                 W1, W2 = W1_0.clone().requires_grad_(), W2_0.clone().requires_grad_()
                 opt = torch.optim.Adam([W1, W2], lr=0.01)
                 step = epoch_fn(backend, g, A_torch, X, y, W1, W2, opt)
@@ -112,11 +113,11 @@ def main():
                 ep = time_calls(step, a.epochs, a.warmup)
                 H1 = (X @ W1_0).contiguous()
                 ag = time_calls(lambda: aggregate(backend, g, A_torch, H1), 100, 10)
-                cfg = g.A.config(hidden, "selector" if backend == "ours_selector" else "paper") if backend != "torch_sparse" else ("", "", "")
+                cfg = g.A.config(hidden, CONFIG[backend]) if backend != "torch_sparse" else ("", "", "", "", "")
                 rows.append({"ts": f"{dt.datetime.now():%Y-%m-%dT%H:%M:%S}", "host": socket.gethostname(), "device": dev,
                              "exp_id": a.exp, "git_commit": commit, "torch": torch.__version__, "graph": name, "nodes": n,
                              "nnz": A_hat.nnz, "f_in": f_in, "hidden": hidden, "classes": classes, "backend": backend,
-                             "cf": cfg[0], "rpb": cfg[1], "vec": cfg[2], "correct": 1,
+                             "cf": cfg[0], "rpb": cfg[1], "vec": cfg[2], "sub": cfg[3], "items": cfg[4], "correct": 1,
                              "epoch_ms_med": float(np.median(ep)), "epoch_ms_p10": float(np.percentile(ep, 10)),
                              "epoch_ms_p90": float(np.percentile(ep, 90)), "agg_ms_med": float(np.median(ag)),
                              "agg_ms_min": float(ag.min()), "first_loss": check[0]})
