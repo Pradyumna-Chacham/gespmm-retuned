@@ -673,7 +673,7 @@ struct Bench {
     CUDA_OK(cudaDeviceSynchronize());
     kernels::TraceRec* none = nullptr;
     CUDA_OK(cudaMemcpyToSymbol(kernels::g_trace, &none, sizeof none));
-    std::vector<kernels::TraceRec> h(size_t(S));
+    std::vector<kernels::TraceRec> h(static_cast<size_t>(S));
     CUDA_OK(cudaMemcpy(h.data(), d_tr, sizeof(kernels::TraceRec) * size_t(S), cudaMemcpyDeviceToHost));
     cudaFree(d_tr);
     const std::string path = o.trace + "/" + name + "__" + v.label + "_sw0_N" + std::to_string(N) + ".trace";

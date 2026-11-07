@@ -357,7 +357,7 @@ int main() {
         const bool tsame = C.empty() || std::memcmp(untraced.data(), C.data(), C.size() * sizeof(float)) == 0;
         CHECK(tsame);
         if (!tsame) std::fprintf(stderr, "  %s N=%d traced output differs bitwise from untraced\n", cs.name.c_str(), N);
-        std::vector<kernels::TraceRec> rec(size_t(S));
+        std::vector<kernels::TraceRec> rec(static_cast<size_t>(S));
         CUDA_REQUIRE(cudaMemcpy(rec.data(), d_tr, sizeof(kernels::TraceRec) * size_t(S), cudaMemcpyDeviceToHost));
         cudaFree(d_tr);
         long long bad_rec = 0;
