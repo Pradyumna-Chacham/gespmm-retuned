@@ -49,6 +49,7 @@ struct KernelConfig {
   int tile = 32;       // nonzeros staged per round: 32, or 64 (I-17; fp32 sum, full warps)
   int merge = 0;       // merge path (D-159): rows + nonzeros per warp segment; 0 = row split (gpu/merge_spmm.cuh)
   bool matomic = false;  // merge only: atomicAdd ablation (non-deterministic; CF 1/2, RPB 2/4), label _mpa
+  bool mfix = false;     // merge only: two-kernel deterministic fix-up (merge_fixup_runs), label _mpf; excludes matomic
 
   // Columns covered by one block column.
   int cols_per_block() const { return sub * cf * vec; }
@@ -59,7 +60,7 @@ struct KernelConfig {
     return "crc_cf" + std::to_string(cf) + "_rpb" + std::to_string(rpb) + "_v" + std::to_string(vec) +
            "_ldg" + std::to_string(int(ldg)) + "_sw" + std::to_string(int(swizzle)) + (split ? "_sp1" : "") +
            (sub != 32 ? "_sub" + std::to_string(sub) : "") + (half ? "_f16" : "") + (max ? "_max" : "") + (tile != 32 ? "_t" + std::to_string(tile) : "") +
-           (merge ? (matomic ? "_mpa" : "_mp") + std::to_string(merge) : "");
+           (merge ? (matomic ? "_mpa" : mfix ? "_mpf" : "_mp") + std::to_string(merge) : "");
   }
 };
 
@@ -511,7 +512,9 @@ inline bool config_valid(const KernelConfig& c, int N) {
     return kernels::pick_naive(c.cf) && c.rpb >= 1 && c.rpb <= 32 && c.vec == 1 && !c.swizzle && c.sub == 32 && !c.half &&
            !c.max;
   if (c.matomic && !c.merge) return false;
-  if (c.matomic && !((c.cf == 1 || c.cf == 2) && (c.rpb == 2 || c.rpb == 4))) return false;
+  if (c.mfix && !c.merge) return false;
+  if (c.matomic && c.mfix) return false;
+  if ((c.matomic || c.mfix) && !((c.cf == 1 || c.cf == 2) && (c.rpb == 2 || c.rpb == 4))) return false;
   if (c.merge)  // the set instantiated by kernels::pick_merge (gpu/merge_spmm.cuh): SUB 32 with CF 1/2/4/8 and VEC 1/2/4
                 // (not CF 8 with VEC 4), SUB 16/8 with CF/VEC 1-2 (D-161); RPB 1/2/4/8/16
     return c.merge >= 1 && c.tile == 32 && !c.half && !c.max && !c.split && !c.swizzle && c.ldg &&

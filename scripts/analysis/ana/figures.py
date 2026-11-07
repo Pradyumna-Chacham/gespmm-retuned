@@ -858,6 +858,10 @@ def f24_timelines(raw_root: str, feats, fw: FigureWriter, max_pairs: int = 3) ->
     if t.empty:
         f.skipped = "no .trace files (X16: bench_gpu --trace)"
         return f
+    t = t[(t["kind"] == 0) & ~t["variant"].str.contains("_mp")]  # row traces only; merge traces go to F24b
+    if t.empty:
+        f.skipped = "no row-split .trace files (only merge-path traces)"
+        return f
     pairs = t.pivot_table(index=["matrix", "variant", "N"], columns="sw",
                           values=["makespan_us", "tail_share", "longest_warp_share", "longest_row"])
     pairs = pairs.dropna()
@@ -915,6 +919,72 @@ def f24_timelines(raw_root: str, feats, fw: FigureWriter, max_pairs: int = 3) ->
         txt += (f" Its longest row ({int(worst['longest_row'])} nonzeros) is one warp's work and alone takes "
                 f"{worst['longest_warp_sw1'] * 100:.0f}% of the swizzled kernel: no row order fixes that, only splitting long rows.")
     f.text = txt + (f" Median tail: {s['tail_sw0'].median() * 100:.0f}% unsorted, {s['tail_sw1'].median() * 100:.0f}% swizzled.")
+    return f
+
+
+def f24b_merge_timelines(raw_root: str, feats, fw: FigureWriter, max_pairs: int = 3) -> Finding:
+    from matplotlib.collections import LineCollection
+    from . import trace
+    f = Finding("F24b", "Row split vs merge path, per SM")
+    t = trace.load_all(raw_root)
+    if t.empty:
+        f.skipped = "no .trace files (bench_gpu --trace)"
+        return f
+    rows = t[(t["kind"] == 0) & (t["sw"] == 0) & ~t["variant"].str.contains("_mp")]
+    merge = t[t["kind"] == 1]
+    if rows.empty or merge.empty:
+        f.skipped = "no matrix traced with both a row-split and a merge-path kernel"
+        return f
+    pairs = []
+    for m in merge.itertuples():
+        base = m.variant.split("_sw")[0]  # the row-split twin of the merge config, else any row trace of the cell
+        cand = rows[(rows["matrix"] == m.matrix) & (rows["N"] == m.N)]
+        same = cand[cand["variant"] == base]
+        cand = same if len(same) else cand
+        if cand.empty:
+            continue
+        rs = cand.iloc[0]
+        pairs.append({"matrix": m.matrix, "N": m.N, "row_path": rs["path"], "merge_path": m.path, "row_variant": rs["variant"],
+                      "merge_variant": m.variant, "makespan_row": rs["makespan_us"], "makespan_merge": m.makespan_us,
+                      "tail_row": rs["tail_share"], "tail_merge": m.tail_share, "fix_share": m.fix_share})
+    if not pairs:
+        f.skipped = "no matrix traced with both a row-split and a merge-path kernel"
+        return f
+    s = pd.DataFrame(pairs).sort_values(["tail_row", "N"], ascending=False).drop_duplicates("matrix")
+    wiki = s[s["matrix"].str.contains("wiki-Talk")].head(1)
+    show = pd.concat([wiki, s[~s.index.isin(wiki.index)]]).head(max_pairs).reset_index(drop=True)
+    fig, axes = plt.subplots(len(show), 2, figsize=(7.0, 1.9 * len(show)), squeeze=False, sharey="row")
+    cmap = plt.get_cmap(SEQ)
+    for i, r in enumerate(show.itertuples()):
+        spans = [trace.read(r.row_path)[1], trace.read(r.merge_path)[1]]
+        tmax = max(int(x["t1"].max()) - int(x["t0"].min()) for x in spans)  # same axis for both panels
+        lmax = max(int(x["len"].max()) for x in spans) + 1
+        for j, rec in enumerate(spans):
+            ax = axes[i][j]
+            t0 = int(rec["t0"].min())
+            slot = pd.Series(np.arange(len(rec))).groupby(rec["sm"]).cumcount().values % 48
+            y = rec["sm"] + (slot + 0.5) / 48.0
+            segs = np.stack([np.column_stack([(rec["t0"] - t0) / 1e3, y]), np.column_stack([(rec["t1"] - t0) / 1e3, y])], axis=1)
+            col = cmap(0.25 + 0.75 * np.log1p(rec["len"]) / np.log1p(lmax))
+            ax.add_collection(LineCollection(segs, colors=col, linewidths=0.6))
+            k = int(np.argmax(rec["t1"] - rec["t0"]))
+            ax.plot([(int(rec["t0"][k]) - t0) / 1e3, (int(rec["t1"][k]) - t0) / 1e3], [y[k], y[k]], color=PAPER, lw=1.6)
+            ax.set_xlim(0, tmax / 1e3 * 1.02)
+            ax.set_ylim(0, rec["sm"].max() + 1)
+            ax.grid(False)
+            ax.set_title(f"{r.matrix}, N = {r.N}, {'merge path' if j else 'rows in order'}", fontsize=8)
+            if j == 0:
+                ax.set_ylabel("SM")
+            if i == len(show) - 1:
+                ax.set_xlabel("time (µs)")
+    fig.tight_layout(rect=(0, 0.04, 1, 1))
+    fig.text(0.5, 0.005, "one line per warp (column block 0); darker blue = more work; orange = the longest warp",
+             ha="center", fontsize=7, color=INK2)
+    f.files.append(fw.save(fig, "F24b_row_vs_merge_timelines", s))
+    parts = [f"{r.matrix} (N = {r.N}): rows {r.makespan_row:.0f} µs with a {r.tail_row * 100:.0f}% tail, merge path "
+             f"{r.makespan_merge:.0f} µs with a {r.tail_merge * 100:.0f}% tail, {r.fix_share * 100:.1f}% of merge warp time in the fix-up"
+             for r in show.itertuples()]
+    f.text = f"{len(s)} matrices traced with both kernels. " + "; ".join(parts) + "."
     return f
 
 

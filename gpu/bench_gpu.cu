@@ -22,6 +22,12 @@
 //   --merge-atomic         follow-up 1d also runs the atomic twin (`_mpa<items>`, kernel "merge_atomic") of every shortlist
 //                          config: atomicAdd instead of the carry fix-up, non-deterministic, zeroing of the carried rows
 //                          timed in the call. A comparison only: the cost of determinism (default off)
+//   --merge-fixup          follow-up 1d also runs the two-kernel twin (`_mpf<items>`, kernel "merge_fix") of every shortlist
+//                          config: the same carry buffer, added by a second kernel (merge_fixup_runs) instead of the last
+//                          arriving warp; deterministic and bit-identical to the fused kernel (default off)
+//   --trace DIR            (see below) also writes merge-path traces, `<matrix>__<label>_sw0_N<N>.trace` with the full
+//                          `_mp<items>` label, for the fused kernels merge_spmm TRACE covers (SUB 32, CF 1/2, RPB 2/4,
+//                          VEC 1/2/4): one record per segment, header count S and pad 1
 //   --ldg-ablation         re-run the fastest crc config of each N with the other LDG setting
 //   --exp ID               experiment id recorded in every row (default adhoc)
 //   --skip-existing        exit at once if <out>.done exists (resume after a failed array)
@@ -123,6 +129,7 @@ struct Options {
   int device = 0, warmup = 10, trials = 5, swizzle_top = -1, split_top = -1, tile64_top = -1, merge_top = -1;
   int merge_carry_mb = 512;  // --merge-carry-mb
   bool merge_atomic = false;  // --merge-atomic: follow-up 1d also runs each config's atomic twin
+  bool merge_fixup = false;  // --merge-fixup: follow-up 1d also runs each config's two-kernel (_mpf) twin
   bool merge_grid = false;  // --merge-grid: follow-up 1e, the full merge CF/VEC/RPB grid
   std::vector<int> merge_items;  // --merge-items: overrides the per-follow-up defaults (1d {64,256}, 1e {64,256,1024}) when non-empty
   double target_ms = 50;
@@ -178,6 +185,7 @@ bool parse_crc(const std::string& t, KernelConfig& c) {
     else if (std::sscanf(rest.c_str(), "_sp%d%n", &v, &m) == 1) c.split = v != 0;
     else if (std::sscanf(rest.c_str(), "_sub%d%n", &v, &m) == 1) c.sub = v;
     else if (std::sscanf(rest.c_str(), "_t%d%n", &v, &m) == 1) c.tile = v;
+    else if (std::sscanf(rest.c_str(), "_mpf%d%n", &v, &m) == 1) { c.merge = v; c.mfix = true; }
     else if (std::sscanf(rest.c_str(), "_mpa%d%n", &v, &m) == 1) { c.merge = v; c.matomic = true; }
     else if (std::sscanf(rest.c_str(), "_mp%d%n", &v, &m) == 1) c.merge = v;
     else return false;
@@ -278,6 +286,7 @@ Options parse_args(int argc, char** argv) {
     else if (k == "--merge-carry-mb") o.merge_carry_mb = std::atoi(val().c_str());
     else if (k == "--merge-grid") o.merge_grid = true;
     else if (k == "--merge-atomic") o.merge_atomic = true;
+    else if (k == "--merge-fixup") o.merge_fixup = true;
     else if (k == "--merge-items") {
       o.merge_items.clear();
       for (const auto& s : split(val())) o.merge_items.push_back(std::atoi(s.c_str()));
@@ -648,6 +657,41 @@ struct Bench {
     std::fprintf(stderr, "N=%-4d %-28s traced (swizzle %d) -> %s\n", N, label.c_str(), sw, path.c_str());
   }
 
+  // Merge-path twin of write_trace: one record per segment (column block 0), header count S, pad 1.
+  void write_merge_trace(const Variant& v, int N, const float* d_B, float* d_C) {
+    const KernelConfig& c = v.cfg;
+    if (!config_valid(c, N) || !kernels::pick_merge_traced(c.cf, c.rpb, c.vec, c.sub)) return;
+    MergePlan* mp = merge_plan(c.merge);
+    const int S = mp->segments();
+    if (S <= 0) return;
+    kernels::TraceRec* d_tr = nullptr;
+    CUDA_OK(cudaMalloc(&d_tr, sizeof(kernels::TraceRec) * size_t(S)));
+    CUDA_OK(cudaMemset(d_tr, 0, sizeof(kernels::TraceRec) * size_t(S)));
+    mp->launch(c, N, d_rowptr, d_colind, d_val, d_B, d_C, 0, true);  // warm-up, g_trace null
+    CUDA_OK(cudaMemcpyToSymbol(kernels::g_trace, &d_tr, sizeof d_tr));
+    mp->launch(c, N, d_rowptr, d_colind, d_val, d_B, d_C, 0, true);
+    CUDA_OK(cudaDeviceSynchronize());
+    kernels::TraceRec* none = nullptr;
+    CUDA_OK(cudaMemcpyToSymbol(kernels::g_trace, &none, sizeof none));
+    std::vector<kernels::TraceRec> h(size_t(S));
+    CUDA_OK(cudaMemcpy(h.data(), d_tr, sizeof(kernels::TraceRec) * size_t(S), cudaMemcpyDeviceToHost));
+    cudaFree(d_tr);
+    const std::string path = o.trace + "/" + name + "__" + v.label + "_sw0_N" + std::to_string(N) + ".trace";
+    std::error_code ec;
+    std::filesystem::create_directories(o.trace, ec);
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) {
+      std::fprintf(stderr, "bench_gpu: cannot write %s\n", path.c_str());
+      return;
+    }
+    const int hdr[4] = {S, N, prop.multiProcessorCount, 1};
+    std::fwrite("TRC1", 1, 4, f);
+    std::fwrite(hdr, sizeof hdr, 1, f);
+    std::fwrite(h.data(), sizeof(kernels::TraceRec), h.size(), f);
+    std::fclose(f);
+    std::fprintf(stderr, "N=%-4d %-28s traced (merge, %d segments) -> %s\n", N, v.label.c_str(), S, path.c_str());
+  }
+
   void finish(ResultRow& r, int N) const {
     r.gflops = gflops(A.nnz, N, r.time_ms_med);
     r.gbps_ideal = ideal_bytes(feat, N) / (r.time_ms_med * 1e6);
@@ -678,7 +722,7 @@ struct Bench {
       r.rpb = legacy::kPaperTileRow;
       r.vec = 1; r.ldg = 0; r.swizzle = 0;
     } else if (v.kind == Kind::Ours) {
-      r.kernel = v.cfg.merge ? (v.cfg.matomic ? "merge_atomic" : "merge") : v.cfg.crc ? "crc" : "naive";
+      r.kernel = v.cfg.merge ? (v.cfg.matomic ? "merge_atomic" : v.cfg.mfix ? "merge_fix" : "merge") : v.cfg.crc ? "crc" : "naive";
       r.cf = v.cfg.cf; r.rpb = v.cfg.rpb; r.vec = v.cfg.vec;
       r.ldg = v.cfg.ldg; r.swizzle = v.cfg.swizzle;
     }
@@ -810,6 +854,11 @@ struct Bench {
     if (!o.trace.empty()) {  // per-warp timelines (I-10); no timing rows
       if (v.kind == Kind::Ours && v.cfg.crc && !v.cfg.split && !v.cfg.merge && v.cfg.sub == 32) {
         for (int sw = 0; sw < 2; ++sw) write_trace(v, N, d_B, d_C, sw);
+        r.timing_mode = "trace";
+        csv->write(r);
+      } else if (v.kind == Kind::Ours && v.cfg.merge && !v.cfg.matomic && !v.cfg.mfix && !v.cfg.swizzle &&
+                 kernels::pick_merge_traced(v.cfg.cf, v.cfg.rpb, v.cfg.vec, v.cfg.sub)) {
+        write_merge_trace(v, N, d_B, d_C);  // merge path, fused, SUB 32 (sw0 only)
         r.timing_mode = "trace";
         csv->write(r);
       }
@@ -1143,6 +1192,12 @@ int main(int argc, char** argv) {
                 if (o.merge_atomic) {
                   c.matomic = true;
                   if (config_valid(c, N) && seen.insert(c.name()).second) b.run(ours(c), N, d_B, d_C, B, cr, hC.get());
+                  c.matomic = false;
+                }
+                if (o.merge_fixup) {
+                  c.mfix = true;
+                  if (config_valid(c, N) && seen.insert(c.name()).second) b.run(ours(c), N, d_B, d_C, B, cr, hC.get());
+                  c.mfix = false;
                 }
               }
     }

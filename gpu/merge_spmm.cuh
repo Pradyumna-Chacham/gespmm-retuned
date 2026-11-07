@@ -46,13 +46,19 @@ __global__ void merge_meta(int S, int M, int nnz, const int* __restrict__ rowptr
 // and a full warp would leave lanes without columns (the merge-path twin of sub-warp rows, I-13). Each
 // group of SUB lanes runs its own segment: its own row counter, its own shuffles (masked to the group,
 // width SUB). With SUB = 32 this is exactly the one-segment-per-warp kernel.
-template <int CF, int RPB, int VEC, bool LDG, int SUB = 32, bool ATOMIC = false>
+// MODE: 0 = fused fix-up (default, deterministic), 1 = atomic ablation (non-deterministic), 2 = two-kernel
+// fix-up: stops after the carry flush, merge_fixup_runs adds the carries (bit-identical to MODE 0).
+// TRACE (MODE 0 only): lane 0 of every segment group in column block 0 records a TraceRec in g_trace[s]
+// (t0, t1, first row, items, SM, ns spent from the first arrive to the end).
+template <int CF, int RPB, int VEC, bool LDG, int SUB = 32, int MODE = 0, bool TRACE = false>
 __global__ void __launch_bounds__(32 * RPB)
 merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __restrict__ colind,
            const float* __restrict__ val, const float* __restrict__ B, float* __restrict__ C,
            const int2* __restrict__ coord, float* __restrict__ carry, const int4* __restrict__ meta,
            int* __restrict__ counters) {
   static_assert(SUB == 32 || SUB == 16 || SUB == 8, "SUB must be 32, 16 or 8");
+  static_assert(MODE >= 0 && MODE <= 2, "MODE must be 0, 1 or 2");
+  static_assert(!TRACE || MODE == 0, "TRACE is for the fused kernel only");
   using V = typename VecT<VEC>::type;
   constexpr int kGroups = 32 / SUB;
   constexpr int kCols = SUB * CF * VEC;
@@ -64,6 +70,8 @@ merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __res
   const unsigned mask = SUB == 32 ? 0xffffffffu : unsigned(((1ull << SUB) - 1ull) << (grp * SUB));  // this segment's lanes
   const int s = (blockIdx.x * RPB + threadIdx.y) * kGroups + grp;
   if (s >= S) return;  // a group's lanes leave together; shuffles below only involve the group
+  unsigned long long t0 = 0;
+  if constexpr (TRACE) t0 = global_ns();
   const int col0 = blockIdx.y * kCols + lane * VEC;
   const bool full = (blockIdx.y + 1) * kCols <= N;
   const int2 c0 = coord[s], c1 = coord[s + 1];
@@ -91,7 +99,7 @@ merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __res
   };
   // A row that ends in this segment. ATOMIC: the head row (started in an earlier segment) is added.
   auto flush_row = [&](int row) {
-    if constexpr (ATOMIC) {
+    if constexpr (MODE == 1) {
       if (row == c0.x && m.w >= 0) {
         flush_atomic(C + size_t(row) * N + col0);
         return;
@@ -129,11 +137,12 @@ merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __res
     flush_row(r);
     ++r;
   }
-  if constexpr (ATOMIC) {
+  if constexpr (MODE == 1) {
     if (m.x >= 0) flush_atomic(C + size_t(m.x) * N + col0);  // the unfinished last row: added, no carry
     return;  // no arrive calls
   }
   if (m.x >= 0) flush(carry + size_t(s) * N + col0);  // the unfinished last row (tail run)
+  if constexpr (MODE == 2) return;  // merge_fixup_runs adds the carries
 
   // Segments first .. owner-1 carry for `row`, `owner` writes its part with "=". Every participant calls
   // this after its writes (all lanes of the group); the last to arrive adds the carries into the row.
@@ -161,8 +170,34 @@ merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __res
       if (lane == 0) *cnt = 0;  // self-reset; the next launch is stream-ordered
     }
   };
+  unsigned long long t_before = 0;
+  if constexpr (TRACE) t_before = global_ns();
   if (m.w >= 0) arrive(m.w, s, c0.x);  // head: s owns its first row, which started in segment m.w
   if (m.x >= 0) arrive(m.y, m.z, m.x);  // tail
+  if constexpr (TRACE) {
+    if (lane == 0 && blockIdx.y == 0 && g_trace) {
+      const unsigned long long t1 = global_ns();
+      const unsigned long long fix = (m.w >= 0 || m.x >= 0) ? t1 - t_before : 0ull;
+      g_trace[s] = TraceRec{t0, t1, c0.x, c1.y - c0.y, sm_id(), int(fix > (unsigned long long)INT_MAX ? (unsigned long long)INT_MAX : fix)};
+    }
+  }
+}
+
+// Two-kernel fix-up (MODE 2): block (s, column chunk) returns unless s is the first segment of a carried
+// run; then C[r][col] += carries of segments s .. owner-1, summed in segment order from 0 (the same
+// arithmetic as the fused finisher, so the output is bit-identical to MODE 0).
+__global__ void merge_fixup_runs(int S, int N, const int4* __restrict__ meta, const float* __restrict__ carry,
+                                 float* __restrict__ C) {
+  const int s = blockIdx.x;
+  if (s >= S) return;
+  const int4 m = meta[s];
+  if (!(m.x >= 0 && m.y == s)) return;
+  const int col = blockIdx.y * 128 + threadIdx.x;
+  if (col >= N) return;
+  float sum = 0.0f;
+  for (int t = s; t < m.z; ++t) sum += carry[size_t(t) * N + col];
+  float* cr = C + size_t(m.x) * N + col;
+  *cr = *cr + sum;
 }
 
 // ATOMIC ablation: zero each carried row once (by the first segment of its tail run) before the atomic
@@ -228,41 +263,72 @@ inline MergeFn pick_merge(int cf, int rpb, int vec, int sub = 32) {
 
 // ATOMIC kernels (non-deterministic ablation): CF 1 / 2 x RPB 2 / 4 x VEC 1 / 2 / 4 at SUB 32, VEC 1 / 2 at
 // SUB 16 / 8 (28 kernels); nullptr elsewhere.
-template <int CF, int RPB, int SUB>
+template <int CF, int RPB, int SUB, int MODE>
 MergeFn pick_merge_atomic_vec(int vec) {
   switch (vec) {
-    case 1: return &merge_spmm<CF, RPB, 1, true, SUB, true>;
-    case 2: return &merge_spmm<CF, RPB, 2, true, SUB, true>;
+    case 1: return &merge_spmm<CF, RPB, 1, true, SUB, MODE>;
+    case 2: return &merge_spmm<CF, RPB, 2, true, SUB, MODE>;
     case 4:
-      if constexpr (SUB == 32) return &merge_spmm<CF, RPB, 4, true, 32, true>;
+      if constexpr (SUB == 32) return &merge_spmm<CF, RPB, 4, true, 32, MODE>;
       else return nullptr;
     default: return nullptr;
   }
 }
 
-template <int CF, int SUB>
+template <int CF, int SUB, int MODE>
 MergeFn pick_merge_atomic_rpb(int rpb, int vec) {
   switch (rpb) {
-    case 2: return pick_merge_atomic_vec<CF, 2, SUB>(vec);
-    case 4: return pick_merge_atomic_vec<CF, 4, SUB>(vec);
+    case 2: return pick_merge_atomic_vec<CF, 2, SUB, MODE>(vec);
+    case 4: return pick_merge_atomic_vec<CF, 4, SUB, MODE>(vec);
     default: return nullptr;
   }
 }
 
-template <int SUB>
+template <int SUB, int MODE>
 MergeFn pick_merge_atomic_sub(int cf, int rpb, int vec) {
   switch (cf) {
-    case 1: return pick_merge_atomic_rpb<1, SUB>(rpb, vec);
-    case 2: return pick_merge_atomic_rpb<2, SUB>(rpb, vec);
+    case 1: return pick_merge_atomic_rpb<1, SUB, MODE>(rpb, vec);
+    case 2: return pick_merge_atomic_rpb<2, SUB, MODE>(rpb, vec);
     default: return nullptr;
   }
 }
 
-inline MergeFn pick_merge_atomic(int cf, int rpb, int vec, int sub = 32) {
+template <int MODE>
+MergeFn pick_merge_mode(int cf, int rpb, int vec, int sub) {
   switch (sub) {
-    case 32: return pick_merge_atomic_sub<32>(cf, rpb, vec);
-    case 16: return pick_merge_atomic_sub<16>(cf, rpb, vec);
-    case 8: return pick_merge_atomic_sub<8>(cf, rpb, vec);
+    case 32: return pick_merge_atomic_sub<32, MODE>(cf, rpb, vec);
+    case 16: return pick_merge_atomic_sub<16, MODE>(cf, rpb, vec);
+    case 8: return pick_merge_atomic_sub<8, MODE>(cf, rpb, vec);
+    default: return nullptr;
+  }
+}
+inline MergeFn pick_merge_atomic(int cf, int rpb, int vec, int sub = 32) { return pick_merge_mode<1>(cf, rpb, vec, sub); }
+// Two-kernel fix-up (MODE 2): the same 28 kernels as the atomic set.
+inline MergeFn pick_merge_fix(int cf, int rpb, int vec, int sub = 32) { return pick_merge_mode<2>(cf, rpb, vec, sub); }
+
+// Traced fused kernels (MODE 0, SUB 32): CF 1 / 2 x RPB 2 / 4 x VEC 1 / 2 / 4 (12 kernels); nullptr elsewhere.
+template <int CF, int RPB>
+MergeFn pick_merge_traced_vec(int vec) {
+  switch (vec) {
+    case 1: return &merge_spmm<CF, RPB, 1, true, 32, 0, true>;
+    case 2: return &merge_spmm<CF, RPB, 2, true, 32, 0, true>;
+    case 4: return &merge_spmm<CF, RPB, 4, true, 32, 0, true>;
+    default: return nullptr;
+  }
+}
+template <int CF>
+MergeFn pick_merge_traced_rpb(int rpb, int vec) {
+  switch (rpb) {
+    case 2: return pick_merge_traced_vec<CF, 2>(vec);
+    case 4: return pick_merge_traced_vec<CF, 4>(vec);
+    default: return nullptr;
+  }
+}
+inline MergeFn pick_merge_traced(int cf, int rpb, int vec, int sub = 32) {
+  if (sub != 32) return nullptr;
+  switch (cf) {
+    case 1: return pick_merge_traced_rpb<1>(rpb, vec);
+    case 2: return pick_merge_traced_rpb<2>(rpb, vec);
     default: return nullptr;
   }
 }
@@ -272,6 +338,7 @@ inline MergeFn pick_merge_atomic(int cf, int rpb, int vec, int sub = 32) {
 // The SpMM kernel a merge config launches, for cudaFuncGetAttributes / occupancy queries (bench_gpu).
 inline const void* merge_kernel_ptr(const KernelConfig& c) {
   return reinterpret_cast<const void*>(c.matomic ? kernels::pick_merge_atomic(c.cf, c.rpb, c.vec, c.sub)
+                                        : c.mfix ? kernels::pick_merge_fix(c.cf, c.rpb, c.vec, c.sub)
                                                  : kernels::pick_merge(c.cf, c.rpb, c.vec, c.sub));
 }
 
@@ -328,18 +395,23 @@ class MergePlan {
   int requested_items() const { return requested_items_; }
   int max_n() const { return max_n_; }
 
-  // Enqueues the SpMM (fix-up fused in). The caller checks config_valid(cfg, N) and N <= max_n(). Launches
-  // of one plan must not overlap (shared carry buffer and counters).
+  // Enqueues the SpMM (fix-up fused in; cfg.mfix: a second kernel adds the carries). The caller checks
+  // config_valid(cfg, N) and N <= max_n(). Launches of one plan must not overlap (shared carry buffer and
+  // counters). traced: the fused kernel that records one TraceRec per segment into g_trace (only configs
+  // pick_merge_traced covers; not with matomic / mfix).
   void launch(const KernelConfig& cfg, int N, const int* rowptr, const int* colind, const float* val, const float* B,
-              float* C, cudaStream_t stream = 0) const {
+              float* C, cudaStream_t stream = 0, bool traced = false) const {
     if (S_ == 0 || N == 0) return;
-    kernels::MergeFn fn = cfg.matomic ? kernels::pick_merge_atomic(cfg.cf, cfg.rpb, cfg.vec, cfg.sub)
-                                      : kernels::pick_merge(cfg.cf, cfg.rpb, cfg.vec, cfg.sub);
+    kernels::MergeFn fn = traced       ? kernels::pick_merge_traced(cfg.cf, cfg.rpb, cfg.vec, cfg.sub)
+                          : cfg.matomic ? kernels::pick_merge_atomic(cfg.cf, cfg.rpb, cfg.vec, cfg.sub)
+                          : cfg.mfix    ? kernels::pick_merge_fix(cfg.cf, cfg.rpb, cfg.vec, cfg.sub)
+                                        : kernels::pick_merge(cfg.cf, cfg.rpb, cfg.vec, cfg.sub);
     if (cfg.matomic)  // zero only the carried rows, then add into C (non-deterministic ablation)
       kernels::merge_zero_carried<<<(S_ + 7) / 8, 256, 0, stream>>>(S_, N, meta_, C);
     const int cols = cfg.sub * cfg.cf * cfg.vec, per_block = cfg.rpb * (32 / cfg.sub);  // segments per block
     fn<<<dim3((S_ + per_block - 1) / per_block, (N + cols - 1) / cols), dim3(32, cfg.rpb), 0, stream>>>(
         S_, M_, N, rowptr, colind, val, B, C, coord_, carry_, meta_, counters_);
+    if (cfg.mfix) kernels::merge_fixup_runs<<<dim3(S_, (N + 127) / 128), 128, 0, stream>>>(S_, N, meta_, carry_, C);
   }
 
  private:

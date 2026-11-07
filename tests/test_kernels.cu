@@ -116,6 +116,7 @@ int main() {
   const std::vector<int> Ns = {1, 4, 7, 16, 32, 33, 64, 100, 128, 129, 512};
   const auto configs = all_configs();
   int64_t launches = 0, rejected = 0;
+  bool traced_done = false;  // the traced merge kernel is checked once (first matrix with segments, smallest N)
 
   for (const Case& cs : make_cases()) {
     const Csr& A = cs.A;
@@ -304,6 +305,21 @@ int main() {
               CHECK(same);
               if (!same)
                 std::fprintf(stderr, "  %s N=%d %s: second launch differs bitwise\n", cs.name.c_str(), N, mc.name().c_str());
+              KernelConfig fc = mc;  // two-kernel twin: bit-identical to the fused output just checked (C)
+              fc.mfix = true;
+              if (config_valid(fc, N)) {
+                CHECK(kernels::pick_merge_fix(fc.cf, fc.rpb, fc.vec, fc.sub) != nullptr);
+                const std::vector<float> fused = C;
+                CUDA_REQUIRE(cudaMemset(d_C, 0xFF, size_t(A.M) * N * sizeof(float)));
+                mplans[k].launch(fc, N, d_rowptr, d_colind, d_val, d_B, d_C);
+                CUDA_REQUIRE(cudaGetLastError());
+                check_output(fc.name());
+                const bool fsame = C.empty() || std::memcmp(fused.data(), C.data(), C.size() * sizeof(float)) == 0;
+                CHECK(fsame);
+                if (!fsame)
+                  std::fprintf(stderr, "  %s N=%d %s: differs bitwise from the fused kernel\n", cs.name.c_str(), N,
+                               fc.name().c_str());
+              }
               KernelConfig ac = mc;  // atomic twin: no bitwise check (summation order varies)
               ac.matomic = true;
               if (config_valid(ac, N)) {
@@ -316,6 +332,40 @@ int main() {
                 }
               }
             }
+      if (!traced_done && N == Ns[0] && mplans[0].segments() > 0) {  // traced fused kernel: same output, sane records
+        traced_done = true;
+        KernelConfig tc{true, 1, 2, 1, true, false};
+        tc.merge = merge_items[0];
+        CHECK(config_valid(tc, N));
+        CHECK(kernels::pick_merge_traced(tc.cf, tc.rpb, tc.vec, tc.sub) != nullptr);
+        CUDA_REQUIRE(cudaMemset(d_C, 0xFF, size_t(A.M) * N * sizeof(float)));
+        mplans[0].launch(tc, N, d_rowptr, d_colind, d_val, d_B, d_C);
+        CUDA_REQUIRE(cudaGetLastError());
+        check_output(tc.name());
+        const std::vector<float> untraced = C;
+        const int S = mplans[0].segments();
+        kernels::TraceRec* d_tr = nullptr;
+        CUDA_REQUIRE(cudaMalloc(&d_tr, sizeof(kernels::TraceRec) * size_t(S)));
+        CUDA_REQUIRE(cudaMemset(d_tr, 0, sizeof(kernels::TraceRec) * size_t(S)));
+        CUDA_REQUIRE(cudaMemcpyToSymbol(kernels::g_trace, &d_tr, sizeof d_tr));
+        CUDA_REQUIRE(cudaMemset(d_C, 0xFF, size_t(A.M) * N * sizeof(float)));
+        mplans[0].launch(tc, N, d_rowptr, d_colind, d_val, d_B, d_C, 0, true);
+        CUDA_REQUIRE(cudaGetLastError());
+        check_output(tc.name() + "_traced");
+        kernels::TraceRec* none = nullptr;
+        CUDA_REQUIRE(cudaMemcpyToSymbol(kernels::g_trace, &none, sizeof none));
+        const bool tsame = C.empty() || std::memcmp(untraced.data(), C.data(), C.size() * sizeof(float)) == 0;
+        CHECK(tsame);
+        if (!tsame) std::fprintf(stderr, "  %s N=%d traced output differs bitwise from untraced\n", cs.name.c_str(), N);
+        std::vector<kernels::TraceRec> rec(size_t(S));
+        CUDA_REQUIRE(cudaMemcpy(rec.data(), d_tr, sizeof(kernels::TraceRec) * size_t(S), cudaMemcpyDeviceToHost));
+        cudaFree(d_tr);
+        long long bad_rec = 0;
+        for (const kernels::TraceRec& t : rec) bad_rec += !(t.t0 > 0 && t.t1 >= t.t0);
+        CHECK(bad_rec == 0);
+        if (bad_rec)
+          std::fprintf(stderr, "  %s: %lld of %d trace records have t1 < t0 or t0 == 0\n", cs.name.c_str(), bad_rec, S);
+      }
       for (int sub : {32, 8}) {  // capped plan: items raised by the budget
         if (sub == 8 && N > 32) continue;
         KernelConfig mc{true, 1, 4, 1, true, false};
@@ -334,6 +384,20 @@ int main() {
         CHECK(same);
         if (!same)
           std::fprintf(stderr, "  %s N=%d %s capped: second launch differs bitwise\n", cs.name.c_str(), N, mc.name().c_str());
+        KernelConfig fc = mc;  // two-kernel twin: bit-identical to the fused output just checked (C)
+        fc.mfix = true;
+        if (config_valid(fc, N)) {
+          const std::vector<float> fused = C;
+          CUDA_REQUIRE(cudaMemset(d_C, 0xFF, size_t(A.M) * N * sizeof(float)));
+          cap_plan.launch(fc, N, d_rowptr, d_colind, d_val, d_B, d_C);
+          CUDA_REQUIRE(cudaGetLastError());
+          check_output(fc.name() + "_cap");
+          const bool fsame = C.empty() || std::memcmp(fused.data(), C.data(), C.size() * sizeof(float)) == 0;
+          CHECK(fsame);
+          if (!fsame)
+            std::fprintf(stderr, "  %s N=%d %s capped: differs bitwise from the fused kernel\n", cs.name.c_str(), N,
+                         fc.name().c_str());
+        }
         KernelConfig ac = mc;  // atomic twin: no bitwise check (summation order varies)
         ac.matomic = true;
         if (config_valid(ac, N)) {
