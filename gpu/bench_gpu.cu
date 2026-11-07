@@ -14,7 +14,7 @@
 //   --bin-top K            re-run the K fastest crc configs of each N (full warps, sub 32) with row binning, `_bin1`
 //                          (BinPlan in gespmm.cuh: rows binned by length 0-8 / 9-16 / 17-512 / chunked; at N <= 32
 //                          the short bins run on 8 / 16-lane sub-warps, at N > 32 it equals split + swizzle;
-//                          default 3 with --autotune)
+//                          default 0, opt-in even with --autotune: D-169 dropped it from the selector)
 //   --merge-top K          K > 0 runs follow-up 1d, the fixed merge shortlist (D-164: CF {1,2} x RPB {2,4} x VEC {1,2,4}
 //                          x SUB {32,16,8}, no idle columns, SUB 16/8 only at N <= 32); K no longer counts
 //                          configs (default 3 with --autotune, else 0)
@@ -336,7 +336,7 @@ Options parse_args(int argc, char** argv) {
   if (o.matrix.empty() || o.out.empty()) throw std::runtime_error("--matrix and --out are required");
   if (o.swizzle_top < 0) o.swizzle_top = o.autotune ? 3 : 0;
   if (o.split_top < 0) o.split_top = o.autotune ? 3 : 0;
-  if (o.bin_top < 0) o.bin_top = o.autotune ? 3 : 0;
+  if (o.bin_top < 0) o.bin_top = 0;  // D-169: opt-in, not part of --autotune
   if (o.tile64_top < 0) o.tile64_top = o.autotune ? 3 : 0;
   if (o.merge_top < 0) o.merge_top = o.autotune ? 3 : 0;
   if (o.f16 && o.op_max) throw std::runtime_error("--precision f16 and --op max can't be combined (no fp16 max kernels)");
