@@ -14,7 +14,7 @@
 //   --merge-top K          K > 0 runs follow-up 1d, the fixed merge shortlist (D-164: CF {1,2} x RPB {2,4} x VEC {1,2,4}
 //                          x SUB {32,16,8}, no idle columns, SUB 16/8 only at N <= 32); K no longer counts
 //                          configs (default 3 with --autotune, else 0)
-//   --merge-items LIST     merge segment sizes; overrides both defaults (1d: 64,256; 1e: 64,256,1024)
+//   --merge-items LIST     merge segment sizes; overrides both defaults (1d: 32,128 per D-168; 1e: 64,256,1024)
 //   --merge-carry-mb MB    cap on one merge plan's device memory (default 512); items per segment is raised to fit and
 //                          logged. GPU merge rows put the effective items per segment in the CSV `chunk` column
 //   --merge-grid           with --autotune-style runs: follow-up 1e, every valid merge config (SUB x CF x VEC x RPB,
@@ -132,7 +132,7 @@ struct Options {
   bool merge_atomic = false;  // --merge-atomic: follow-up 1d also runs each config's atomic twin
   bool merge_fixup = false;  // --merge-fixup: follow-up 1d also runs each config's two-kernel (_mpf) twin
   bool merge_grid = false;  // --merge-grid: follow-up 1e, the full merge CF/VEC/RPB grid
-  std::vector<int> merge_items;  // --merge-items: overrides the per-follow-up defaults (1d {64,256}, 1e {64,256,1024}) when non-empty
+  std::vector<int> merge_items;  // --merge-items: overrides the per-follow-up defaults (1d {32,128}, 1e {64,256,1024}) when non-empty
   double target_ms = 50;
   bool autotune = false, ldg_ablation = false, skip_existing = false, profile = false;
   bool cold = false, graph = false, device_set = false;
@@ -1176,11 +1176,11 @@ int main(int argc, char** argv) {
       if (seen.insert(c.name()).second) b.run(ours(c), N, d_B, d_C, B, cr, hC.get());
     }
     // Follow-up 1d: merge path (D-159, D-164). A fixed shortlist, independent of the row-split ranking:
-    // SUB {32,16,8} x CF {1,2} x VEC {1,2,4} x RPB {2,4} x items (default {64,256}), no idle columns.
+    // SUB {32,16,8} x CF {1,2} x VEC {1,2,4} x RPB {2,4} x items (default {32,128}, D-168), no idle columns.
     // --merge-top K > 0 is only the on/off switch. At N >= 128 each config also runs its two-kernel twin (_mpf, D-167):
     // same bits as the fused kernel, faster where the serial last-arriver sum bounds the kernel (as-735, grid_d16).
     if (!o.f16 && !o.op_max && o.merge_top > 0) {
-      const std::vector<int> items1d = o.merge_items.empty() ? std::vector<int>{64, 256} : o.merge_items;
+      const std::vector<int> items1d = o.merge_items.empty() ? std::vector<int>{32, 128} : o.merge_items;
       for (int sub : {32, 16, 8})
         for (int cf : {1, 2})
           for (int vec : {1, 2, 4})
