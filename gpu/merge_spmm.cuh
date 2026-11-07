@@ -155,17 +155,20 @@ merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __res
     old = __shfl_sync(mask, old, 0, SUB);
     if (old == owner - first) {  // last of owner - first + 1 participants
       __threadfence();
+      // VEC-wide loads and stores, like flush (D-170: the scalar per-v loop used 1/VEC of each sector).
+      // Per column the arithmetic is unchanged: sum = 0, sum += carry[t] in segment order, C = C + sum
+      // (1.0f * x is exact), so the output stays bit-identical to merge_fixup_runs.
 #pragma unroll
       for (int c = 0; c < CF; ++c)
+        if (full || col0 + SUB * VEC * c < N) {  // N % VEC == 0, so a VEC group is all in or all out
+          float sum[VEC];
 #pragma unroll
-        for (int v = 0; v < VEC; ++v) {
-          const int col = col0 + SUB * VEC * c + v;
-          if (col < N) {
-            float sum = 0.0f;
-            for (int t = first; t < owner; ++t) sum += __ldcg(carry + size_t(t) * N + col);
-            float* cr = C + size_t(row) * N + col;
-            *cr = __ldcg(cr) + sum;
-          }
+          for (int v = 0; v < VEC; ++v) sum[v] = 0.0f;
+          for (int t = first; t < owner; ++t)
+            fma_vec(sum, 1.0f, __ldcg(reinterpret_cast<const V*>(carry + size_t(t) * N + col0 + SUB * VEC * c)));
+          float* cr = C + size_t(row) * N + col0 + SUB * VEC * c;
+          fma_vec(sum, 1.0f, __ldcg(reinterpret_cast<const V*>(cr)));
+          store_vec(cr, sum, static_cast<V*>(nullptr));
         }
       if (lane == 0) *cnt = 0;  // self-reset; the next launch is stream-ordered
     }
