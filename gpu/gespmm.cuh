@@ -507,18 +507,15 @@ inline NaiveFn pick_naive(int cf) {
 
 }  // namespace kernels
 
-// Config for a binned sub-warp launch (A1): cfg with `sub` lanes per row. Same clamp rule as clamp_config
-// in include/selector_generated.hpp (not included here); CF and VEC end up in {1, 2}, which pick_crc has.
+// Config for a binned sub-warp launch (A1): cfg's RPB / LDG with `sub` lanes per row, and CF / VEC chosen
+// from N alone so one block column covers N where it can (D-169: inheriting the full-warp CF 1 / VEC 1
+// left 8-lane rows covering 8 of 16-32 columns). VEC 2 if it divides N and sub*2 <= N, then
+// CF = clamp(N / (sub*VEC), 1, 2); both stay in {1, 2}, which pick_crc has for sub 8 / 16.
 inline KernelConfig bin_sub_config(KernelConfig c, int sub, int N) {
   c.bins = false;
   c.sub = sub;
-  c.cf = std::min(c.cf, 2);
-  c.vec = std::min(c.vec, 2);
-  while (c.sub * c.cf * c.vec > N && (c.cf > 1 || c.vec > 1)) {
-    if (c.vec > 1) c.vec /= 2;
-    else c.cf /= 2;
-  }
-  if (N % c.vec) c.vec = 1;
+  c.vec = (N % 2 == 0 && sub * 2 <= N) ? 2 : 1;
+  c.cf = std::max(1, std::min(2, N / (sub * c.vec)));
   return c;
 }
 
