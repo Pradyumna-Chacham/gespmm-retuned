@@ -23,7 +23,8 @@ POOLED_EXTRA = ["energy_mj_per_launch", "gflops_per_w", "power_w_avg", "sm_clock
 
 
 def is_ours(v: str) -> bool:
-    return v.startswith("crc_") or v.startswith("naive_")
+    # atomic merge twins (_mpa, D-166) are a non-deterministic comparison row, never a tuned candidate
+    return (v.startswith("crc_") or v.startswith("naive_")) and "_mpa" not in v
 
 
 def pooled(df: pd.DataFrame, backend: str, timing_mode: str | None = None) -> pd.DataFrame:
@@ -48,7 +49,7 @@ def pooled(df: pd.DataFrame, backend: str, timing_mode: str | None = None) -> pd
     agg["split"] = agg["variant"].astype(str).str.contains("_sp1", regex=False).astype(int)  # long-row split (I-20)
     agg["sub"] = agg["variant"].astype(str).str.extract(r"_sub(\d+)")[0].fillna(32).astype(int)  # sub-warp (I-13)
     agg["tile"] = agg["variant"].astype(str).str.extract(r"_t(\d+)$")[0].fillna(32).astype(int)  # column tile (I-17)
-    agg["merge"] = agg["variant"].astype(str).str.extract(r"_mp(\d+)$")[0].fillna(0).astype(int)  # merge path (D-159)
+    agg["merge"] = agg["variant"].astype(str).str.extract(r"_mp[fa]?(\d+)$")[0].fillna(0).astype(int)  # merge path (D-159; _mpf D-167, _mpa D-166)
     return agg
 
 

@@ -24,7 +24,8 @@
 //                          timed in the call. A comparison only: the cost of determinism (default off)
 //   --merge-fixup          follow-up 1d also runs the two-kernel twin (`_mpf<items>`, kernel "merge_fix") of every shortlist
 //                          config: the same carry buffer, added by a second kernel (merge_fixup_runs) instead of the last
-//                          arriving warp; deterministic and bit-identical to the fused kernel (default off)
+//                          arriving warp; deterministic and bit-identical to the fused kernel. Always on at N >= 128
+//                          (D-167); the flag adds the twins at N < 128 too (default off)
 //   --trace DIR            (see below) also writes merge-path traces, `<matrix>__<label>_sw0_N<N>.trace` with the full
 //                          `_mp<items>` label, for the fused kernels merge_spmm TRACE covers (SUB 32, CF 1/2, RPB 2/4,
 //                          VEC 1/2/4): one record per segment, header count S and pad 1
@@ -1176,7 +1177,8 @@ int main(int argc, char** argv) {
     }
     // Follow-up 1d: merge path (D-159, D-164). A fixed shortlist, independent of the row-split ranking:
     // SUB {32,16,8} x CF {1,2} x VEC {1,2,4} x RPB {2,4} x items (default {64,256}), no idle columns.
-    // --merge-top K > 0 is only the on/off switch.
+    // --merge-top K > 0 is only the on/off switch. At N >= 128 each config also runs its two-kernel twin (_mpf, D-167):
+    // same bits as the fused kernel, faster where the serial last-arriver sum bounds the kernel (as-735, grid_d16).
     if (!o.f16 && !o.op_max && o.merge_top > 0) {
       const std::vector<int> items1d = o.merge_items.empty() ? std::vector<int>{64, 256} : o.merge_items;
       for (int sub : {32, 16, 8})
@@ -1194,7 +1196,7 @@ int main(int argc, char** argv) {
                   if (config_valid(c, N) && seen.insert(c.name()).second) b.run(ours(c), N, d_B, d_C, B, cr, hC.get());
                   c.matomic = false;
                 }
-                if (o.merge_fixup) {
+                if (o.merge_fixup || N >= 128) {
                   c.mfix = true;
                   if (config_valid(c, N) && seen.insert(c.name()).second) b.run(ours(c), N, d_B, d_C, B, cr, hC.get());
                   c.mfix = false;
