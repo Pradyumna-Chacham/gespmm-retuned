@@ -5,7 +5,7 @@
     Y = spmm(g, X)                       # A @ X, differentiable w.r.t. X (backward uses A^T)
     Y = spmm(g, X, config="paper")       # the paper's CF 2 / RPB 8 / VEC 1
     Y = spmm(g, X, config=(1, 4, 1))     # an explicit (cf, rpb, vec[, sub])
-    Y = spmm(g, X, config="merge")       # merge path (deterministic, sum only): MERGE = (1, 2, 2, 8, 32)
+    Y = spmm(g, X, config="merge")       # merge path (deterministic, sum only): merge_config(N)
     Y = spmm(g, X, config=(1, 2, 2, 8, 64))  # (cf, rpb, vec, sub, items): items 0 = row split, >= 1 = merge
                                          # path with that many rows + nonzeros per segment
 
@@ -27,7 +27,13 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _REPO = os.path.dirname(_HERE)
 _ext = None
 PAPER = (2, 8, 1)
-MERGE = (1, 2, 2, 8, 32)  # (cf, rpb, vec, sub, items): D-168's single size 32; SUB 8 / VEC 2 at small N
+
+
+def merge_config(n: int) -> tuple[int, int, int, int, int]:
+    """(cf, rpb, vec, sub, items) of config="merge" at width n (D-171, from job 329227: within a median 1-2%
+    of the best items-32 merge config at N = 16, 32, 128 and 512). One segment size, D-168's 32, so each
+    matrix needs one plan."""
+    return (2, 2, 1, 8 if n <= 16 else 16 if n <= 32 else 32, 32)
 
 
 def ext():
@@ -99,7 +105,7 @@ class _Csr:
             return (*ext().select(*self.feats[:3], self.feats[3], n), 0)
         if config == "paper":
             return (*clamp(*PAPER, 32, n), 0)
-        cfg = MERGE if config == "merge" else tuple(config)
+        cfg = merge_config(n) if config == "merge" else tuple(config)
         if len(cfg) == 5:
             return (*clamp(*cfg[:4], n), int(cfg[4]))
         return (*(clamp(*cfg, n) if len(cfg) == 4 else clamp(*cfg, 32, n)), 0)  # (cf, rpb, vec[, sub])
@@ -109,6 +115,8 @@ class _Csr:
         plan = self._plans.get(items)
         if plan is None or plan.max_n < n:
             max_n = max(plan.max_n if plan is not None else 0, 1 << (n - 1).bit_length())
+            self._plans.pop(items, None)  # free the narrower plan before allocating the wider one
+            plan = None
             plan = self._plans[items] = ext().merge_plan(self.rowptr, int(self.colind.numel()), items, max_n)
         return plan
 

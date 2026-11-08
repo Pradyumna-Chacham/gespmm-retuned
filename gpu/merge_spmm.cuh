@@ -374,10 +374,14 @@ class MergePlan {
       std::fprintf(stderr, "merge plan: carry budget %zu MiB: items %d -> %d (%d segments, %zu MiB)\n",
                    budget_bytes >> 20, requested_items_, items, S_, (size_t(S_) * merge_bytes_per_segment(max_n)) >> 20);
     if (S_ == 0) return 0.0f;
-    cudaMalloc(&coord_, sizeof(int2) * size_t(S_ + 1));
-    cudaMalloc(&carry_, sizeof(float) * size_t(S_) * size_t(max_n));
-    cudaMalloc(&meta_, sizeof(int4) * size_t(S_));
-    cudaMalloc(&counters_, sizeof(int) * size_t(S_) * size_t((max_n + 7) / 8));  // narrowest column block: 8
+    // A failed allocation releases the plan (segments 0) and returns -1; cudaGetLastError then reports it.
+    if (cudaMalloc(&coord_, sizeof(int2) * size_t(S_ + 1)) != cudaSuccess ||
+        cudaMalloc(&carry_, sizeof(float) * size_t(S_) * size_t(max_n)) != cudaSuccess ||
+        cudaMalloc(&meta_, sizeof(int4) * size_t(S_)) != cudaSuccess ||
+        cudaMalloc(&counters_, sizeof(int) * size_t(S_) * size_t((max_n + 7) / 8)) != cudaSuccess) {  // narrowest column block: 8
+      release();
+      return -1.0f;
+    }
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0);
     cudaEventCreate(&e1);

@@ -13,6 +13,7 @@
 // plan on two streams at once.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
 
 #include "gespmm.cuh"
@@ -80,7 +81,18 @@ std::unique_ptr<gespmm::MergePlan> merge_plan(torch::Tensor rowptr, int64_t nnz,
   const c10::cuda::CUDAGuard guard(rowptr.device());
   const int M = int(rowptr.numel()) - 1;
   auto plan = std::make_unique<gespmm::MergePlan>();
-  plan->build(M, int(nnz), rowptr.data_ptr<int>(), int(items), int(max_n), at::cuda::getCurrentCUDAStream());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  // The plan allocates with cudaMalloc, outside PyTorch's caching allocator, so memory the cache holds
+  // can make it fail: on a failed allocation, empty the cache and try once more.
+  if (plan->build(M, int(nnz), rowptr.data_ptr<int>(), int(items), int(max_n), stream) < 0.0f) {
+    (void)cudaGetLastError();
+    c10::cuda::CUDACachingAllocator::emptyCache();
+    if (plan->build(M, int(nnz), rowptr.data_ptr<int>(), int(items), int(max_n), stream) < 0.0f) {
+      const cudaError_t e = cudaGetLastError();
+      TORCH_CHECK_WITH(OutOfMemoryError, false, "merge plan: cannot allocate M ", M, " + nnz ", nnz, " at items ", items,
+                       ", max_n ", max_n, " even after emptying the cache: ", cudaGetErrorString(e));
+    }
+  }
   const cudaError_t e = cudaGetLastError();
   TORCH_CHECK(e == cudaSuccess, "merge plan build failed: ", cudaGetErrorString(e));
   return plan;
