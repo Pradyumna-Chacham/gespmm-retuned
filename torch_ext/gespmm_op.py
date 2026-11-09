@@ -51,14 +51,17 @@ def ext():
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", f"{major}.{minor}")
         # torch's JIT cache keys on the .cu source and flags only, not on included headers: fold a
         # hash of the headers into the flags so a retrained selector or kernel change rebuilds.
-        # GESPMM_SELECTOR_DIR (as in CMake) puts another selector_generated.hpp ahead of include/.
+        # GESPMM_SELECTOR_DIR (as in CMake) puts another selector_generated.hpp (and rulebook_generated.hpp) ahead of include/.
         sel_dir = os.environ.get("GESPMM_SELECTOR_DIR", "")
         incs = ([sel_dir] if sel_dir else []) + [os.path.join(_REPO, "include"), os.path.join(_REPO, "gpu")]
         h = hashlib.sha1()
         sel = os.path.join(sel_dir, "selector_generated.hpp") if sel_dir else os.path.join(_REPO, "include/selector_generated.hpp")
-        for path in (sel, *(os.path.join(_REPO, r) for r in ("include/rulebook_generated.hpp", "include/features.hpp",
-                                                              "include/csr.hpp", "gpu/gespmm.cuh", "gpu/merge_spmm.cuh",
-                                                              "include/merge_path.hpp"))):
+        rul = os.path.join(sel_dir, "rulebook_generated.hpp") if sel_dir else ""
+        if not os.path.exists(rul):  # (the override may hold only the selector)
+            rul = os.path.join(_REPO, "include/rulebook_generated.hpp")
+        for path in (sel, rul, *(os.path.join(_REPO, r) for r in ("include/features.hpp",
+                                                                   "include/csr.hpp", "gpu/gespmm.cuh", "gpu/merge_spmm.cuh",
+                                                                   "include/merge_path.hpp"))):
             with open(path, "rb") as f:
                 h.update(f.read())
         stamp = f"-DGESPMM_HEADERS_SHA1={h.hexdigest()[:16]}"

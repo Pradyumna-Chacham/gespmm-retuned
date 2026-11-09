@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Fit, evaluate and export the rulebook selector (docs/PHASE3_IMPLEMENTATION.md section 6).
 
-  python scripts/analysis/train_rules.py [--raw results/raw] [--datasets ...] [--merge-data 'glob'] [--out ...]
+  python scripts/analysis/train_rules.py [--exp-prefix X] [--model train|all] [--raw results/raw] [--datasets ...]
+                                         [--merge-data 'glob'] [--out ...] [--header ...] [--cases ...]
 
-1. Row-split rules (R2-R4): coordinate descent on the training matrices of the autotune sweep (X2).
-2. R1 (merge or row split): coordinate descent on the merge-probe cells (job 329227's archive).
+1. Row-split rules (R2-R4): coordinate descent on the training matrices of the autotune sweep (X2, or Y2 of
+   campaign nov2026 with --exp-prefix Y); --model all fits on all matrices instead.
+2. R1 (merge or row split): coordinate descent on the merge cells (default: job 329227's archive; for nov2026
+   pass the Y2 rows, --merge-data 'results/raw/Y2/gpu_*.csv').
 3. Score held-out matrices against the kNN, the paper default and the best fixed config; leave-one-matrix-out.
 4. Write
      include/rulebook_generated.hpp   (bench_gpu --variants rulebook and the PyTorch op)
@@ -28,13 +31,23 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--raw", default=os.path.join(repo, "results", "raw"))
     ap.add_argument("--datasets", default=os.path.join(repo, "results", "datasets.csv"))
-    ap.add_argument("--merge-data", default=os.path.join(repo, "results", "archive", "p3vf-329227", "*.csv"))
+    ap.add_argument("--exp-prefix", default="", help="only experiments whose id starts with this (X: fb2026, Y: nov2026)")
+    ap.add_argument("--model", choices=["all", "train"], default="train",
+                    help="fit the row rules on the training split only (held-out numbers are honest; Y10 measures "
+                         "them) or on all matrices (the deployed model; held-out numbers are then in-sample)")
+    default_merge = os.path.join(repo, "results", "archive", "p3vf-329227", "*.csv")
+    ap.add_argument("--merge-data", default=default_merge)
+    ap.add_argument("--merge-split", action="store_true",
+                    help="with --model train, fit R1 on the training matrices' merge cells only (nov2026's Y2 covers the test matrices)")
     ap.add_argument("--out", default=os.path.join(repo, "results", "analysis", "rulebook"))
     ap.add_argument("--header", default=os.path.join(repo, "include", "rulebook_generated.hpp"))
     ap.add_argument("--cases", default=os.path.join(repo, "tests", "rulebook_cases.inc"))
     a = ap.parse_args()
 
-    df = load.main_rows(load.load_bench(a.raw))
+    df = load.load_bench(a.raw)
+    if a.exp_prefix:
+        df = df[df["exp"].str.startswith(a.exp_prefix)]
+    df = load.main_rows(df)
     feats = load.load_features(a.datasets)
     ds = selector.build(df, feats)
     if ds.samples.empty:
@@ -44,16 +57,21 @@ def main() -> int:
     if cells.empty:
         print("no merge cells found")
         return 1
-    ev = rules.evaluate(ds, df, cells)
+    ev = rules.evaluate(ds, df, cells, a.model, a.merge_split)
     p, h, mg = ev["params"], ev["held"], ev["merge"]
     gl_all, gl_tr = stats.geomean(ev["lomo"]["q_rulebook"]), stats.geomean(ev["lomo_train"]["q_rulebook"])
 
+    exp2 = (a.exp_prefix or "X") + "2"
+    probe = ("the merge probe" if a.merge_data == default_merge else f"merge cells from {a.merge_data}")
+    n_fit, m_fit = ((ev["n_train"], len(ev["train"])) if a.model == "train" else (ev["n_train"] + ev["n_test"], len(ev["train"]) + len(ev["test"])))
     meta = {"generated": dt.date.today().isoformat(),
-            "training data": f"X2 autotune sweep ({ev['n_train']} samples from {len(ev['train'])} training matrices) and the merge probe "
-                             f"({mg['n_cells']} cells from {mg['n_matrices']} matrices); provisional, refit on nov2026",
+            "training data": f"{exp2} autotune sweep ({n_fit} samples from {m_fit} {'training' if a.model == 'train' else 'all'} matrices) and {probe} "
+                             f"({mg['n_cells']} cells from {mg['n_matrices']} matrices)" + ("; provisional, refit on nov2026" if a.merge_data == default_merge else ""),
             "row part, geomean t_oracle/t_chosen": f"train {ev['q_train']:.3f}, held-out {ev['q_test']:.3f} ({ev['n_test']} samples from {len(ev['test'])} matrices), "
                                                    f"leave-one-matrix-out {gl_tr:.3f} (training matrices)",
             "R1 on the merge cells": f"{mg['rule']:.3f} (row only {mg['row_only']:.3f}, merge only {mg['merge_only']:.3f})"}
+    if a.model == "all":  # the deployed model has seen the test matrices: say so wherever the numbers appear
+        meta["model"] = "fitted on ALL matrices (training + test): the held-out and train numbers below are in-sample; use --model train for honest ones"
 
     os.makedirs(os.path.dirname(os.path.abspath(a.header)), exist_ok=True)
     with open(a.header, "w") as f:
@@ -77,7 +95,7 @@ def main() -> int:
     lines += ["", "## Fitted parameters", "", "| parameter | value | meaning |", "|---|---|---|"]
     lines += [f"| {k} | {p[k]:g} | {rules.PARAM_DOC[k]} |" for k in p]
     lines += ["", f"Unmeasured choices (charged q = {rules.MISS_Q}): {ev['miss_train']} on the training samples, {ev['miss_test']} on the held-out samples.",
-              "", "## Row part on held-out matrices", "", f"Test matrices: {', '.join(ev['test'])}", "",
+              "", "## Row part on held-out matrices" + (" (in-sample: --model all)" if a.model == "all" else ""), "", f"Test matrices: {', '.join(ev['test'])}", "",
               "| policy | geomean t_oracle / t_chosen [95% CI] | worst |", "|---|---|---|"]
     for k, label in (("rulebook", "rulebook (row-split rules R2-R4)"), ("knn", "deployed kNN (3-NN over a 6-config portfolio)"),
                      ("paper", "paper default (CF 2, RPB 8, VEC 1)"), ("fixed", f"best single config on train {ev['fixed']}")):

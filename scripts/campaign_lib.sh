@@ -1,4 +1,4 @@
-# Shared by run_all.sh and resubmit_failed.sh (sourced, not run). Needs campaign.env loaded and
+# Shared by run_all.sh, run_nov2026.sh and resubmit_failed.sh (sourced, not run). Needs campaign.env loaded and
 # CDIR (results/campaign/<run id>) set. Bookkeeping lives in $CDIR:
 #   jobs.tsv        one line per submission: name jobid kind exp manifest ntasks env_file submitted
 #   env/NAME.env    everything a job needs (exported variables), reused verbatim on resubmission
@@ -43,7 +43,7 @@ submit_job() {
   local envf="$CDIR/env/$name.env" kv
   mkdir -p "$CDIR/env" logs
   {
-    echo "# $name ($kind), written by run_all.sh $(date -Iseconds)"
+    echo "# $name ($kind), written by run_all.sh / run_nov2026.sh $(date -Iseconds)"
     echo "export EXP='$exp' GESPMM_RUN_ID='$RUN_ID'"
     [ "$manifest" != "-" ] && echo "export MANIFEST='$manifest'"
     echo "export CAMPAIGN_KIND='$kind' CAMPAIGN_CAP='$cap' CAMPAIGN_SBATCH='$sbargs' CAMPAIGN_DEPS='$deps'"
@@ -91,6 +91,6 @@ submit_env() {
 current_run() {
   local ptr="results/campaign/CURRENT"
   [ "${MINI:-0}" = 1 ] && ptr="results/campaign/CURRENT_mini"
-  [ -s "$ptr" ] || { echo "no $ptr: run scripts/run_all.sh phase1 first" >&2; return 1; }
+  [ -s "$ptr" ] || { echo "no $ptr: run scripts/run_all.sh or scripts/run_nov2026.sh phase1 first" >&2; return 1; }
   cat "$ptr"
 }

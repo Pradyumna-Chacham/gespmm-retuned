@@ -189,11 +189,16 @@ def fit_merge(cells: pd.DataFrame) -> dict:
 
 
 # ------------------------------------------------------------------ evaluation
-def evaluate(ds: selector.Dataset, df: pd.DataFrame, cells: pd.DataFrame) -> dict:
+def evaluate(ds: selector.Dataset, df: pd.DataFrame, cells: pd.DataFrame, model: str = "train",
+             merge_split: bool = False) -> dict:
+    """model "train": the row rules are fitted on the training split only (held-out numbers are honest);
+    "all": fitted on every matrix, so the held-out numbers are in-sample. merge_split: with model "train",
+    R1 is fitted on the training matrices' merge cells only (nov2026, where the cells cover the test matrices
+    too); off, it uses every cell (the merge probe)."""
     train, test = selector.split(ds.samples)
     rf = RowFit(ds)
-    row = rf.fit(train)
-    merge = fit_merge(cells)
+    row = rf.fit(train if model == "train" else train | test)
+    merge = fit_merge(cells[cells["matrix"].isin(train)] if merge_split and model == "train" else cells)
     p = {**row, **merge}
     tri, tei = rf.idx(train), rf.idx(test)
 

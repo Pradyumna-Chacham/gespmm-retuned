@@ -1,0 +1,13 @@
+# the density x skew grid's CoV 8 and 16 rows (nov2026, scripts/data/gen_synth_set.sh); written by hand
+grid_d4_cov8
+grid_d4_cov16
+grid_d8_cov8
+grid_d8_cov16
+grid_d16_cov8
+grid_d16_cov16
+grid_d32_cov8
+grid_d32_cov16
+grid_d64_cov8
+grid_d64_cov16
+grid_d128_cov8
+grid_d128_cov16

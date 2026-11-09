@@ -124,7 +124,10 @@ target_include_directories(test_selector PRIVATE tests)  # selector_cases.inc
 target_include_directories(test_rulebook PRIVATE tests)  # rulebook_cases.inc
 if(GESPMM_SELECTOR_DIR)
   message(STATUS "Selector header from ${GESPMM_SELECTOR_DIR}")
+  # (the dir may also hold rulebook_generated.hpp / rulebook_cases.inc, the nov2026 rulebook; a header
+  # it lacks comes from include/ and tests/ as before)
   target_include_directories(test_selector BEFORE PRIVATE ${GESPMM_SELECTOR_DIR})
+  target_include_directories(test_rulebook BEFORE PRIVATE ${GESPMM_SELECTOR_DIR})
   if(TARGET bench_gpu)
     target_include_directories(bench_gpu BEFORE PRIVATE ${GESPMM_SELECTOR_DIR})
   endif()

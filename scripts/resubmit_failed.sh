@@ -5,7 +5,7 @@
 #   - still has running/pending tasks -> left alone
 #   - array (gpu/cpu/ncu): the manifest entries without output are resubmitted as a new array with
 #     the same environment (results/campaign/<run>/env/<job>.env)
-#   - single step (BEST, X11): resubmitted if it hasn't succeeded, or if a job it depends on was
+#   - single step (BEST, TRAIN, X11 / Y11): resubmitted if it hasn't succeeded, or if a job it depends on was
 #     resubmitted in this pass (BEST must see the finished X2)
 #   - a job whose dependency was resubmitted in this pass waits for the new submission
 # --repin: a node-pinned job (X12 replicas, "-w node") is moved to an idle node that no other

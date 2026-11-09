@@ -5,7 +5,7 @@
 #SBATCH -c 16
 #SBATCH -t 01:00:00
 #SBATCH -o gen_synth_%j.out
-# Generates the 39 synthetic matrices (~3 GB) into ~/gespmm-data/synth, then re-indexes all data.
+# Generates the 51 synthetic matrices (~4 GB) into ~/gespmm-data/synth, then re-indexes all data.
 # From the repo root, after building build-arc:  sbatch scripts/slurm/gen_synth.sbatch
 set -uo pipefail
 cd "${SLURM_SUBMIT_DIR:-$(pwd)}"

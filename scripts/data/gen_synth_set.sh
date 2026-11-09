@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Generate the 39 synthetic matrices of the study into $GESPMM_DATA/synth and re-index.
+# Generate the 51 synthetic matrices of the study into $GESPMM_DATA/synth and re-index.
 # Idempotent: existing files are skipped. Deterministic: same files every run (seed 1).
 #
 #   grid_d{4..128}_cov{0,0.5,1,2,4}  30  M=K=2^18; CoV 0 = regular, else lognormal   (H1-H4)
+#   grid_d{4..128}_cov{8,16}         12  the same grid, heavier tails (nov2026, scripts/sets/grid_hi12.txt);
+#                                        at d >= 64 the longest rows clamp to K, so the realized CoV is below nominal
 #   paper_er_m{14,16,18}_d10          3  Erdos-Renyi at the paper's 16K/65K/262K rows   (Tables V/VI)
 #   rmat_m18_d{4,16,64}               3  Graph500 R-MAT, realistic power law            (selector test set)
 #   size_m{14,16,20}_d16_cov1         3  problem-size sweep; m18 is grid_d16_cov1       (scaling plot)
@@ -29,7 +31,7 @@ gen() {  # name, then gen_synth arguments
 M18=262144
 for d in 4 8 16 32 64 128; do
   gen "grid_d${d}_cov0" --rows $M18 --deg $d --dist regular
-  for c in 0.5 1 2 4; do
+  for c in 0.5 1 2 4 8 16; do
     gen "grid_d${d}_cov${c}" --rows $M18 --deg $d --dist lognormal --cov $c
   done
 done
