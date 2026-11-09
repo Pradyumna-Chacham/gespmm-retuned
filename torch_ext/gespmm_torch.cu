@@ -8,6 +8,9 @@
 //   spmm_merge(rowptr, colind, val, B, plan, cf, rpb, vec, sub) -> C [M, N]   (merge-path SpMM, sum only,
 //       deterministic; N <= plan.max_n)
 //   select(mean_deg, cov, frac_lt32, M, N) -> [cf, rpb, vec, sub]
+//   rule(mean_deg, cov, M, K, N) -> [decomp, items, row cf, rpb, vec, sub, merge cf, rpb, vec, sub]   (rulebook,
+//       include/rulebook_generated.hpp; decomp 2 = merge path)
+//   explain_rule(mean_deg, cov, M, K, N) -> str   (which rules fired, with the numbers)
 // All tensors must be CUDA, contiguous, row-major. The kernel runs on PyTorch's current stream.
 // One plan's launches must not overlap (shared carry buffer and counters), so don't use one Graph's merge
 // plan on two streams at once.
@@ -19,6 +22,7 @@
 #include "gespmm.cuh"
 #include "merge_spmm.cuh"
 #include <memory>
+#include "rulebook_generated.hpp"
 #include "selector_generated.hpp"
 
 namespace {
@@ -133,6 +137,25 @@ std::vector<int64_t> select_py(double mean_deg, double cov, double frac_lt32, in
   return {s.cf, s.rpb, s.vec, s.sub};
 }
 
+gespmm::Features rule_features(double mean_deg, double cov, int64_t M, int64_t K) {
+  gespmm::Features f;
+  f.mean_deg = mean_deg;
+  f.cov = cov;
+  f.M = int(M);
+  f.K = int(K);
+  return f;
+}
+
+std::vector<int64_t> rule_py(double mean_deg, double cov, int64_t M, int64_t K, int64_t N) {
+  const gespmm::rules::RuleChoice r = gespmm::rules::select_rule(rule_features(mean_deg, cov, M, K), int(N));
+  return {r.decomp, r.items, r.row.cf, r.row.rpb, r.row.vec, r.row.sub, r.merge.cf, r.merge.rpb, r.merge.vec, r.merge.sub};
+}
+
+std::string explain_rule_py(double mean_deg, double cov, int64_t M, int64_t K, int64_t N) {
+  char buf[512];
+  return gespmm::rules::explain_rule(rule_features(mean_deg, cov, M, K), int(N), buf, sizeof buf);
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -147,4 +170,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("spmm_merge", &spmm_merge, "C = A (CSR) @ B by merge path with a prebuilt plan (sum, deterministic)");
   m.def("spmm_max_backward", &spmm_max_backward, "dB for max aggregation (gradient to each maximum's edge)");
   m.def("select", &select_py, "learned selector: (cf, rpb, vec, sub) for these features and N");
+  m.def("rule", &rule_py, "rulebook selector: [decomp, items, row cf, rpb, vec, sub, merge cf, rpb, vec, sub]");
+  m.def("explain_rule", &explain_rule_py, "rulebook selector: the rules that fired, with their numbers");
 }

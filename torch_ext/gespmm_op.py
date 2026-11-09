@@ -12,6 +12,9 @@
 Merge path keeps one plan per matrix (and per transpose) and items value, built lazily on first use and
 rebuilt when N outgrows it; do not use one Graph on two streams at once. reduce="max" needs row split.
 
+    Y = spmm(g, X, config="rulebook")    # the rulebook (include/rulebook_generated.hpp): merge path when R1 says
+                                         # so, else its row split; reduce="max" uses the row split
+
 The default config is the learned selector compiled into include/selector_generated.hpp.
 The extension is built just-in-time on first use (cached under ~/.cache/torch_extensions).
 """
@@ -51,8 +54,9 @@ def ext():
         incs = ([sel_dir] if sel_dir else []) + [os.path.join(_REPO, "include"), os.path.join(_REPO, "gpu")]
         h = hashlib.sha1()
         sel = os.path.join(sel_dir, "selector_generated.hpp") if sel_dir else os.path.join(_REPO, "include/selector_generated.hpp")
-        for path in (sel, *(os.path.join(_REPO, r) for r in ("include/features.hpp", "include/csr.hpp", "gpu/gespmm.cuh",
-                                                                   "gpu/merge_spmm.cuh", "include/merge_path.hpp"))):
+        for path in (sel, *(os.path.join(_REPO, r) for r in ("include/rulebook_generated.hpp", "include/features.hpp",
+                                                              "include/csr.hpp", "gpu/gespmm.cuh", "gpu/merge_spmm.cuh",
+                                                              "include/merge_path.hpp"))):
             with open(path, "rb") as f:
                 h.update(f.read())
         stamp = f"-DGESPMM_HEADERS_SHA1={h.hexdigest()[:16]}"
@@ -86,7 +90,7 @@ class _Csr:
     val: torch.Tensor
     M: int
     K: int
-    feats: tuple  # (mean_deg, cov, frac_lt32, M) for the selector
+    feats: tuple  # (mean_deg, cov, frac_lt32, M, K) for the selector and the rulebook
     _plans: dict = field(default_factory=dict, repr=False)  # requested items -> MergePlan
 
     @staticmethod
@@ -95,7 +99,7 @@ class _Csr:
         lens = np.diff(rowptr).astype(np.float64)
         mean = lens.mean() if M else 0.0
         cov = float(lens.std() / mean) if mean > 0 else 0.0
-        feats = (float(mean), cov, float((lens < 32).mean()) if M else 0.0, M)
+        feats = (float(mean), cov, float((lens < 32).mean()) if M else 0.0, M, K)
         t = lambda a, dt: torch.as_tensor(np.ascontiguousarray(a), dtype=dt, device=device)  # noqa: E731
         return _Csr(t(rowptr, torch.int32), t(colind, torch.int32), t(val, torch.float32), M, K, feats)
 
@@ -103,12 +107,24 @@ class _Csr:
         """(cf, rpb, vec, sub, items) for width n; items 0 = row split, >= 1 = merge path."""
         if config == "selector":
             return (*ext().select(*self.feats[:3], self.feats[3], n), 0)
+        if config == "rulebook":
+            r = self.rule(n)
+            return (*r[6:10], r[1]) if r[0] == 2 else (*r[2:6], 0)
         if config == "paper":
             return (*clamp(*PAPER, 32, n), 0)
         cfg = merge_config(n) if config == "merge" else tuple(config)
         if len(cfg) == 5:
             return (*clamp(*cfg[:4], n), int(cfg[4]))
         return (*(clamp(*cfg, n) if len(cfg) == 4 else clamp(*cfg, 32, n)), 0)  # (cf, rpb, vec[, sub])
+
+    def rule(self, n: int) -> list:
+        """The rulebook's choice for width n: [decomp, items, row cf, rpb, vec, sub, merge cf, rpb, vec, sub]."""
+        mean, cov, _, M, K = self.feats
+        return ext().rule(mean, cov, M, K, n)
+
+    def explain_rule(self, n: int) -> str:
+        mean, cov, _, M, K = self.feats
+        return ext().explain_rule(mean, cov, M, K, n)
 
     def _plan(self, items: int, n: int):
         """The merge plan for this matrix and `items`, built on first use and rebuilt wider when n > its max_n."""
@@ -121,7 +137,11 @@ class _Csr:
         return plan
 
     def mm(self, B: torch.Tensor, config, reduce: str = "sum") -> torch.Tensor:
-        cf, rpb, vec, sub, items = self.config(B.shape[1], config)
+        if reduce == "max" and config == "rulebook":  # merge path has no max kernel: use the rulebook's row split
+            r = self.rule(B.shape[1])
+            cf, rpb, vec, sub, items = *r[2:6], 0
+        else:
+            cf, rpb, vec, sub, items = self.config(B.shape[1], config)
         if items > 0:
             if reduce == "max":
                 raise ValueError("merge path supports reduce='sum' only")

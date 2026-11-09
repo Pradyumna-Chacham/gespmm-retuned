@@ -115,12 +115,13 @@ endif()
 
 # ---------------------------------------------------------------- tests
 enable_testing()
-foreach(t smoke csr reference generator selector relabel merge_path)
+foreach(t smoke csr reference generator selector rulebook relabel merge_path)
   add_executable(test_${t} tests/test_${t}.cpp)
   target_link_libraries(test_${t} PRIVATE gespmm_common)
   add_test(NAME ${t} COMMAND test_${t})
 endforeach()
 target_include_directories(test_selector PRIVATE tests)  # selector_cases.inc
+target_include_directories(test_rulebook PRIVATE tests)  # rulebook_cases.inc
 if(GESPMM_SELECTOR_DIR)
   message(STATUS "Selector header from ${GESPMM_SELECTOR_DIR}")
   target_include_directories(test_selector BEFORE PRIVATE ${GESPMM_SELECTOR_DIR})

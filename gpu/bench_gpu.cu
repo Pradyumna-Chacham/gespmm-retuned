@@ -74,6 +74,9 @@
 //   cusparse | cusparse_default | cusparse_csr_alg{1,2,3}
 //   selector                               the learned selector's choice for this matrix and N
 //                                          (include/selector_generated.hpp); row variant = "selector"
+//   rulebook                               the rulebook's choice (include/rulebook_generated.hpp, D-172): merge path
+//                                          (`_mp32`) when R1 fires, else its row split; row variant = "rulebook"
+//                                          (--max / --f16: row split only, "rulebook_max" / "rulebook_f16")
 //
 // Protocol per (variant, N): C poisoned with NaN, 1 launch (t_first_ms), validation against the
 // double-precision reference (a failing variant gets correct=0, status=wrong and is not timed),
@@ -112,6 +115,7 @@
 #include "legacy_kernels.cuh"
 #include "reference.hpp"
 #include "rng.hpp"
+#include "rulebook_generated.hpp"
 #include "selector_generated.hpp"
 #include "green.hpp"
 #include "telemetry.hpp"
@@ -148,7 +152,7 @@ struct Options {
   bool op_max = false;         // --op max: max aggregation instead of sum (I-16)
 };
 
-enum class Kind { Legacy, Ours, Cusparse, Selector };
+enum class Kind { Legacy, Ours, Cusparse, Selector, Rulebook };
 
 struct Variant {
   Kind kind;
@@ -156,7 +160,7 @@ struct Variant {
   KernelConfig cfg;       // Ours
   int alg = 0;            // Cusparse: index into kCusparseAlgs
   std::string label;
-  double pre_ms = kNaN;   // selector: host time to compute the features and walk the tree
+  double pre_ms = kNaN;   // selector / rulebook: host time to compute the features and walk the tree / rules
   bool half = false;      // Cusparse: fp16 data (--precision f16); ours carry it in cfg.half
 };
 
@@ -219,6 +223,8 @@ std::vector<Variant> parse_variants(const std::string& spec) {
       out.push_back(ours(c));
     } else if (t == "selector") {
       out.push_back({Kind::Selector, 0, {}, 0, "selector"});
+    } else if (t == "rulebook") {
+      out.push_back({Kind::Rulebook, 0, {}, 0, "rulebook"});
     } else if (t == "cusparse") {
       for (int k = 0; k < 4; ++k) out.push_back({Kind::Cusparse, 0, {}, k, kCusparseAlgs[k].name});
     } else {
@@ -770,13 +776,13 @@ struct Bench {
       }
       const int* p = cfg.swizzle ? perm.perm() : nullptr;
       if (cfg.swizzle) r.preprocess_ms = perm_ms;
-      if (v.label.rfind("selector", 0) == 0) r.preprocess_ms = v.pre_ms;  // the selector's own cost (I-14)
+      if (v.label.rfind("selector", 0) == 0 || v.label.rfind("rulebook", 0) == 0) r.preprocess_ms = v.pre_ms;  // the selector's own cost (I-14)
       if (cfg.half) {
         __half *hB = d_Bh, *hC2 = d_Ch;
         launch = [=] { launch_gespmm_h(cfg, A.M, N, d_rowptr, d_colind, d_val, hB, hC2, p, cur_stream); };
       } else if (cfg.merge) {  // partition (once per size, preprocessing), SpMM, carry fix-up
         MergePlan* mp = merge_plan(cfg.merge);
-        r.preprocess_ms = merge_ms[cfg.merge];
+        r.preprocess_ms = merge_ms[cfg.merge] + (v.label.rfind("rulebook", 0) == 0 ? v.pre_ms : 0.0);  // + the rulebook's own cost
         r.chunk = mp->items();
         launch = [=] { mp->launch(cfg, N, d_rowptr, d_colind, d_val, d_B, d_C, cur_stream); };
       } else if (cfg.split) {  // three kernels: short rows, chunks, reduction (its own row order: no RowPerm)
@@ -1085,6 +1091,19 @@ int main(int argc, char** argv) {
       if (seen.insert(v.label).second) vs.push_back(v);
     };
     for (const auto& v : base) {
+      if (v.kind == Kind::Rulebook) {
+        const auto tr0 = std::chrono::steady_clock::now();
+        const rules::RuleChoice rc = rules::select_rule(b.feat, N);
+        const double rule_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
+        // merge path has no max / fp16 kernels: those runs use the row part
+        const bool merge = rc.decomp == 2 && !o.op_max && !o.f16;
+        const rules::SelectedRule& rr = merge ? rc.merge : rc.row;
+        KernelConfig rcfg{true, rr.cf, rr.rpb, rr.vec, true, false};
+        rcfg.sub = rr.sub;
+        if (merge) rcfg.merge = rc.items;  // the plan is built on demand (merge_plan)
+        add(Variant{Kind::Ours, 0, rcfg, 0, "rulebook", b.feat_ms + rule_ms});
+        continue;
+      }
       if (v.kind != Kind::Selector) {
         add(v);
         continue;
@@ -1109,7 +1128,7 @@ int main(int argc, char** argv) {
         v.cfg.split = false;
         v.cfg.ldg = true;
         v.cfg.cf = std::min(v.cfg.cf, 4);
-        v.label = v.label == "selector" ? "selector_max" : v.cfg.name();
+        v.label = v.label == "selector" ? "selector_max" : v.label == "rulebook" ? "rulebook_max" : v.cfg.name();
         if (mseen.insert(v.label).second) mv.push_back(v);
       }
       vs.swap(mv);
@@ -1127,7 +1146,7 @@ int main(int argc, char** argv) {
           v.cfg.split = false;
           v.cfg.ldg = true;
           v.cfg.cf = std::min(v.cfg.cf, 4);
-          v.label = v.label == "selector" ? "selector_f16" : v.cfg.name();
+          v.label = v.label == "selector" ? "selector_f16" : v.label == "rulebook" ? "rulebook_f16" : v.cfg.name();
         } else if (v.kind == Kind::Cusparse) {
           v.half = true;
           v.label = "cusparse_f16" + v.label.substr(std::string("cusparse").size());
