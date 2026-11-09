@@ -36,10 +36,10 @@ def _merge_wide(cf, rpb, vec):
     return lambda n: merge_config(n) if n <= 32 else (cf, rpb, vec, 32, 32)
 
 
-CONFIG = {"ours_selector": "selector", "ours_rulebook": "rulebook", "ours_paper": "paper", "ours_merge": "merge",
+CONFIG = {"ours_auto": "auto", "ours_selector": "selector", "ours_rulebook": "rulebook", "ours_paper": "paper", "ours_merge": "merge",
           "ours_merge_c1v1": _merge_wide(1, 4, 1), "ours_merge_c1v2": _merge_wide(1, 2, 2),
           "ours_merge_c1v4": _merge_wide(1, 4, 4)}
-BACKENDS = "torch_sparse,ours_selector,ours_paper,ours_merge"
+BACKENDS = "torch_sparse,ours_auto,ours_selector,ours_paper,ours_merge"
 
 
 def resolve(backend, n):

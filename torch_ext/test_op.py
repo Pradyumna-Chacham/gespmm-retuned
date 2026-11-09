@@ -46,7 +46,7 @@ def check(name, A: sp.csr_matrix, Ns, configs):
         want_max = torch.zeros(A.shape[0], N, device="cuda").scatter_reduce(
             0, rows[:, None].expand(-1, N), vals[:, None] * X[cols], "amax", include_self=False)
         (gx_max_ref,) = torch.autograd.grad(want_max, X, dY)
-        for cfg in ("selector", "rulebook", "paper", (1, 4, 4)):  # rulebook + max: its row split
+        for cfg in ("selector", "rulebook", "auto", "paper", (1, 4, 4)):  # rulebook + max: its row split; auto: the selector's
             got = spmm(g, X, cfg, reduce="max")
             (gx,) = torch.autograd.grad(got, X, dY)
             close(got, want_max.detach(), f"N={N} {cfg} max aggregation", rtol=1e-6, atol=1e-7)
@@ -56,7 +56,7 @@ def check(name, A: sp.csr_matrix, Ns, configs):
             (gx,) = torch.autograd.grad(got, X, dY)
             close(got, want.detach(), f"N={N} {cfg} forward")
             close(gx, gx_ref, f"N={N} {cfg} backward (A^T)")
-            if isinstance(cfg, str) and cfg in ("merge", "rulebook") or (isinstance(cfg, tuple) and len(cfg) == 5):
+            if isinstance(cfg, str) and cfg in ("merge", "rulebook", "auto") or (isinstance(cfg, tuple) and len(cfg) == 5):
                 again = spmm(g, X, cfg)  # merge is deterministic: bitwise identical on a second run
                 same = torch.equal(got, again)
                 print(f"  {'ok  ' if same else 'FAIL'} N={N} {cfg} deterministic (second forward equal)")
@@ -64,6 +64,10 @@ def check(name, A: sp.csr_matrix, Ns, configs):
         r, why = g.A.rule(N), g.A.explain_rule(N)  # the rulebook binding: 10 ints and an explanation led by R1's verdict
         ok = len(r) == 10 and r[0] in (0, 2) and why.startswith("R1 merge" if r[0] == 2 else "R1 row split")
         print(f"  {'ok  ' if ok else 'FAIL'} N={N} rule {r}: {why}")
+        failures += not ok
+        want_auto = g.A.config(N, "rulebook") if r[0] == 2 else g.A.config(N, "selector")  # auto = R1's merge, else the kNN
+        ok = g.A.config(N, "auto") == want_auto
+        print(f"  {'ok  ' if ok else 'FAIL'} N={N} auto binding {g.A.config(N, 'auto')}")
         failures += not ok
         try:
             spmm(g, X, "merge", reduce="max")
@@ -79,7 +83,7 @@ def main():
     a = ap.parse_args()
     torch.manual_seed(0)
     rng = np.random.default_rng(0)
-    configs = ["selector", "rulebook", "paper", (1, 1, 4), (4, 16, 1), (8, 2, 2), (2, 4, 1, 8), (1, 2, 2, 16)]  # last two: sub-warp
+    configs = ["selector", "rulebook", "auto", "paper", (1, 1, 4), (4, 16, 1), (8, 2, 2), (2, 4, 1, 8), (1, 2, 2, 16)]  # last two: sub-warp
     configs += ["merge", (1, 2, 1, 32, 32), (2, 4, 2, 32, 128), (1, 1, 4, 32, 64), (1, 2, 2, 16, 32), (2, 2, 1, 8, 32)]  # merge path
     # rectangular, empty rows, one long row
     A = sp.random(300, 500, density=0.02, format="csr", random_state=1, dtype=np.float32)

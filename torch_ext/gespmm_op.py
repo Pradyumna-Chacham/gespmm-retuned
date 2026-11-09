@@ -14,8 +14,10 @@ rebuilt when N outgrows it; do not use one Graph on two streams at once. reduce=
 
     Y = spmm(g, X, config="rulebook")    # the rulebook (include/rulebook_generated.hpp): merge path when R1 says
                                          # so, else its row split; reduce="max" uses the row split
+    Y = spmm(g, X, config="selector")    # the learned kNN selector alone (include/selector_generated.hpp)
 
-The default config is the learned selector compiled into include/selector_generated.hpp.
+The default config is "auto": the merge path with the rulebook's merge parameters when R1 fires (fp32 sum),
+else the kNN selector's choice; reduce="max" uses the selector's row split.
 The extension is built just-in-time on first use (cached under ~/.cache/torch_extensions).
 """
 from __future__ import annotations
@@ -110,6 +112,9 @@ class _Csr:
         if config == "rulebook":
             r = self.rule(n)
             return (*r[6:10], r[1]) if r[0] == 2 else (*r[2:6], 0)
+        if config == "auto":  # R1's merge path when it fires, else the kNN selector
+            r = self.rule(n)
+            return (*r[6:10], r[1]) if r[0] == 2 else self.config(n, "selector")
         if config == "paper":
             return (*clamp(*PAPER, 32, n), 0)
         cfg = merge_config(n) if config == "merge" else tuple(config)
@@ -140,6 +145,8 @@ class _Csr:
         if reduce == "max" and config == "rulebook":  # merge path has no max kernel: use the rulebook's row split
             r = self.rule(B.shape[1])
             cf, rpb, vec, sub, items = *r[2:6], 0
+        elif reduce == "max" and config == "auto":  # merge path has no max kernel: use the selector's row split
+            cf, rpb, vec, sub, items = self.config(B.shape[1], "selector")
         else:
             cf, rpb, vec, sub, items = self.config(B.shape[1], config)
         if items > 0:
@@ -201,7 +208,7 @@ class _SpMMMax(torch.autograd.Function):
         return ext().spmm_max_backward(A.rowptr, A.colind, A.val, X, Y, dY.contiguous()), None, None
 
 
-def spmm(graph: Graph, X: torch.Tensor, config="selector", reduce: str = "sum") -> torch.Tensor:
+def spmm(graph: Graph, X: torch.Tensor, config="auto", reduce: str = "sum") -> torch.Tensor:
     """reduce = "sum" or "max": out[i, j] = max over row i's nonzeros of a_ik * X[k, j], 0 for an empty
     row (GraphSAGE-style max pooling). Both are differentiable w.r.t. X. For max, the gradient of each
     output goes to the one edge that produced it (the first, if several tie), as in PyG's scatter_max;
