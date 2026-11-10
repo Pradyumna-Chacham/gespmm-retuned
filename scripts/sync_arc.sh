@@ -16,8 +16,8 @@ if [ "${1:-}" = "--pull" ]; then
   rsync -az "$HOST:gespmm-retuned/results/best_configs/" results/best_configs/ 2>/dev/null || true
   rsync -az "$HOST:gespmm-retuned/results/campaign/" results/campaign/ 2>/dev/null || true
   # phase 2 (run_all.sh phase2) writes these into the source tree on ARC: commit them after pulling
-  rsync -az "$HOST:gespmm-retuned/include/selector_generated.hpp" include/
-  rsync -az "$HOST:gespmm-retuned/tests/selector_cases.inc" tests/
+  rsync -az "$HOST:gespmm-retuned/include/"{selector,rulebook}_generated.hpp include/
+  rsync -az "$HOST:gespmm-retuned/tests/"{selector,rulebook}_cases.inc tests/
   rsync -az "$HOST:gespmm-retuned/results/analysis/" results/analysis/ 2>/dev/null || true   # analyze.sh output (incl. selector/)
   echo "pulled results from $HOST"
   git status --short include tests results/analysis/selector | sed 's/^/changed (commit these): /'

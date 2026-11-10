@@ -3,9 +3,10 @@
 // Rulebook selector (docs/PHASE3_IMPLEMENTATION.md section 6): R1 picks merge path or row split, R2-R4 pick
 // (CF, RPB, VEC, SUB) for row split. Same decisions as scripts/analysis/ana/rules.py, which fitted the constants.
 //   generated: 2026-11-09
-//   training data: X2 autotune sweep (474 samples from 79 training matrices) and the merge probe (48 cells from 12 matrices); provisional, refit on nov2026
-//   row part, geomean t_oracle/t_chosen: train 0.883, held-out 0.876 (160 samples from 27 matrices), leave-one-matrix-out 0.859 (training matrices)
-//   R1 on the merge cells: 0.991 (row only 0.871, merge only 0.855)
+//   training data: Y2 autotune sweep (705 samples from 118 all matrices) and merge cells from results/raw/Y2/gpu_*.csv (522 cells from 87 matrices)
+//   row part, geomean t_oracle/t_chosen: train 0.894, held-out 0.884 (159 samples from 27 matrices), leave-one-matrix-out 0.887 (training matrices)
+//   R1 on the merge cells: 0.963 (row only 0.937, merge only 0.814)
+//   model: fitted on ALL matrices (training + test): the held-out and train numbers below are in-sample; use --model train for honest ones
 #pragma once
 #include <cstddef>
 #include <cstdio>
@@ -30,14 +31,14 @@ struct RuleChoice {
 
 inline constexpr double kL2Bytes = 32.0 * 1024 * 1024;
 inline constexpr int kMergeItems = 32;  // D-168
-inline constexpr double kRho = 8.0;  // skew threshold: skew = cov > rho
+inline constexpr double kRho = 6.0;  // skew threshold: skew = cov > rho
 inline constexpr double kLam = 0.25;  // bfit = K*N*4 <= lam * L2 (all of B fits in a share of L2)
 inline constexpr double kGa = std::numeric_limits<double>::infinity();  // N <= 16: sub 16 if mean_deg <= ga else 32
 inline constexpr double kGb = 6.0;  // 16 < N <= 32: sub 16 if mean_deg <= gb else 32
 inline constexpr double kDelta = 6.0;  // VEC 2 if mean_deg <= delta (when B does not fit)
 inline constexpr double kRbig = 4.0;  // RPB when neither skewed nor B-fits
 inline constexpr double kBeta = 5.0;  // R1: merge path if cov > beta
-inline constexpr double kNu = std::numeric_limits<double>::infinity();  // R1: ... and N <= nu
+inline constexpr double kNu = 256.0;  // R1: ... and N <= nu
 
 // Sub-warp only for N <= 32 (CF, VEC <= 2 there); never wider than N; VEC must divide N
 // (same rule as scripts/analysis/ana/selector.py::clamp).

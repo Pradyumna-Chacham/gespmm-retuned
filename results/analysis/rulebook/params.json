@@ -1,10 +1,10 @@
 {
- "rho": 8,
+ "rho": 6,
  "lam": 0.25,
  "ga": "inf",
  "gb": 6,
  "delta": 6,
  "rbig": 4,
  "beta": 5,
- "nu": "inf"
+ "nu": 256
 }
