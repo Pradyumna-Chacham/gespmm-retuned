@@ -39,6 +39,8 @@ def main() -> int:
     ap.add_argument("--merge-data", default=default_merge)
     ap.add_argument("--merge-split", action="store_true",
                     help="with --model train, fit R1 on the training matrices' merge cells only (nov2026's Y2 covers the test matrices)")
+    ap.add_argument("--r1-row", choices=["best", "knn"], default="best",
+                    help="row time R1 is fitted against: best measured row split, or the kNN's pick (leave-one-matrix-out)")
     ap.add_argument("--out", default=os.path.join(repo, "results", "analysis", "rulebook"))
     ap.add_argument("--header", default=os.path.join(repo, "include", "rulebook_generated.hpp"))
     ap.add_argument("--cases", default=os.path.join(repo, "tests", "rulebook_cases.inc"))
@@ -57,19 +59,23 @@ def main() -> int:
     if cells.empty:
         print("no merge cells found")
         return 1
-    ev = rules.evaluate(ds, df, cells, a.model, a.merge_split)
+    ev = rules.evaluate(ds, df, cells, a.model, a.merge_split, a.r1_row)
     p, h, mg = ev["params"], ev["held"], ev["merge"]
     gl_all, gl_tr = stats.geomean(ev["lomo"]["q_rulebook"]), stats.geomean(ev["lomo_train"]["q_rulebook"])
 
     exp2 = (a.exp_prefix or "X") + "2"
     probe = ("the merge probe" if a.merge_data == default_merge else f"merge cells from {a.merge_data}")
     n_fit, m_fit = ((ev["n_train"], len(ev["train"])) if a.model == "train" else (ev["n_train"] + ev["n_test"], len(ev["train"]) + len(ev["test"])))
+    r1_desc = ("the best measured row split" if a.r1_row == "best"
+               else f"the kNN's pick, leave-one-matrix-out")
     meta = {"generated": dt.date.today().isoformat(),
             "training data": f"{exp2} autotune sweep ({n_fit} samples from {m_fit} {'training' if a.model == 'train' else 'all'} matrices) and {probe} "
                              f"({mg['n_cells']} cells from {mg['n_matrices']} matrices)" + ("; provisional, refit on nov2026" if a.merge_data == default_merge else ""),
             "row part, geomean t_oracle/t_chosen": f"train {ev['q_train']:.3f}, held-out {ev['q_test']:.3f} ({ev['n_test']} samples from {len(ev['test'])} matrices), "
                                                    f"leave-one-matrix-out {gl_tr:.3f} (training matrices)",
             "R1 on the merge cells": f"{mg['rule']:.3f} (row only {mg['row_only']:.3f}, merge only {mg['merge_only']:.3f})"}
+    if a.r1_row == "knn":
+        meta["R1 row time"] = f"{r1_desc}; {ev['r1_dropped']} cells dropped"
     if a.model == "all":  # the deployed model has seen the test matrices: say so wherever the numbers appear
         meta["model"] = "fitted on ALL matrices (training + test): the held-out and train numbers below are in-sample; use --model train for honest ones"
 
@@ -85,7 +91,7 @@ def main() -> int:
     h.to_csv(os.path.join(a.out, "held_out.csv"), index=False)
     ev["lomo"].to_csv(os.path.join(a.out, "lomo.csv"), index=False)
     ev["freq"].to_csv(os.path.join(a.out, "frequencies.csv"), index=False)
-    cm = cells.copy()
+    cm = ev["cells"].copy()
     dec = [rules.choose(p, d, c, k, int(n))["decomp"] for d, c, k, n in zip(cm["mean_deg"], cm["cov"], cm["K"], cm["N"])]
     cm["rule_decomp"] = dec
     cm["q_rule"] = rules.merge_q(cm, p["beta"], p["nu"])
@@ -109,7 +115,7 @@ def main() -> int:
               f"- Over the {len(ev['train'])} training matrices: geomean {gl_tr:.3f}, worst {ev['lomo_train']['q_rulebook'].min():.3f}.",
               f"- Over all {ev['lomo']['matrix'].nunique()} matrices: geomean {gl_all:.3f}, worst {ev['lomo']['q_rulebook'].min():.3f}.",
               "", "## R1 on the merge cells", "",
-              f"{mg['n_cells']} cells (matrix, N) from {mg['n_matrices']} matrices; q = min(row, merge) / chosen, with the best measured row split as the row time.", "",
+              f"{mg['n_cells']} cells (matrix, N) from {mg['n_matrices']} matrices; q = min(row, merge) / chosen, with {r1_desc} as the row time" + (f"; {ev['r1_dropped']} cells without a kNN time dropped." if a.r1_row == "knn" else "."), "",
               "| policy | geomean q |", "|---|---|", f"| row split only | {mg['row_only']:.3f} |", f"| merge path only | {mg['merge_only']:.3f} |",
               f"| rule (beta {p['beta']:g}, nu {p['nu']:g}) | {mg['rule']:.3f} |", f"| rule, leave-one-matrix-out | {mg['lomo']:.3f} |",
               "", "## Rule frequencies (all X2 samples unless noted)", "", "| rule | share |", "|---|---|"]

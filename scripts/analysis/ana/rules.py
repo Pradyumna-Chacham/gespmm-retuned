@@ -189,13 +189,41 @@ def fit_merge(cells: pd.DataFrame) -> dict:
 
 
 # ------------------------------------------------------------------ evaluation
+def knn_row_times(ds: selector.Dataset, cells: pd.DataFrame, mats: set, spec: dict | None = None) -> np.ndarray:
+    """Time of the kNN's row-split pick per merge cell (aligned with cells), leave-one-matrix-out: the kNN for
+    matrix m is fitted on mats - {m}. NaN: matrix not in mats, no sample at that N, or the pick is unmeasured."""
+    spec = spec or {"kind": "knn", "P": 6, "k": 3}
+    mats = set(mats)
+    port = selector.fit_spec(ds, mats, spec).port
+    out = np.full(len(cells), np.nan)
+    cm, cn = cells["matrix"].values, cells["N"].values
+    for m in sorted(set(cm) & mats):
+        rows = ds.samples[ds.samples["matrix"] == m]
+        if rows.empty:
+            continue
+        picks = selector.fit_knn(ds, mats - {m}, port, k=spec["k"]).predict(rows)
+        pick = {int(n): c for n, c in zip(rows["N"].values, picks)}
+        for i in np.where(cm == m)[0]:
+            if int(cn[i]) in pick:
+                out[i] = selector.time_of(ds, m, int(cn[i]), pick[int(cn[i])])
+    return out
+
+
 def evaluate(ds: selector.Dataset, df: pd.DataFrame, cells: pd.DataFrame, model: str = "train",
-             merge_split: bool = False) -> dict:
+             merge_split: bool = False, r1_row: str = "best") -> dict:
     """model "train": the row rules are fitted on the training split only (held-out numbers are honest);
     "all": fitted on every matrix, so the held-out numbers are in-sample. merge_split: with model "train",
     R1 is fitted on the training matrices' merge cells only (nov2026, where the cells cover the test matrices
     too); off, it uses every cell (the merge probe)."""
     train, test = selector.split(ds.samples)
+    in_cells, r1_dropped = cells, 0
+    if r1_row == "knn":
+        mats = train if merge_split and model == "train" else set(ds.samples["matrix"])
+        cells = cells.copy()
+        cells["t_row_best"] = cells["t_row"]
+        cells["t_row"] = knn_row_times(ds, cells, mats)
+        r1_dropped = int(cells["t_row"].isna().sum())
+        cells = cells[cells["t_row"].notna()].reset_index(drop=True)
     rf = RowFit(ds)
     row = rf.fit(train if model == "train" else train | test)
     merge = fit_merge(cells[cells["matrix"].isin(train)] if merge_split and model == "train" else cells)
@@ -222,7 +250,7 @@ def evaluate(ds: selector.Dataset, df: pd.DataFrame, cells: pd.DataFrame, model:
     out = {"params": p, "train": sorted(train), "test": sorted(test), "held": held, "fixed": fixed, "knn_port": model.port,
            "ceiling": selector.ceiling(ds, test, model.port), "q_train": rf.score(row, tri), "q_test": rf.score(row, tei),
            "miss_train": rf.unmeasured(row, train), "miss_test": rf.unmeasured(row, test),
-           "n_train": len(tri), "n_test": len(tei)}
+           "n_train": len(tri), "n_test": len(tei), "cells": cells if r1_row == "knn" else in_cells, "r1_dropped": r1_dropped}
 
     # leave-one-matrix-out, refitting per fold: over the training matrices, and over all matrices
     def lomo(mats):

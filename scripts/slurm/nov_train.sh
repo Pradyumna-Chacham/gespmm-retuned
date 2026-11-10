@@ -23,7 +23,7 @@ mkdir -p "$ST"
 $PY scripts/analysis/train_selector.py --exp-prefix "${P}Y" --model train \
   --header "$ST/selector_generated.hpp" --out "$ST" > "$ST/train.log"
 sed -n '1,14p' "$ST/train.log"
-$PY scripts/analysis/train_rules.py --exp-prefix "${P}Y" --model train --merge-split --merge-data "$MERGE_DATA" \
+$PY scripts/analysis/train_rules.py --exp-prefix "${P}Y" --model train --merge-split --r1-row knn --merge-data "$MERGE_DATA" \
   --header "$ST/rulebook_generated.hpp" --cases "$ST/rulebook_cases.inc" --out "$ST/rulebook" > "$ST/train_rules.log"
 sed -n '1,12p' "$ST/train_rules.log"
 BUILD_DIR=build-arc-seltrain bash scripts/arc/build.sh -DGESPMM_SELECTOR_DIR="$(pwd)/$ST"
@@ -36,11 +36,11 @@ if [ "$MINI" = 1 ]; then  # the rehearsal must not replace the committed models
   mkdir -p "$SA"
   $PY scripts/analysis/train_selector.py --exp-prefix "${P}Y" --model all \
     --header "$SA/selector_generated.hpp" --out "$SA" > "$SA/train.log"
-  $PY scripts/analysis/train_rules.py --exp-prefix "${P}Y" --model all --merge-data "$MERGE_DATA" \
+  $PY scripts/analysis/train_rules.py --exp-prefix "${P}Y" --model all --r1-row knn --merge-data "$MERGE_DATA" \
     --header "$SA/rulebook_generated.hpp" --cases "$SA/rulebook_cases.inc" --out "$SA/rulebook" > "$SA/train_rules.log"
 else
   $PY scripts/analysis/train_selector.py --exp-prefix "${P}Y" --model all > "$CDIR/train_all.log"
-  $PY scripts/analysis/train_rules.py --exp-prefix "${P}Y" --model all --merge-data "$MERGE_DATA" > "$CDIR/train_rules_all.log"
+  $PY scripts/analysis/train_rules.py --exp-prefix "${P}Y" --model all --r1-row knn --merge-data "$MERGE_DATA" > "$CDIR/train_rules_all.log"
   bash scripts/arc/build.sh
   (cd build-arc && ctest -R "selector|rulebook" --output-on-failure | tail -3)
   echo "include/{selector,rulebook}_generated.hpp and tests/{selector,rulebook}_cases.inc changed: pull them to the Mac"
