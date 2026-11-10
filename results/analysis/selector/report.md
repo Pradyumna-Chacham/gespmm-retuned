@@ -1,6 +1,6 @@
 # Selector report
 
-- **generated:** 2026-11-09 22:18
+- **generated:** 2026-11-10 00:35
 - **training run ids:** nov2026
 - **training commit(s):** adca363c9265
 - **training samples:** 546 (matrix, N) from 91 matrices

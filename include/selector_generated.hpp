@@ -3,7 +3,7 @@
 // 3-nearest-neighbour selector over a 6-config portfolio that picks our crc kernel's
 // (CF, RPB, VEC, SUB) from cheap matrix features (decision log D-150). LDG is on and swizzle off, like the autotune grid it
 // was trained on (decision log D-093..D-097).
-//   generated: 2026-11-09 22:18
+//   generated: 2026-11-10 00:35
 //   training run ids: nov2026
 //   training commit(s): adca363c9265
 //   training samples: 546 (matrix, N) from 91 matrices

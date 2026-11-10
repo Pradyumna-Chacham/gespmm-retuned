@@ -1,9 +1,10 @@
 # Rulebook selector report
 
-- **generated:** 2026-11-09
+- **generated:** 2026-11-10
 - **training data:** Y2 autotune sweep (705 samples from 118 all matrices) and merge cells from results/raw/Y2/gpu_*.csv (522 cells from 87 matrices)
 - **row part, geomean t_oracle/t_chosen:** train 0.894, held-out 0.884 (159 samples from 27 matrices), leave-one-matrix-out 0.887 (training matrices)
-- **R1 on the merge cells:** 0.963 (row only 0.937, merge only 0.814)
+- **R1 on the merge cells:** 0.963 (row only 0.806, merge only 0.870)
+- **R1 row time:** the kNN's pick, leave-one-matrix-out; 0 cells dropped
 - **model:** fitted on ALL matrices (training + test): the held-out and train numbers below are in-sample; use --model train for honest ones
 
 ## Fitted parameters
@@ -16,8 +17,8 @@
 | gb | 6 | 16 < N <= 32: sub 16 if mean_deg <= gb else 32 |
 | delta | 6 | VEC 2 if mean_deg <= delta (when B does not fit) |
 | rbig | 4 | RPB when neither skewed nor B-fits |
-| beta | 5 | R1: merge path if cov > beta |
-| nu | 256 | R1: ... and N <= nu |
+| beta | 3 | R1: merge path if cov > beta |
+| nu | inf | R1: ... and N <= nu |
 
 Unmeasured choices (charged q = 0.5): 0 on the training samples, 0 on the held-out samples.
 
@@ -42,14 +43,14 @@ The rulebook is 0.051 below the kNN on held-out matrices (target: within 0.03 an
 
 ## R1 on the merge cells
 
-522 cells (matrix, N) from 87 matrices; q = min(row, merge) / chosen, with the best measured row split as the row time.
+522 cells (matrix, N) from 87 matrices; q = min(row, merge) / chosen, with the kNN's pick, leave-one-matrix-out as the row time; 0 cells without a kNN time dropped.
 
 | policy | geomean q |
 |---|---|
-| row split only | 0.937 |
-| merge path only | 0.814 |
-| rule (beta 5, nu 256) | 0.963 |
-| rule, leave-one-matrix-out | 0.951 |
+| row split only | 0.806 |
+| merge path only | 0.870 |
+| rule (beta 3, nu inf) | 0.963 |
+| rule, leave-one-matrix-out | 0.959 |
 
 ## Rule frequencies (all X2 samples unless noted)
 
@@ -64,5 +65,5 @@ The rulebook is 0.051 below the kNN on held-out matrices (target: within 0.03 an
 | VEC 1 | 0.689 |
 | RPB 1 | 0.410 |
 | RPB 4 | 0.590 |
-| R1 merge (merge cells) | 0.201 |
-| R1 merge (X2 samples) | 0.213 |
+| R1 merge (merge cells) | 0.391 |
+| R1 merge (X2 samples) | 0.391 |

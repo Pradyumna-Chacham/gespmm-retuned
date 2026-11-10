@@ -2,10 +2,11 @@
 //
 // Rulebook selector (docs/PHASE3_IMPLEMENTATION.md section 6): R1 picks merge path or row split, R2-R4 pick
 // (CF, RPB, VEC, SUB) for row split. Same decisions as scripts/analysis/ana/rules.py, which fitted the constants.
-//   generated: 2026-11-09
+//   generated: 2026-11-10
 //   training data: Y2 autotune sweep (705 samples from 118 all matrices) and merge cells from results/raw/Y2/gpu_*.csv (522 cells from 87 matrices)
 //   row part, geomean t_oracle/t_chosen: train 0.894, held-out 0.884 (159 samples from 27 matrices), leave-one-matrix-out 0.887 (training matrices)
-//   R1 on the merge cells: 0.963 (row only 0.937, merge only 0.814)
+//   R1 on the merge cells: 0.963 (row only 0.806, merge only 0.870)
+//   R1 row time: the kNN's pick, leave-one-matrix-out; 0 cells dropped
 //   model: fitted on ALL matrices (training + test): the held-out and train numbers below are in-sample; use --model train for honest ones
 #pragma once
 #include <cstddef>
@@ -37,8 +38,8 @@ inline constexpr double kGa = std::numeric_limits<double>::infinity();  // N <= 
 inline constexpr double kGb = 6.0;  // 16 < N <= 32: sub 16 if mean_deg <= gb else 32
 inline constexpr double kDelta = 6.0;  // VEC 2 if mean_deg <= delta (when B does not fit)
 inline constexpr double kRbig = 4.0;  // RPB when neither skewed nor B-fits
-inline constexpr double kBeta = 5.0;  // R1: merge path if cov > beta
-inline constexpr double kNu = 256.0;  // R1: ... and N <= nu
+inline constexpr double kBeta = 3.0;  // R1: merge path if cov > beta
+inline constexpr double kNu = std::numeric_limits<double>::infinity();  // R1: ... and N <= nu
 
 // Sub-warp only for N <= 32 (CF, VEC <= 2 there); never wider than N; VEC must divide N
 // (same rule as scripts/analysis/ana/selector.py::clamp).
