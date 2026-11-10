@@ -56,7 +56,7 @@ def pooled(df: pd.DataFrame, backend: str, timing_mode: str | None = None) -> pd
 
 OPTIONAL_GPU_COLS = ("t_cusparse_best", "t_tuned", "t_tuned_nosw", "t_tuned_sw", "swizzle_preprocess_ms", "t_tuned_sp",
                      "split_preprocess_ms", "t_tuned_sub", "t_tuned_fullwarp", "t_tuned_t64", "t_best_vec1",
-                     "t_tuned_merge", "t_tuned_rowsplit", "merge_preprocess_ms", "t_tuned_bin")
+                     "t_tuned_merge", "t_tuned_rowsplit", "merge_preprocess_ms", "t_tuned_bin", "t_tuned_row", "tuned_decomp")
 
 
 def gpu_table(df: pd.DataFrame) -> pd.DataFrame:
@@ -82,6 +82,10 @@ def gpu_table(df: pd.DataFrame) -> pd.DataFrame:
             best = ours.loc[ours["t"].idxmin()]
             r.update(t_tuned=best["t"], tuned=best["variant"], tuned_cf=best["cf"], tuned_rpb=best["rpb"],
                      tuned_vec=best["vec"], tuned_sw=best["swizzle"], cv_tuned=best["cv"], n_configs=len(ours))
+            r["tuned_decomp"] = "merge" if best["merge"] > 0 else "bin" if best["bins"] == 1 else "row"
+            rw = ours[(ours["merge"] == 0) & (ours["bins"] == 0)]
+            if len(rw):  # row split with any of its knobs (sw, sp, sub, tile)
+                r["t_tuned_row"] = rw["t"].min()
             full = ours[ours["sub"] == 32]
             sw_ = ours[ours["sub"] != 32]
             if len(sw_):  # sub-warp mapping vs the best full-warp config (N <= 32)
@@ -142,6 +146,9 @@ def gpu_table(df: pd.DataFrame) -> pd.DataFrame:
     out["sp_subwarp"] = sp("t_tuned_sub", "t_tuned_fullwarp")
     out["sp_tile64"] = sp("t_tuned_t64", "t_tuned_nosw")
     out["sp_merge"] = sp("t_tuned_merge", "t_tuned_rowsplit")
+    out["sp_merge_vs_row"] = sp("t_tuned_merge", "t_tuned_row")
+    out["sp_bin_vs_row"] = sp("t_tuned_bin", "t_tuned_row")
+    out["sp_row_vs_cusparse"] = sp("t_tuned_row", "t_cusparse_best")
     return out
 
 

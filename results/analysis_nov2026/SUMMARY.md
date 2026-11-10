@@ -1,0 +1,97 @@
+# Analysis summary
+
+Generated 2026-11-10 08:31 by `scripts/analysis/analyze.py`.
+
+## Data coverage
+
+| experiment | backend | rows | timed and valid | matrices | not ok (status) |
+|---|---|---|---|---|---|
+| Y10 | gpu | 486 | 480 | 27 | 6 |
+| Y16 | gpu | 96 | 0 | 6 | 0 |
+| Y2 | gpu | 63050 | 62552 | 118 | 498 |
+| Y7 | cpu | 11092 | 11092 | 118 | 0 |
+| Y8 | cpu | 1872 | 1872 | 12 | 0 |
+
+Profiled (Nsight Compute): 18 matrices, 1095 variant calls.
+
+Wrong results: **0**
+
+## Provenance
+
+- **commits:** `adca363c9265` (76110), `6e867aa6775c` (486)
+- **run ids:** `nov2026` (76596)
+- **devices:** `NVIDIA GeForce RTX 5060 Ti` (63632), `AMD EPYC 9115 16-Core Processor` (12964)
+- **hosts:** `c53` (12019), `c7` (10300), `c51` (9925), `c10` (9763), `c58` (9378), `c4` (9248), `c52` (8983), `c9` (6980)
+
+## Reproduction
+
+- **T1 · Geometric-mean speedups by N (Table VII analogue).** At N = 512: tuned vs best cuSPARSE 1.58× [1.50, 1.68]; the authors' CF 2 kernel vs best cuSPARSE – (paper, Pascal/Turing vs csrmm2: 1.37–1.43×). W/T/L 110/2/3. Tuned includes merge path and binning; row split alone: 1.53× [1.43, 1.63]. [T1_speedups.csv](tables/T1_speedups.csv)
+
+| N | matrices | tuned / cuSPARSE-best | authors CF2 / cuSPARSE-best | tuned / authors CF2 | ours / authors, same cfg | tuned (row split only) / cuSPARSE-best | W/T/L vs cuSPARSE | Wilcoxon p |
+|---|---|---|---|---|---|---|---|---|
+| 16 | 118 | 1.51× [1.42, 1.60] | – | – | – | 1.13× [1.04, 1.23] | 100/0/18 | 2.6e-17 |
+| 32 | 118 | 1.28× [1.23, 1.32] | – | – | – | 1.11× [1.04, 1.17] | 103/2/13 | 1.56e-17 |
+| 64 | 118 | 1.37× [1.31, 1.43] | – | – | – | 1.25× [1.17, 1.33] | 107/2/9 | 1.05e-19 |
+| 128 | 118 | 1.52× [1.44, 1.61] | – | – | – | 1.39× [1.29, 1.49] | 115/1/2 | 5.3e-21 |
+| 256 | 118 | 1.57× [1.49, 1.67] | – | – | – | 1.48× [1.37, 1.58] | 115/0/3 | 6.33e-21 |
+| 512 | 116 | 1.58× [1.50, 1.68] | – | – | – | 1.53× [1.43, 1.63] | 110/2/3 | 3.93e-20 |
+
+- **F1 · GFLOPS per matrix: authors' CF 2 vs ours tuned vs best cuSPARSE.** At N = 512, the tuned kernel beats the best cuSPARSE algorithm on 112 of 116 matrices (sorted by mean degree, top = sparsest). [F1_gflops_per_matrix.png](figures/F1_gflops_per_matrix.png)
+- **F3 · Which coarsening factor wins (the paper fixed CF = 2; its Fig. 9).** Best CF across all (matrix, N): CF 1 ×378, CF 2 ×317, CF 4 ×7, CF 8 ×3. [F3_best_cf_counts.png](figures/F3_best_cf_counts.png)
+- **F4 · Same algorithm, same settings: authors' code vs our implementation** — _skipped: no paired legacy/ours rows_
+- **T2 · Nsight Compute counters (Tables V/VI analogue).** 18 matrices profiled. [T2_ncu_counters.csv](tables/T2_ncu_counters.csv)
+## Hypotheses
+
+- **F5 · H1: does CRC pay off only for long rows?** Spearman rank correlation of CRC's speedup with tile fill: N=32: ρ=0.35 (p=8e-05, n=118); N=128: ρ=0.47 (p=8.9e-08, n=118); N=512: ρ=0.56 (p=9.5e-11, n=115). H1 predicts ρ > 0.8. [F5_H1_crc_vs_degree.png](figures/F5_H1_crc_vs_degree.png)
+- **F6 · H2: best coarsening factor over the density × skew grid.** 42 of 30 grid cells measured. At N = 512 the best CF is 1 in 42 cells. H2 predicts the best CF falls as skew rises. [F6_H2_best_cf_heatmap.png](figures/F6_H2_best_cf_heatmap.png)
+- **F7 · H3: is the skew penalty specific to the GPU?** At N = 512, the GPU's advantage over cuSPARSE vs skew: Spearman ρ = -0.30 (n = 115). Lowest: email-Eu-core-temporal (CoV 1.3) at 0.81×; swizzle is the best choice on 32 of 115 matrices. [F7_H3_skew.png](figures/F7_H3_skew.png)
+- **F8 · H4: does the CPU close the gap at small N?** Geomean GPU speedup over the best CPU variant: N=16: 1.9×, N=32: 2.8×, N=64: 3.2×, N=128: 4.1×, N=256: 4.5×, N=512: 4.8×. Spearman ρ(N, speedup) = 0.55; H4 predicts the ratio grows with N. [F8_H4_gpu_vs_cpu_by_N.png](figures/F8_H4_gpu_vs_cpu_by_N.png)
+- **F30 · H6 / H8: merge path and row binning vs the best row split, by skew.** Geomean of best row split ÷ best merge path, per N: N = 16: 1.721× over 59 matrices with CoV ≥ 2 (54 wins), 0.775× over 22 with CoV < 1 (0 wins); N = 32: 1.263× over 59 matrices with CoV ≥ 2 (40 wins), 0.804× over 22 with CoV < 1 (0 wins); N = 64: 1.011× over 59 matrices with CoV ≥ 2 (29 wins), 0.729× over 22 with CoV < 1 (1 wins); N = 128: 1.064× over 59 matrices with CoV ≥ 2 (29 wins), 0.786× over 22 with CoV < 1 (1 wins); N = 256: 1.005× over 59 matrices with CoV ≥ 2 (26 wins), 0.795× over 22 with CoV < 1 (1 wins); N = 512: 0.941× over 57 matrices with CoV ≥ 2 (22 wins), 0.798× over 22 with CoV < 1 (1 wins). H6 fails at N = 512 (CoV ≥ 2 geomean 0.941×) (needs > 1 at CoV ≥ 2 for every N and ≤ 1.02 at CoV < 1). H8 fails: binning gets a median 0.32 of merge's gain (94 cells, CoV ≥ 2, N ≤ 32; holds if ≥ 0.5). [F30_decomp.png](figures/F30_decomp.png)
+- **F31 · H7: crossover CoV from row split to merge path / binning.** Crossover CoV (smallest skew from which merge path or binning wins at every larger skew), range over densities: N = 16: 1–2 (6 of 6 densities); N = 32: 2–16 (6 of 6 densities); N = 64: 0.5–16 (4 of 6 densities); N = 128: 0.5–16 (4 of 6 densities); N = 256: 0.5–16 (3 of 6 densities); N = 512: 0.5–16 (3 of 6 densities). Median over all (N, d) with one: 4 (26 of 36). Cells show best row split ÷ tuned. [F31_crossover.png](figures/F31_crossover.png)
+## Tuning and ablations
+
+- **F11 · How much does per-matrix tuning buy over the paper's fixed settings?** Tuning gains 1.81× [1.74, 1.89] over the paper's fixed CF 2 / RPB 8 across all (matrix, N); max 20.93×. [F11_tuning_gain_ecdf.png](figures/F11_tuning_gain_ecdf.png)
+- **F13 · Learned configuration selector: how close to the best configuration?** Held-out (27 matrices, 159 samples), geomean t_best ÷ t_chosen: selector 0.935, 5-NN baseline 0.920, traffic-model rule 0.772, paper default 0.831, best fixed 0.777, perfect choice within the 6-config portfolio 0.980. Leave-one-matrix-out: 0.939. Deployed model: 3-NN over a portfolio of up to 6 configs, chosen by leave-one-matrix-out CV on the training matrices only (best kNN 0.941, best tree 0.909).  Measured in the kernel launcher (X10/Y10), geomean t_tuned ÷ t_policy: learned selector 0.759 (n = 159, held-out); rulebook 0.851 (n = 159, held-out); auto 0.876 (n = 159, held-out). auto ran the merge path on 44% of its 160 rows. Rulebook constants (R1): beta = 3, nu = inf. Choosing costs 0.231 ms on the host (features + model, median; 0.24× one SpMM call), paid once per graph. [F13_selector.png](figures/F13_selector.png)
+- **F12 · Ablations at N = 512: vector width, read-only path, row swizzle, long-row split, 64-wide tile.** Geomean at N = 512: vector loads 1.028×, read-only path 1.011×, row swizzle 0.927× (swizzle only re-runs each matrix's 3 fastest configs). Long-row split, on the 61 matrices where it ran: geomean 1.02×, best 1.79× (grid_d64_cov16). 64-wide tile on 115 matrices: geomean 0.97×, faster on 35 (best 1.11×). [F12_ablations.png](figures/F12_ablations.png)
+- **T8 · What each optional knob is worth to the autotuner (best without ÷ best with).** As options the autotuner keeps only where they win, the knobs are worth (best without ÷ best with): row swizzle 1.030× at N = 16 (helps 18 matrices, max 1.45×), 1.001× at N = 512; long-row split 1.000× at N = 16 (helps 1 matrices, max 1.02×), 1.006× at N = 512; 64-wide tile 1.000× at N = 16 (helps 1 matrices, max 1.02×), 1.003× at N = 512; sub-warp rows 1.317× at N = 16 (helps 104 matrices, max 2.12×); merge path 1.173× at N = 16 (helps 59 matrices, max 2.92×), 1.031× at N = 512; row binning 1.002× at N = 16 (helps 4 matrices, max 1.11×), 1.000× at N = 512. F12's always-on ratios understate swizzle and split: they cost where they don't help and pay mostly at small N. [T8_option_value.csv](tables/T8_option_value.csv)
+## Scaling
+
+- **F9 · CPU strong scaling (course-required scaling plot).** N = 16, 32, 64, 128, 256, 512, omp dynamic 64. Speedup at 16 threads (Amdahl serial fraction s): amazon0312 6.3× (s=0.115); com-Amazon 5.8× (s=0.132); email-Enron 8.0× (s=0.069); grid_d128_cov0 5.7× (s=0.138); grid_d32_cov2 5.3× (s=0.155); grid_d64_cov1 5.4× (s=0.151); paper_er_m14_d10 10.6× (s=0.034); rmat_m18_d4 6.2× (s=0.114); web-BerkStan 6.3× (s=0.105); web-NotreDame 5.1× (s=0.162); wiki-RfA 10.0× (s=0.040); wiki-talk-temporal 4.7× (s=0.185). [F9_cpu_strong_scaling.png](figures/F9_cpu_strong_scaling.png)
+- **F10 · Problem-size scaling (d = 16, CoV = 1).** At N = 512, tuned GFLOPS from M = 16384 to 1048576: 980 → 794 → 482 → 219. [F10_size_scaling.png](figures/F10_size_scaling.png)
+- **F28 · GPU strong scaling: the same kernel on 8 to 36 SMs (green contexts)** — _skipped: no SM-partition rows (X15, bench_gpu --sm-counts)_
+## Timing modes, energy, resources
+
+- **F18 · L2 cliff: how much of the warm-cache speed survives a cold L2?** — _skipped: no cold-L2 rows (X4)_
+- **F19 · Launch overhead: stream launches vs a CUDA graph** — _skipped: no CUDA-graph rows (X4)_
+- **F20 · Energy efficiency (GFLOP per joule) by implementation.** ours-best vs best cuSPARSE: 1.14× the work per joule (705 (matrix, N)); board power 131 W median (max 210), SM clock 2745 MHz median (min 1935; calls ≥ 50 µs, shorter ones are too brief for NVML's clock sample); 2177 GPU rows saw a power/thermal slowdown reason. [F20_energy.png](figures/F20_energy.png)
+- **T6 · Registers, occupancy and waves per kernel configuration.** 59 configurations: registers 32–76 per thread, theoretical occupancy 0.50–1.00. The per-(matrix, N) winners run at 1.00 median theoretical occupancy (22% of them below 0.75). [T6_resources.csv](tables/T6_resources.csv)
+## Tuning and ablations
+
+- **F22 · Preprocessing break-even: after how many calls does setup work pay off?** row swizzle (vs ours, unsorted): never faster in 68% of 591 cases, repaid within a 800-call GCN run in 32% (median 4 calls when it pays); long-row split (vs ours, unsplit): never faster in 42% of 381 cases, repaid within a 800-call GCN run in 55% (median 36 calls when it pays); cuSPARSE ALG3 (vs other cuSPARSE): never faster in 45% of 705 cases, repaid within a 800-call GCN run in 53% (median 20 calls when it pays); cuSPARSE ALG3 (vs ours, tuned): never faster in 94% of 705 cases, repaid within a 800-call GCN run in 4% (median 129 calls when it pays). [F22_breakeven.png](figures/F22_breakeven.png)
+- **F26 · Small N: packing 2–4 rows into a warp (sub-warp mapping).** N = 16: best-of-both vs full-warp only 1.32× geomean (sub-warp wins on 88% of 118 matrices, max 2.12×); vs best cuSPARSE 1.15× → 1.51×; N = 32: best-of-both vs full-warp only 1.09× geomean (sub-warp wins on 64% of 118 matrices, max 1.65×); vs best cuSPARSE 1.18× → 1.28×. Short rows leave most of a 32-lane warp idle at small N; 16 or 8 lanes per row fill it. [F26_subwarp.png](figures/F26_subwarp.png)
+## Cross-generation
+
+- **F21 · Across five GPU generations: do the paper's claims hold? (N = 512)** — _skipped: needs rows from at least two GPU models (X13)_
+## Locality
+
+- **F25 · H5: does vertex order matter on a big-L2 GPU?** — _skipped: no relabeled matrices measured (X14)_
+## Precision
+
+- **F27 · Half-precision features: fp16 B and C, fp32 accumulation** — _skipped: no fp16 rows (X17, bench_gpu --precision f16)_
+## CPU variants
+
+- **T3 · CPU variants at N = 512, 16 threads.** 16-thread speedup over serial: geomean 6.8×. MKL vs best OpenMP: 0.77×. Blocking vs row-parallel: 0.86×. AVX2 and scalar vs AVX-512: 0.99× / 0.42×. [T3_cpu_variants.csv](tables/T3_cpu_variants.csv)
+## End to end (PyTorch)
+
+- **T5 · End to end: 2-layer GCN training epoch and aggregation time (PyTorch op).** Training epoch vs torch.sparse (cuSPARSE, incl. its backward): geomean 2.06× faster (max 7.78× on grid_d16_cov1, hidden 16); aggregation alone 1.41×; selector vs paper config on aggregation 1.14× (max 2.07×). Features and labels are random with the real datasets' dimensions. [T5_gcn.csv](tables/T5_gcn.csv)
+- **F29 · Max aggregation (GraphSAGE max-pool): our kernel vs PyTorch gather + scatter_reduce(amax).** Max aggregation vs PyTorch's gather + scatter_reduce(amax): geomean 6.75× faster over 17 (graph, N), max 15.30× (pubmed, N = 256). PyTorch materialises one message per edge (nnz × N floats); our kernel keeps the running max in registers, so its extra memory is only the output (geomean 10× less); the baseline ran out of memory on 1 (graph, N). cuSPARSE has no max-SpMM, so this is the baseline a GNN library would use. A training step (forward + backward to X) is 7.79× faster (geomean over 15): our backward re-finds each maximum's edge instead of storing per-edge messages. [F29_maxagg.png](figures/F29_maxagg.png)
+## Profiling
+
+- **F23 · An analytical traffic model: load sectors exactly, DRAM from the B column slice.** Predicted global-load sectors match Nsight Compute on 331 profiled calls of our and the authors' kernels (median error 0.00%, max 0.00%), from the matrix structure alone. DRAM reads are 1.52× the compulsory minimum when the B column slice fits in L2 (187 calls) and 3.67× when it does not (144): the column blocking is an implicit L2 tiling of B, and coarsening (larger CF) widens the slice. [F23_traffic_model.png](figures/F23_traffic_model.png)
+- **F24 · Warp timelines: where the load imbalance is, and what row swizzle does to it.** 56 traced kernels. In the most imbalanced one of at least 100 µs (wiki-Talk, 24.57 ms), 90% of the kernel is a tail after half the SMs have finished; row swizzle leaves 87% and runs 1.24× as fast. Its longest row (100022 nonzeros) is one warp's work and alone takes 100% of the swizzled kernel: no row order fixes that, only splitting long rows. Median tail: 14% unsorted, 1% swizzled. [F24_warp_timelines.png](figures/F24_warp_timelines.png)
+- **F24b · Row split vs merge path, per SM.** 6 matrices traced with both kernels. wiki-Talk (N = 128): rows 14819 µs with a 85% tail, merge path 8475 µs with a 0% tail, 3.3% of merge warp time in the fix-up; grid_d16_cov4 (N = 128): rows 2200 µs with a 66% tail, merge path 765 µs with a 1% tail, 4.0% of merge warp time in the fix-up; cora (N = 128): rows 5 µs with a 16% tail, merge path 9 µs with a 5% tail, 19.0% of merge warp time in the fix-up. [F24b_row_vs_merge_timelines.png](figures/F24b_row_vs_merge_timelines.png)
+- **F14 · Roofline: where each kernel sits (Nsight Compute, base clocks).** 1095 profiled calls; median arithmetic intensity 1.22 flop per DRAM byte (0.5 if every B read hit DRAM). Median DRAM bandwidth 238 GB/s, max 423 of 448. [F14_roofline.png](figures/F14_roofline.png)
+- **F15 · Why warps wait: stall reasons per variant.** Dominant stall on amazon0601 at N = 512: long scoreboard (memory-latency bound, as expected for SpMM). [F15_stalls.png](figures/F15_stalls.png)
+## Measurement quality
+
+- **F17 · Measurement noise: trial-to-trial coefficient of variation.** 357 of 75996 measurements have CV > 5% (flagged for re-runs); GPU median CV 0.07%. [F17_noise.png](figures/F17_noise.png)

@@ -38,18 +38,23 @@ def f1_gflops(gt: pd.DataFrame, feats, fw: FigureWriter) -> Finding:
     fig, axes = plt.subplots(1, len(Ns), figsize=(3.2 * len(Ns), 0.28 * len(order) + 1.4), sharey=True)
     axes = np.atleast_1d(axes)
     y = np.arange(len(order))
+    has_row = "t_tuned_row" in gt and gt["t_tuned_row"].notna().any()
     for ax, n in zip(axes, Ns):
         d = gt[gt["N"] == n].set_index("matrix").reindex(order)
-        h = 0.26
+        h = 0.22 if has_row else 0.26
         ax.barh(y - h, d.get("gflops_legacy2"), h, color=PAPER, label="authors' kernel, CF 2")
         ax.barh(y, d.get("gflops_tuned"), h, color=OURS, label="ours, tuned")
         ax.barh(y + h, d.get("gflops_cusparse_best"), h, color=CUSPARSE, label="best cuSPARSE")
+        if has_row:
+            ax.barh(y + 2 * h, 2.0 * d["nnz"] * d["N"] / (d["t_tuned_row"] * 1e6), h, color=EXTRA, label="tuned, row split only")
         ax.set_title(f"N = {n}")
         ax.set_xlabel("GFLOPS")
         ax.set_yticks(y, [short(m, 18) for m in order])
         ax.invert_yaxis()
-    axes[0].legend(loc="lower center", bbox_to_anchor=(0.5 * len(Ns), 1.06), ncol=3)
-    data = gt[gt["N"].isin(Ns)][["matrix", "N", "gflops_legacy2", "gflops_tuned", "gflops_cusparse_best"]]
+    axes[0].legend(loc="lower center", bbox_to_anchor=(0.5 * len(Ns), 1.06), ncol=4 if has_row else 3)
+    data = gt[gt["N"].isin(Ns)][["matrix", "N", "gflops_legacy2", "gflops_tuned", "gflops_cusparse_best"]].copy()
+    if has_row:
+        data["gflops_tuned_row"] = 2.0 * gt.loc[data.index, "nnz"] * data["N"] / (gt.loc[data.index, "t_tuned_row"] * 1e6)
     f.files.append(fw.save(fig, "F1_gflops_per_matrix", data))
     d = gt[gt["N"] == Ns[-1]]
     wins = int((d["sp_tuned_vs_cusparse"] > 1).sum())
@@ -70,7 +75,8 @@ def t1_speedups(gt: pd.DataFrame, fw: FigureWriter) -> Finding:
                          ("authors_cf2_vs_cusparse_best", "sp_legacy2_vs_cusparse"),
                          ("tuned_vs_authors_cf2", "sp_tuned_vs_legacy2"),
                          ("tuned_vs_ours_paper_cfg", "sp_tuned_vs_paper"),
-                         ("ours_vs_authors_same_cfg", "sp_ours_vs_legacy_same_cfg")):
+                         ("ours_vs_authors_same_cfg", "sp_ours_vs_legacy_same_cfg"),
+                         ("tuned_row_vs_cusparse_best", "sp_row_vs_cusparse")):
             g, lo, hi = stats.geomean_ci(d[col]) if col in d else (np.nan,) * 3
             r[key], r[key + "_lo"], r[key + "_hi"] = g, lo, hi
         # win / tie / loss of tuned vs best cuSPARSE, with a noise-aware tie band
@@ -87,7 +93,8 @@ def t1_speedups(gt: pd.DataFrame, fw: FigureWriter) -> Finding:
     t = pd.DataFrame(rows)
     show = t[["N", "matrices"]].copy()
     for key, label in (("tuned_vs_cusparse_best", "tuned / cuSPARSE-best"), ("authors_cf2_vs_cusparse_best", "authors CF2 / cuSPARSE-best"),
-                       ("tuned_vs_authors_cf2", "tuned / authors CF2"), ("ours_vs_authors_same_cfg", "ours / authors, same cfg")):
+                       ("tuned_vs_authors_cf2", "tuned / authors CF2"), ("ours_vs_authors_same_cfg", "ours / authors, same cfg"),
+                       ("tuned_row_vs_cusparse_best", "tuned (row split only) / cuSPARSE-best")):
         show[label] = [_fmt_ci(a, b, c) for a, b, c in zip(t[key], t[key + "_lo"], t[key + "_hi"])]
     show["W/T/L vs cuSPARSE"] = t["win_tie_loss"]
     show["Wilcoxon p"] = t["wilcoxon_p"].map(lambda p: f"{p:.3g}" if np.isfinite(p) else "–")
@@ -100,11 +107,14 @@ def t1_speedups(gt: pd.DataFrame, fw: FigureWriter) -> Finding:
                    ("tuned_vs_ours_paper_cfg", "tunedVsPaperCfg")):
         fw.macro(m, last[key])
         fw.macro(m + "CI", f"[{last[key + '_lo']:.2f}, {last[key + '_hi']:.2f}]")
+    fw.macro("tunedRowVsCusparse", last["tuned_row_vs_cusparse_best"])
     fw.macro("winTieLoss", last["win_tie_loss"])
     fw.macro("matricesHeadline", str(int(last["matrices"])))
     f.text = (f"At N = {int(last['N'])}: tuned vs best cuSPARSE {_fmt_ci(last['tuned_vs_cusparse_best'], last['tuned_vs_cusparse_best_lo'], last['tuned_vs_cusparse_best_hi'])}; "
               f"the authors' CF 2 kernel vs best cuSPARSE {_fmt_ci(last['authors_cf2_vs_cusparse_best'], last['authors_cf2_vs_cusparse_best_lo'], last['authors_cf2_vs_cusparse_best_hi'])} "
-              f"(paper, Pascal/Turing vs csrmm2: 1.37–1.43×). W/T/L {last['win_tie_loss']}.")
+              f"(paper, Pascal/Turing vs csrmm2: 1.37–1.43×). W/T/L {last['win_tie_loss']}."
+              + (f" Tuned includes merge path and binning; row split alone: {_fmt_ci(last['tuned_row_vs_cusparse_best'], last['tuned_row_vs_cusparse_best_lo'], last['tuned_row_vs_cusparse_best_hi'])}."
+                 if np.isfinite(last["tuned_row_vs_cusparse_best"]) else ""))
     f.table = show
     return f
 
@@ -287,6 +297,130 @@ def f8_h4(gt: pd.DataFrame, ct: pd.DataFrame, fw: FigureWriter) -> Finding:
 
 
 # ------------------------------------------------------------------ tuning, ablations, scaling
+def f30_decomp(gt: pd.DataFrame, feats, fw: FigureWriter) -> Finding:
+    """H6 / H8: what merge path and row binning buy over the best row-split configuration, against skew."""
+    f = Finding("F30", "H6 / H8: merge path and row binning vs the best row split, by skew")
+    need = ("sp_merge_vs_row", "sp_bin_vs_row", "cov")
+    if gt.empty or any(c not in gt for c in need) or gt["sp_merge_vs_row"].notna().sum() == 0:
+        f.skipped = "needs merge-path and row-split sweeps (nov2026 X2)"
+        return f
+    d = gt.dropna(subset=["sp_merge_vs_row"]).copy()
+    Ns = sorted(d["N"].unique())[:6]
+    fig, axes = plt.subplots(2, 3, figsize=(8.4, 5.0), sharex=True, sharey=True)
+    for ax, n in zip(axes.ravel(), Ns):
+        s = d[d["N"] == n]
+        x = s["cov"].clip(lower=0.01)
+        ax.scatter(x, s["sp_merge_vs_row"], s=14, color=OURS, alpha=0.7, edgecolor="white", linewidth=0.4, label="merge path")
+        ax.scatter(x, s["sp_bin_vs_row"], s=14, color=EXTRA, alpha=0.7, edgecolor="white", linewidth=0.4, marker="s", label="row binning")
+        ax.axhline(1, color=INK2, lw=1, ls="--")
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.set_yticks([0.5, 1, 2, 4])
+        ax.set_yticks([], minor=True)
+        ax.set_yticklabels(["0.5", "1", "2", "4"])
+        ax.set_title(f"N = {int(n)}")
+    for ax in axes.ravel()[len(Ns):]:
+        ax.set_visible(False)
+    for ax in axes[1]:
+        ax.set_xlabel("CoV of row lengths")
+    for ax in axes[:, 0]:
+        ax.set_ylabel("best row split ÷ variant")
+    axes[0, 0].legend(loc="upper left")
+    out = d[d["N"].isin(Ns)][["matrix", "N", "cov", "sp_merge_vs_row", "sp_bin_vs_row"]].copy()
+    out["cov_plotted"] = out["cov"].clip(lower=0.01)
+    f.files.append(fw.save(fig, "F30_decomp", out))
+    parts, hi_g, lo_g = [], {}, {}
+    for n in Ns:
+        s = d[d["N"] == n]
+        hi, lo = s[s["cov"] >= 2]["sp_merge_vs_row"], s[s["cov"] < 1]["sp_merge_vs_row"]
+        hi_g[n] = stats.geomean(hi) if len(hi) else np.nan
+        lo_g[n] = stats.geomean(lo) if len(lo) else np.nan
+        parts.append(f"N = {int(n)}: {hi_g[n]:.3f}× over {len(hi)} matrices with CoV ≥ 2 ({int((hi > 1.005).sum())} wins), "
+                     f"{lo_g[n]:.3f}× over {len(lo)} with CoV < 1 ({int((lo > 1.005).sum())} wins)")
+    fails = [f"N = {int(n)} (CoV ≥ 2 geomean {hi_g[n]:.3f}×)" for n in Ns if not hi_g[n] > 1]
+    fails += [f"N = {int(n)} (CoV < 1 geomean {lo_g[n]:.3f}×)" for n in Ns if lo_g[n] > 1.02]
+    h6 = "H6 holds" if not fails else "H6 fails at " + ", ".join(fails)
+    fw.macro("h6MergeSkewGeomean", hi_g[Ns[-1]], "{:.2f}")
+    c = d[(d["cov"] >= 2) & (d["N"] <= 32) & (d["sp_merge_vs_row"] > 1.005)]
+    share = ((c["sp_bin_vs_row"] - 1) / (c["sp_merge_vs_row"] - 1)).dropna()
+    if len(share):
+        med = float(share.median())
+        fw.macro("h8BinShare", med, "{:.2f}")
+        h8 = f"H8 {'holds' if med >= 0.5 else 'fails'}: binning gets a median {med:.2f} of merge's gain ({len(share)} cells, CoV ≥ 2, N ≤ 32; holds if ≥ 0.5)"
+    else:
+        h8 = "H8 not testable (no CoV ≥ 2, N ≤ 32 cell where merge wins with a binning time)"
+    f.text = ("Geomean of best row split ÷ best merge path, per N: " + "; ".join(parts) + f". {h6} (needs > 1 at CoV ≥ 2 for every N and ≤ 1.02 at CoV < 1). {h8}.")
+    return f
+
+
+def f31_crossover(gt: pd.DataFrame, fw: FigureWriter) -> Finding:
+    """H7: over the density × skew grid, from which CoV on merge path or binning beats the row split."""
+    from matplotlib.colors import ListedColormap
+    from matplotlib.patches import Patch
+    f = Finding("F31", "H7: crossover CoV from row split to merge path / binning")
+    if gt.empty or "tuned_decomp" not in gt or "t_tuned_row" not in gt or not (gt["t_tuned_merge"].notna().any() or gt["t_tuned_bin"].notna().any()):
+        f.skipped = "needs merge-path or row-binning sweeps (nov2026 X2)"
+        return f
+    d = gt[gt["matrix"].str.startswith("grid_") & gt["tuned_decomp"].notna()].copy()
+    if d.empty:
+        f.skipped = "no grid matrices tuned"
+        return f
+    d["d"] = d["matrix"].str.extract(r"grid_d(\d+)_")[0].astype(int)
+    d["c"] = d["matrix"].str.extract(r"_cov([\d.]+)$")[0].astype(float)
+    d["ratio"] = d["t_tuned_row"] / d["t_tuned"]
+    code = {"row": 0, "bin": 1, "merge": 2}
+    cmap = ListedColormap(["#e4e3df", EXTRA, OURS])
+    Ns = sorted(d["N"].unique())[:6]
+    fig, axes = plt.subplots(2, 3, figsize=(9.0, 5.6), sharex=True, sharey=True)
+    for ax, n in zip(axes.ravel(), Ns):
+        s = d[d["N"] == n]
+        win = s.pivot_table(index="d", columns="c", values="tuned_decomp", aggfunc="first")
+        rat = s.pivot_table(index="d", columns="c", values="ratio")
+        ax.imshow(win.apply(lambda col: col.map(code)).values.astype(float), cmap=cmap, vmin=-0.5, vmax=2.5, aspect="auto")
+        ax.set_xticks(range(win.shape[1]), [f"{c:g}" for c in win.columns])
+        ax.set_yticks(range(win.shape[0]), win.index)
+        for i in range(win.shape[0]):
+            for j in range(win.shape[1]):
+                v = rat.values[i, j]
+                if np.isfinite(v):
+                    ax.text(j, i, f"{v:.2f}", ha="center", va="center", fontsize=6.5, color="white" if win.values[i, j] == "merge" else "black")
+        ax.set_title(f"N = {int(n)}")
+        ax.grid(False)
+    for ax in axes.ravel()[len(Ns):]:
+        ax.set_visible(False)
+    for ax in axes[1]:
+        ax.set_xlabel("CoV of row lengths (skew)")
+    for ax in axes[:, 0]:
+        ax.set_ylabel("mean degree")
+    fig.legend(handles=[Patch(color="#e4e3df", label="row split"), Patch(color=EXTRA, label="row binning"), Patch(color=OURS, label="merge path")],
+               loc="lower center", ncol=3, bbox_to_anchor=(0.5, -0.03))
+    rows, cross = [], {}
+    for (n, dd), g in d.sort_values("c").groupby(["N", "d"]):
+        wins = (g["tuned_decomp"] != "row").values
+        cs = g["c"].values
+        cx = np.nan
+        for i in range(len(cs)):
+            if wins[i:].all():
+                cx = cs[i]
+                break
+        cross[(int(n), int(dd))] = cx
+    for r in d.itertuples():
+        rows.append({"N": int(r.N), "d": r.d, "c": r.c, "winner": r.tuned_decomp, "ratio": r.ratio})
+    f.files.append(fw.save(fig, "F31_crossover", pd.DataFrame(rows).sort_values(["N", "d", "c"])))
+    parts = []
+    for n in Ns:
+        v = [x for (nn, _), x in cross.items() if nn == int(n)]
+        fin = [x for x in v if np.isfinite(x)]
+        parts.append(f"N = {int(n)}: " + (f"{min(fin):g}–{max(fin):g} ({len(fin)} of {len(v)} densities)" if fin else f"none ({len(v)} densities)"))
+    allc = [x for x in cross.values() if np.isfinite(x)]
+    if allc:
+        fw.macro("h7CrossoverMedian", float(np.median(allc)), "{:.2f}")
+    f.text = ("Crossover CoV (smallest skew from which merge path or binning wins at every larger skew), range over densities: " + "; ".join(parts)
+              + (f". Median over all (N, d) with one: {np.median(allc):g} ({len(allc)} of {len(cross)})." if allc else ". No (N, d) has a crossover.")
+              + " Cells show best row split ÷ tuned.")
+    return f
+
+
 def f11_tuning(gt: pd.DataFrame, fw: FigureWriter) -> Finding:
     f = Finding("F11", "How much does per-matrix tuning buy over the paper's fixed settings?")
     d = gt.dropna(subset=["sp_tuned_vs_paper"])
@@ -374,7 +508,8 @@ def t8_option_value(g: pd.DataFrame, fw: FigureWriter) -> Finding:
         f.skipped = "no autotune rows (X2)"
         return f
     knobs = {"row swizzle": ours["swizzle"] == 1, "long-row split": ours["split"] == 1,
-             "64-wide tile": ours["tile"] == 64, "sub-warp rows": ours["sub"] != 32}
+             "64-wide tile": ours["tile"] == 64, "sub-warp rows": ours["sub"] != 32,
+             "merge path": ours["merge"] > 0, "row binning": ours["bins"] == 1}
     rows = []
     for n in sorted(ours["N"].unique()):
         o = ours[ours["N"] == n]
@@ -1351,7 +1486,7 @@ def f3_best_cf(gt: pd.DataFrame, fw: FigureWriter) -> Finding:
     return f
 
 
-def f13_selector(df: pd.DataFrame, feats, fw: FigureWriter, raw_root: str = "") -> Finding:
+def f13_selector(df: pd.DataFrame, feats, fw: FigureWriter, raw_root: str = "", gt: pd.DataFrame | None = None) -> Finding:
     from . import selector as S
     f = Finding("F13", "Learned configuration selector: how close to the best configuration?")
     ds = S.build(df, feats)
@@ -1372,30 +1507,63 @@ def f13_selector(df: pd.DataFrame, feats, fw: FigureWriter, raw_root: str = "") 
     ax.text(ev["ceiling_test"], 0.02, " portfolio ceiling", fontsize=7, color=INK2, rotation=90, va="bottom")
     ax.set_xlabel("t_best ÷ t_chosen (1 = optimal)")
     ax.set_ylabel("share of held-out (matrix, N)")
-    ax.legend(fontsize=7, loc="upper left")
-    f.files.append(fw.save(fig, "F13_selector", h))
     fw.table(ev["lomo"], "T4_selector_lomo")
     with open(os.path.join(fw.tables, "selector_tree.txt"), "w") as fh:
         fh.write(ev["tree_text"])
     online = ""
-    sel = df[df["valid"] & (df["variant"] == "selector")]
-    if len(sel):
-        import glob
-        import json
-        seen = None  # the model used for these rows, as stamped by bench_gpu into <csv>.meta.jsonl
-        for src in sel["source"].unique():
-            meta = os.path.join(raw_root, src + ".meta.jsonl")
-            if os.path.exists(meta):
-                for line in open(meta):
-                    tr = json.loads(line).get("selector_trained_on")
-                    if tr is not None:
-                        seen = (seen or set()) | set(filter(None, tr.split(",")))
-        q = [ds.oracle.get((m, int(n)), np.nan) / t for m, n, t in zip(sel["matrix"], sel["N"], sel["time_ms_med"])]
+    import json
+    meas = df[df["valid"] & df["variant"].isin(["selector", "rulebook", "auto"]) & df["exp"].astype(str).str.endswith("10")]
+    sel = df[df["valid"] & (df["variant"] == "selector")]  # all selector rows: the launcher-cost estimate below
+    t_gt = gt.set_index(["matrix", "N"])["t_tuned"] if gt is not None and len(gt) and "t_tuned" in gt else pd.Series(dtype=float)
+    seen = None  # the models used for these rows, as stamped by bench_gpu into <csv>.meta.jsonl
+    for src in meas["source"].unique():
+        meta = os.path.join(raw_root, src + ".meta.jsonl")
+        if os.path.exists(meta):
+            for line in open(meta):
+                tr = json.loads(line).get("selector_trained_on")
+                if tr is not None:
+                    seen = (seen or set()) | set(filter(None, tr.split(",")))
+    labels = {"selector": "learned selector", "rulebook": "rulebook", "auto": "auto"}
+    parts, curves = [], {}
+    for v in ("selector", "rulebook", "auto"):
+        mv = meas[meas["variant"] == v]
+        if mv.empty:
+            continue
+        q = pd.Series([t_gt.get((m, int(n)), np.nan) / t for m, n, t in zip(mv["matrix"], mv["N"], mv["time_ms_med"])]).dropna()
+        q = q[np.isfinite(q)]
+        if q.empty:
+            continue
+        curves[v] = np.sort(q.values)
         kind = ("unknown provenance" if seen is None else
-                "in-sample: the deployed model was trained on these matrices" if set(sel["matrix"]) & seen else
-                "held-out: the deployed model never saw these matrices")
-        online = (f" Measured in the kernel launcher (X10, {len(sel)} runs): {stats.geomean([x for x in q if np.isfinite(x)]):.3f} "
-                  f"of the X2 oracle ({kind}" + ("; re-run X10 with train_selector.py --model train for a held-out number)." if "in-sample" in kind else ")."))
+                "in-sample" if set(mv["matrix"]) & seen else "held-out")
+        g = stats.geomean(q)
+        fw.macro(v + "Measured", g, "{:.3f}")
+        parts.append(f"{labels[v]} {g:.3f} (n = {len(q)}, {kind})")
+    if parts:
+        online = (" Measured in the kernel launcher (X10/Y10), geomean t_tuned ÷ t_policy: " + "; ".join(parts) + ".")
+        if "in-sample" in online:
+            online += " In-sample: re-run with train_selector.py --model train for a held-out number."
+        au = meas[meas["variant"] == "auto"]
+        if len(au) and "kernel" in au:
+            online += f" auto ran the merge path on {(au['kernel'] == 'merge').mean() * 100:.0f}% of its {len(au)} rows."
+        pj = os.path.join(os.path.dirname(os.path.abspath(raw_root)), "analysis", "rulebook", "params.json") if raw_root else ""
+        if pj and os.path.exists(pj) and ("auto" in curves or "rulebook" in curves):
+            try:
+                pr = json.load(open(pj))
+                online += " Rulebook constants (R1): " + ", ".join(f"{k} = {pr[k]:.4g}" if isinstance(pr.get(k), (int, float)) else f"{k} = {pr[k]}"
+                                                                     for k in ("beta", "nu", "β", "ν") if k in pr) + "."
+            except Exception:
+                pass
+    if "rulebook" in curves:
+        ax.step(curves["rulebook"], np.arange(1, len(curves["rulebook"]) + 1) / len(curves["rulebook"]), where="post", color=PAPER,
+                ls=":", lw=1.6, label=f"rulebook, measured ({stats.geomean(curves['rulebook']):.2f})")
+    if "auto" in curves:
+        ax.step(curves["auto"], np.arange(1, len(curves["auto"]) + 1) / len(curves["auto"]), where="post", color=OURS,
+                ls="--", lw=1.6, label=f"auto, measured ({stats.geomean(curves['auto']):.2f})")
+    if "selector" in curves:
+        fw.macro("selectorMeasured", stats.geomean(curves["selector"]), "{:.3f}")
+    ax.legend(fontsize=7, loc="upper left")
+    f.files.append(fw.save(fig, "F13_selector", h))
     cost = ""
     if len(sel) and "preprocess_ms" in sel and sel["preprocess_ms"].notna().any():
         c = sel["preprocess_ms"].dropna()

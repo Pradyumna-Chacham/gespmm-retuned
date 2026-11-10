@@ -32,3 +32,5 @@ results/analysis_mini/
 results/archive/
 # per-warp timelines (bench_gpu --trace, X16): up to ~80 MB each, analysed on ARC
 *.trace
+results/analysis_nov2026/figures/
+results/analysis_nov2026/tables/
