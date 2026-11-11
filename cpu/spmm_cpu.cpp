@@ -1,6 +1,7 @@
 // Label parsing, dispatch, and the MKL baseline for the CPU variants.
 #include "spmm_cpu.hpp"
 
+#include <cctype>
 #include <cstdio>
 #include <stdexcept>
 
@@ -23,6 +24,7 @@ std::string CpuConfig::label() const {
     case Algo::Mkl: return "mkl";
   }
   if (pf > 0) s += "+pf" + std::to_string(pf);
+  if (pk > 0) s += "+pk" + std::to_string(pk);
   return simd == 512 ? s : s + "@" + std::to_string(simd);
 }
 
@@ -35,14 +37,26 @@ CpuConfig parse_cpu_config(const std::string& in) {
     s = s.substr(0, at);
     if (c.simd != 512 && c.simd != 256 && c.simd != 0) throw std::runtime_error("simd must be 512, 256 or 0: " + in);
   }
-  const size_t plus = s.find("+pf");
-  if (plus != std::string::npos) {
-    c.pf = std::stoi(s.substr(plus + 3));
-    s = s.substr(0, plus);
-    if (c.pf <= 0) throw std::runtime_error("prefetch distance must be positive: " + in);
+  // Suffixes +pf<D> and +pk<R>, in either order; each is a run of digits after its tag.
+  for (const char* tag : {"+pf", "+pk"}) {
+    const size_t plus = s.find(tag);
+    if (plus == std::string::npos) continue;
+    size_t end = plus + 3;
+    while (end < s.size() && std::isdigit(static_cast<unsigned char>(s[end]))) ++end;
+    if (end == plus + 3) throw std::runtime_error(std::string(tag) + " needs a number: " + in);
+    const int v = std::stoi(s.substr(plus + 3, end - plus - 3));
+    s.erase(plus, end - plus);
+    if (tag[2] == 'f') {
+      c.pf = v;
+      if (c.pf <= 0) throw std::runtime_error("prefetch distance must be positive: " + in);
+    } else {
+      c.pk = v;
+      if (c.pk != 1 && c.pk != 2 && c.pk != 4) throw std::runtime_error("+pk must be 1, 2 or 4: " + in);
+    }
   }
+  if (s.find("+p") != std::string::npos) throw std::runtime_error("bad suffix in '" + in + "'");
   if (s == "mkl" || s == "serial") {
-    if (c.pf) throw std::runtime_error("+pf is not allowed on " + s + ": " + in);
+    if (c.pf || c.pk) throw std::runtime_error("+pf / +pk are not allowed on " + s + ": " + in);
     c.algo = s == "mkl" ? Algo::Mkl : Algo::Serial;
     return c;
   }
@@ -66,6 +80,7 @@ CpuConfig parse_cpu_config(const std::string& in) {
     c.algo = Algo::OmpRows;
   } else if (head.rfind("blk", 0) == 0) {
     c.algo = Algo::Blocked;
+    if (c.pk) throw std::runtime_error("+pk is not allowed on blk: " + in);
     c.nb = std::stoi(head.substr(3));
     if (c.nb <= 0) throw std::runtime_error("block width must be positive: " + in);
   } else {
@@ -97,9 +112,9 @@ void run_config(const CpuConfig& c, const Csr& A, const float* B, float* C, int 
 #define GESPMM_DISPATCH(NS)                                  \
   switch (c.algo) {                                          \
     case Algo::Serial: NS::serial(A, B, C, N, 0); return;       \
-    case Algo::OmpRows: NS::omp_rows(A, B, C, N, busy, c.pf); return; \
+    case Algo::OmpRows: NS::omp_rows(A, B, C, N, busy, c.pf, c.pk); return; \
     case Algo::Blocked: NS::blocked(A, B, C, N, c.nb, busy, c.pf); return; \
-    case Algo::Merge: NS::omp_merge(A, B, C, N, busy, c.pf, c.k); return; \
+    case Algo::Merge: NS::omp_merge(A, B, C, N, busy, c.pf, c.k, c.pk); return; \
     default: return;                                         \
   }
   if (c.simd == 512) GESPMM_DISPATCH(avx512)

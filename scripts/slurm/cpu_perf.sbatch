@@ -14,6 +14,8 @@
 #   VARIANTS   space-separated (default: omp:dynamic:64 omp:static:0 merge mkl omp:dynamic:64+pf8 merge:4 merge:16)
 #   PERF_NS    counter-run N values (default: 16 512)
 #   NS         timing-run N list (default: 16,32,64,128,256,512)
+#   OUTDIR     output directory (default results/raw/B1)   EXP  experiment id in the timing CSVs (default B1)
+#   SKIP_BUILD=1  use the existing binary (cpu_b2b.sbatch builds once)
 #   THREADS    (default 16)   MANIFEST (default ~/gespmm-data/manifest.txt)   BUILD (default build-arc)
 # Re-submitting is safe: counter rows already in perf.csv are skipped, finished timing CSVs are skipped.
 set -uo pipefail
@@ -30,7 +32,8 @@ PERF_NS="${PERF_NS:-16 512}"
 NS="${NS:-16,32,64,128,256,512}"
 THREADS="${THREADS:-16}"
 BIN="./${BUILD:-build-arc}/bench_cpu"
-OUTDIR=results/raw/B1
+OUTDIR="${OUTDIR:-results/raw/B1}"
+EXP="${EXP:-B1}"
 CSV="$OUTDIR/perf.csv"
 EVENTS="cycles:u,instructions:u,L1-dcache-loads:u,L1-dcache-load-misses:u,LLC-loads:u,LLC-load-misses:u,branch-misses:u"
 mkdir -p "$OUTDIR"
@@ -79,7 +82,7 @@ TV="$(echo "$VARIANTS" | tr ' ' ',')"
 for name in $MATRICES; do
   path="$(grep -m1 "/$name\.csrbin\$" "$MANIFEST")"
   [ -n "$path" ] || continue
-  "$BIN" --matrix "$path" --exp B1 --out "$OUTDIR/cpu_${name}.csv" --N "$NS" --threads "$THREADS" \
+  "$BIN" --matrix "$path" --exp "$EXP" --out "$OUTDIR/cpu_${name}.csv" --N "$NS" --threads "$THREADS" \
     --variants "$TV" --skip-existing
 done
 echo "done: $CSV and $OUTDIR/cpu_*.csv"

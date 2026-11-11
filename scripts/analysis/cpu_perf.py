@@ -13,6 +13,7 @@ import argparse
 import glob
 import math
 import os
+import re
 import sys
 
 import numpy as np
@@ -27,6 +28,12 @@ IPC_LOW = 1.5           # IPC below this ...
 L1_MISS_LOW = 0.10      # ... with an L1 miss rate below this, and LLC misses per nonzero below ...
 LLC_MPN_LOW = 0.02      # ... this (per nonzero-column) -> latency chain
 BASES = {"omp:dynamic:64+pf8": "omp:dynamic:64", "merge:4": "merge", "merge:16": "merge"}
+
+
+def pk_base(label: str) -> str | None:
+    """The base label of a `+pk<R>` label (the label with the +pk suffix removed), else None."""
+    m = re.search(r"\+pk\d+", label)
+    return label[:m.start()] + label[m.end():] if m else None
 
 
 def load_counters(raw: str) -> pd.DataFrame:
@@ -167,7 +174,11 @@ def main() -> int:
         g.insert(0, "variant", g.index)
         rep.append("\n## Geomean time (ms) over matrices, per N\n\n" + md(g.reset_index(drop=True)))
         rows = []
-        for ab, base in BASES.items():
+        pairs = dict(BASES)
+        for v in g.index:  # B2b: every +pk<R> label against its base (the same label without +pk<R>)
+            if pk_base(v):
+                pairs[v] = pk_base(v)
+        for ab, base in pairs.items():
             if ab in g.index and base in g.index:
                 r = (g.loc[ab].drop("variant").astype(float) / g.loc[base].drop("variant").astype(float))
                 rows.append({"ablation": f"{ab} / {base}", **{int(k): v for k, v in r.items()}})
@@ -177,6 +188,25 @@ def main() -> int:
                     r = g.loc[v].drop("variant").astype(float) / g.loc["mkl"].drop("variant").astype(float)
                     rows.append({"ablation": f"{v} / mkl", **{int(k): x for k, x in r.items()}})
         rep.append("\n## Ratios of geomean times (below 1 = the numerator is faster)\n\n" + md(pd.DataFrame(rows)))
+        pk = [v for v in g.index if pk_base(v) and pk_base(v) in g.index]
+        if pk:  # keep rule (PHASE3_IMPLEMENTATION.md 5.2b): faster on all matrices at the N, or >= 5% faster
+            #  in geomean with no matrix more than 2% slower
+            pm = t.pivot_table(index=["variant", "matrix"], columns="N", values="ms")
+            keep = []
+            for v in pk:
+                for n in pm.columns:
+                    if n not in (16, 32):
+                        continue
+                    num, den = pm.loc[v][n], pm.loc[pk_base(v)][n]
+                    r = (num / den).dropna()
+                    if r.empty:
+                        continue
+                    gm = float(np.exp(np.log(r).mean()))
+                    keep.append({"variant": v, "N": int(n), "matrices": len(r), "geomean ratio": gm,
+                                 "worst ratio": float(r.max()), "faster on all": bool((r < 1).all()),
+                                 "keep rule": bool((r < 1).all() or (gm <= 0.95 and r.max() <= 1.02))})
+            rep.append("\n## Keep rule for `+pk<R>` (N = 16, 32; ratio = variant / base time per matrix)\n\n"
+                       + md(pd.DataFrame(keep)))
         per = t.pivot_table(index=["matrix", "variant"], columns="N", values="ms")
         rep.append("\n## Per-matrix times (ms)\n\n" + md(per.reset_index()))
     with open(os.path.join(a.out, "report.md"), "w") as f:

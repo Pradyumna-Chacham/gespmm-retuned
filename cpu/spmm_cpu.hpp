@@ -10,9 +10,9 @@ namespace cpu {
 #define GESPMM_DECLARE_FLAVOUR(NS)                                                        \
   namespace NS {                                                                          \
   void serial(const Csr& A, const float* B, float* C, int N, int pf);                          \
-  void omp_rows(const Csr& A, const float* B, float* C, int N, double* busy, int pf);     \
+  void omp_rows(const Csr& A, const float* B, float* C, int N, double* busy, int pf, int pk); \
   void blocked(const Csr& A, const float* B, float* C, int N, int NB, double* busy, int pf); \
-  void omp_merge(const Csr& A, const float* B, float* C, int N, double* busy, int pf, int k); \
+  void omp_merge(const Csr& A, const float* B, float* C, int N, double* busy, int pf, int k, int pk); \
   }
 GESPMM_DECLARE_FLAVOUR(avx512)
 GESPMM_DECLARE_FLAVOUR(avx2)
@@ -23,11 +23,15 @@ enum class Algo { Serial, OmpRows, Blocked, Merge, Mkl };
 
 // One CPU configuration. Label grammar (bench_cpu --variants):
 //   serial[@simd]                  single thread
-//   omp:<sched>:<chunk>[+pf<D>][@simd]     row-parallel; sched = static|dynamic|guided; chunk 0 = default
+//   omp:<sched>:<chunk>[+pf<D>][+pk<R>][@simd]     row-parallel; sched = static|dynamic|guided; chunk 0 = default
 //   blk<NB>:<sched>:<chunk>[+pf<D>][@simd] column-blocked
-//   merge[:<k>][+pf<D>][@simd]     merge path: equal work per thread, long rows shared (D-159);
+//   merge[:<k>][+pf<D>][+pk<R>][@simd]     merge path: equal work per thread, long rows shared (D-159);
 //                                  k > 1: k segments per thread, dynamic schedule (B2d)
 // +pf<D>: prefetch the B row of the nonzero D ahead (B2a); not allowed on serial / mkl.
+// +pk<R>: short-row packing (B2b), R in {1, 2, 4}; only on omp:* and merge, and only acts at N = 16 / 32
+//   (any other N runs the base code). Rows shorter than 8 use one accumulator set; R > 1 also takes groups
+//   of R short rows together (omp: the schedule chunk then counts groups of R rows). Sums in nonzero
+//   order, so results differ from the base labels in the last bits. Labels write +pf before +pk.
 //   mkl                            Intel MKL mkl_sparse_s_mm (vendor baseline)
 // simd = 512 (AVX-512, default) | 256 (AVX2) | 0 (scalar, vectorisation disabled)
 struct CpuConfig {
@@ -38,6 +42,7 @@ struct CpuConfig {
   int simd = 512;
   int pf = 0;  // prefetch distance in nonzeros, 0 = off
   int k = 1;   // merge: segments per thread
+  int pk = 0;  // short-row packing group size R (1, 2, 4), 0 = off
 
   std::string label() const;
 };
