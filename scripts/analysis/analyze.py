@@ -65,10 +65,11 @@ def main() -> int:
         ("reproduction", lambda: F.t1_speedups(gt, fw)), ("reproduction", lambda: F.f1_gflops(gt, feats, fw)),
         ("reproduction", lambda: F.f3_best_cf(gt, fw)), ("reproduction", lambda: F.f4_legacy_vs_ours(pg, fw)),
         ("reproduction", lambda: F.t2_ncu(nc, fw)),
-        ("hypotheses", lambda: F.f5_h1(gt, fw)), ("hypotheses", lambda: F.f6_h2(gt, fw)),
+        ("hypotheses", lambda: F.f5_h1(gt, fw)), ("hypotheses", lambda: F.f6_h2(gt, fw, feats)),
         ("hypotheses", lambda: F.f7_h3(gt, ct, fw)), ("hypotheses", lambda: F.f8_h4(gt, ct, fw)),
         ("hypotheses", lambda: F.f30_decomp(gt, feats, fw)), ("hypotheses", lambda: F.f31_crossover(gt, fw)),
-        ("tuning and ablations", lambda: F.f11_tuning(gt, fw)), ("tuning and ablations", lambda: F.f13_selector(df, feats, fw, a.raw, gt)), ("tuning and ablations", lambda: F.f12_ablations(pg, gt, fw)),
+        ("hypotheses", lambda: F.f33_h3_matched(gt, ct, fw)),
+        ("tuning and ablations", lambda: F.f11_tuning(gt, fw)), ("tuning and ablations", lambda: F.f13_selector(df, feats, fw, a.raw, gt)), ("tuning and ablations", lambda: F.t9_cf_rule(gt, fw)), ("tuning and ablations", lambda: F.f12_ablations(pg, gt, fw)),
         ("tuning and ablations", lambda: F.t8_option_value(pg, fw)),
         ("scaling", lambda: F.f9_cpu_scaling(df, fw)), ("scaling", lambda: F.f10_size(gt, ct, feats, fw)),
         ("scaling", lambda: F.f28_sm_scaling(df, gt, fw)),
@@ -135,7 +136,7 @@ def write_summary(out, df, gt, ct, nc, results):
             L.append(f"- **{r.id} · {r.title}** — _skipped: {r.skipped}_")
         else:
             L.append(f"- **{r.id} · {r.title}{'' if r.title.endswith('?') else '.'}** {r.text} " + " ".join(f"[{os.path.basename(p)}]({p})" for p in r.files))
-            if r.id == "T1" and hasattr(r, "table"):
+            if r.id in ("T1", "T9") and hasattr(r, "table"):
                 L += ["", to_markdown(r.table), ""]
     with open(os.path.join(out, "SUMMARY.md"), "w") as f:
         f.write("\n".join(L) + "\n")

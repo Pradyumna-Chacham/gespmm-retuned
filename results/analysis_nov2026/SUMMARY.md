@@ -1,6 +1,6 @@
 # Analysis summary
 
-Generated 2026-11-10 08:31 by `scripts/analysis/analyze.py`.
+Generated 2026-11-11 11:40 by `scripts/analysis/analyze.py`.
 
 ## Data coverage
 
@@ -25,33 +25,63 @@ Wrong results: **0**
 
 ## Reproduction
 
-- **T1 · Geometric-mean speedups by N (Table VII analogue).** At N = 512: tuned vs best cuSPARSE 1.58× [1.50, 1.68]; the authors' CF 2 kernel vs best cuSPARSE – (paper, Pascal/Turing vs csrmm2: 1.37–1.43×). W/T/L 110/2/3. Tuned includes merge path and binning; row split alone: 1.53× [1.43, 1.63]. [T1_speedups.csv](tables/T1_speedups.csv)
+- **T1 · Geometric-mean speedups by N (Table VII analogue).** At N = 512: tuned vs best cuSPARSE 1.58× [1.50, 1.68] over 115 matrices with both timings (116 listed); the authors' CF 2 kernel vs best cuSPARSE – (paper, Pascal/Turing vs csrmm2: 1.37–1.43×). W/T/L 110/2/3. Tuned includes merge path and binning; row split alone: 1.53× [1.43, 1.63]. [T1_speedups.csv](tables/T1_speedups.csv)
 
-| N | matrices | tuned / cuSPARSE-best | authors CF2 / cuSPARSE-best | tuned / authors CF2 | ours / authors, same cfg | tuned (row split only) / cuSPARSE-best | W/T/L vs cuSPARSE | Wilcoxon p |
-|---|---|---|---|---|---|---|---|---|
-| 16 | 118 | 1.51× [1.42, 1.60] | – | – | – | 1.13× [1.04, 1.23] | 100/0/18 | 2.6e-17 |
-| 32 | 118 | 1.28× [1.23, 1.32] | – | – | – | 1.11× [1.04, 1.17] | 103/2/13 | 1.56e-17 |
-| 64 | 118 | 1.37× [1.31, 1.43] | – | – | – | 1.25× [1.17, 1.33] | 107/2/9 | 1.05e-19 |
-| 128 | 118 | 1.52× [1.44, 1.61] | – | – | – | 1.39× [1.29, 1.49] | 115/1/2 | 5.3e-21 |
-| 256 | 118 | 1.57× [1.49, 1.67] | – | – | – | 1.48× [1.37, 1.58] | 115/0/3 | 6.33e-21 |
-| 512 | 116 | 1.58× [1.50, 1.68] | – | – | – | 1.53× [1.43, 1.63] | 110/2/3 | 3.93e-20 |
+| N | matrices | pairs | tuned / cuSPARSE-best | authors CF2 / cuSPARSE-best | tuned / authors CF2 | ours / authors, same cfg | tuned (row split only) / cuSPARSE-best | W/T/L vs cuSPARSE | Wilcoxon p |
+|---|---|---|---|---|---|---|---|---|---|
+| 16 | 118 | 118 | 1.51× [1.42, 1.60] | – | – | – | 1.13× [1.04, 1.23] | 100/0/18 | 2.6e-17 |
+| 32 | 118 | 118 | 1.28× [1.23, 1.32] | – | – | – | 1.11× [1.04, 1.17] | 103/2/13 | 1.56e-17 |
+| 64 | 118 | 118 | 1.37× [1.31, 1.43] | – | – | – | 1.25× [1.17, 1.33] | 107/2/9 | 1.05e-19 |
+| 128 | 118 | 118 | 1.52× [1.44, 1.61] | – | – | – | 1.39× [1.29, 1.49] | 115/1/2 | 5.3e-21 |
+| 256 | 118 | 118 | 1.57× [1.49, 1.67] | – | – | – | 1.48× [1.37, 1.58] | 115/0/3 | 6.33e-21 |
+| 512 | 116 | 115 | 1.58× [1.50, 1.68] | – | – | – | 1.53× [1.43, 1.63] | 110/2/3 | 3.93e-20 |
 
-- **F1 · GFLOPS per matrix: authors' CF 2 vs ours tuned vs best cuSPARSE.** At N = 512, the tuned kernel beats the best cuSPARSE algorithm on 112 of 116 matrices (sorted by mean degree, top = sparsest). [F1_gflops_per_matrix.png](figures/F1_gflops_per_matrix.png)
+- **F1 · GFLOPS per matrix: authors' CF 2 vs ours tuned vs best cuSPARSE.** At N = 512, the tuned kernel beats the best cuSPARSE algorithm on 112 of 115 matrices with both timings (strict, ratio > 1); with T1's noise band: 110/2/3 (W/T/L). Bars sorted by mean degree, top = sparsest. [F1_gflops_per_matrix.png](figures/F1_gflops_per_matrix.png)
 - **F3 · Which coarsening factor wins (the paper fixed CF = 2; its Fig. 9).** Best CF across all (matrix, N): CF 1 ×378, CF 2 ×317, CF 4 ×7, CF 8 ×3. [F3_best_cf_counts.png](figures/F3_best_cf_counts.png)
 - **F4 · Same algorithm, same settings: authors' code vs our implementation** — _skipped: no paired legacy/ours rows_
 - **T2 · Nsight Compute counters (Tables V/VI analogue).** 18 matrices profiled. [T2_ncu_counters.csv](tables/T2_ncu_counters.csv)
 ## Hypotheses
 
-- **F5 · H1: does CRC pay off only for long rows?** Spearman rank correlation of CRC's speedup with tile fill: N=32: ρ=0.35 (p=8e-05, n=118); N=128: ρ=0.47 (p=8.9e-08, n=118); N=512: ρ=0.56 (p=9.5e-11, n=115). H1 predicts ρ > 0.8. [F5_H1_crc_vs_degree.png](figures/F5_H1_crc_vs_degree.png)
-- **F6 · H2: best coarsening factor over the density × skew grid.** 42 of 30 grid cells measured. At N = 512 the best CF is 1 in 42 cells. H2 predicts the best CF falls as skew rises. [F6_H2_best_cf_heatmap.png](figures/F6_H2_best_cf_heatmap.png)
+- **F5 · H1: does CRC pay off only for long rows?** Spearman rank correlation of CRC's speedup with tile fill: N=32: ρ=0.35 (p=8e-05, n=118); N=128: ρ=0.47 (p=8.9e-08, n=118); N=512: ρ=0.56 (p=9.5e-11, n=115). H1 predicts ρ > 0.8. H1 not supported: ρ < 0.8 at every N. [F5_H1_crc_vs_degree.png](figures/F5_H1_crc_vs_degree.png)
+- **F6 · H2: best coarsening factor over the density × skew grid.** 42 of 42 grid cells measured. Cells by best CF, and Spearman ρ(CoV, best CF) pooled over cells: N = 16: CF 1: 19, CF 2: 23; ρ = 0.22 (p = 0.17); N = 32: CF 1: 31, CF 2: 11; ρ = -0.19 (p = 0.23); N = 64: CF 1: 42; ρ undefined (constant); N = 128: CF 1: 42; ρ undefined (constant); N = 256: CF 1: 42; ρ undefined (constant); N = 512: CF 1: 42; ρ undefined (constant). H2 predicts ρ < 0. H2 not supported (best CF is 1 in all cells at N = 64, 128, 256, 512; mixed at N = 16, 32). [F6_H2_best_cf_heatmap.png](figures/F6_H2_best_cf_heatmap.png)
 - **F7 · H3: is the skew penalty specific to the GPU?** At N = 512, the GPU's advantage over cuSPARSE vs skew: Spearman ρ = -0.30 (n = 115). Lowest: email-Eu-core-temporal (CoV 1.3) at 0.81×; swizzle is the best choice on 32 of 115 matrices. [F7_H3_skew.png](figures/F7_H3_skew.png)
 - **F8 · H4: does the CPU close the gap at small N?** Geomean GPU speedup over the best CPU variant: N=16: 1.9×, N=32: 2.8×, N=64: 3.2×, N=128: 4.1×, N=256: 4.5×, N=512: 4.8×. Spearman ρ(N, speedup) = 0.55; H4 predicts the ratio grows with N. [F8_H4_gpu_vs_cpu_by_N.png](figures/F8_H4_gpu_vs_cpu_by_N.png)
 - **F30 · H6 / H8: merge path and row binning vs the best row split, by skew.** Geomean of best row split ÷ best merge path, per N: N = 16: 1.721× over 59 matrices with CoV ≥ 2 (54 wins), 0.775× over 22 with CoV < 1 (0 wins); N = 32: 1.263× over 59 matrices with CoV ≥ 2 (40 wins), 0.804× over 22 with CoV < 1 (0 wins); N = 64: 1.011× over 59 matrices with CoV ≥ 2 (29 wins), 0.729× over 22 with CoV < 1 (1 wins); N = 128: 1.064× over 59 matrices with CoV ≥ 2 (29 wins), 0.786× over 22 with CoV < 1 (1 wins); N = 256: 1.005× over 59 matrices with CoV ≥ 2 (26 wins), 0.795× over 22 with CoV < 1 (1 wins); N = 512: 0.941× over 57 matrices with CoV ≥ 2 (22 wins), 0.798× over 22 with CoV < 1 (1 wins). H6 fails at N = 512 (CoV ≥ 2 geomean 0.941×) (needs > 1 at CoV ≥ 2 for every N and ≤ 1.02 at CoV < 1). H8 fails: binning gets a median 0.32 of merge's gain (94 cells, CoV ≥ 2, N ≤ 32; holds if ≥ 0.5). [F30_decomp.png](figures/F30_decomp.png)
 - **F31 · H7: crossover CoV from row split to merge path / binning.** Crossover CoV (smallest skew from which merge path or binning wins at every larger skew), range over densities: N = 16: 1–2 (6 of 6 densities); N = 32: 2–16 (6 of 6 densities); N = 64: 0.5–16 (4 of 6 densities); N = 128: 0.5–16 (4 of 6 densities); N = 256: 0.5–16 (3 of 6 densities); N = 512: 0.5–16 (3 of 6 densities). Median over all (N, d) with one: 4 (26 of 36). Cells show best row split ÷ tuned. [F31_crossover.png](figures/F31_crossover.png)
+- **F33 · H3 matched: skew penalty on the GPU vs the CPU, same grid matrices.** Throughput normalized to each series' own CoV 0 cell, geomean over densities, at CoV 4 / CoV 16: N = 16 (GPU row split 0.40 / 0.31; GPU tuned (merge path / binning) 0.67 / 0.62; CPU static 0.85 / 0.85; CPU dynamic 0.89 / 0.90); N = 32 (GPU row split 0.77 / 0.67; GPU tuned (merge path / binning) 0.81 / 0.80; CPU static 0.98 / 0.94; CPU dynamic 1.00 / 1.00); N = 64 (GPU row split 0.85 / 0.72; GPU tuned (merge path / binning) 0.85 / 0.80; CPU static 1.02 / 0.95; CPU dynamic 0.99 / 0.96); N = 128 (GPU row split 0.85 / 0.71; GPU tuned (merge path / binning) 0.86 / 0.82; CPU static 1.00 / 0.93; CPU dynamic 1.00 / 0.95); N = 256 (GPU row split 0.88 / 0.76; GPU tuned (merge path / binning) 0.88 / 0.84; CPU static 0.97 / 0.87; CPU dynamic 0.97 / 0.90); N = 512 (GPU row split 0.91 / 0.79; GPU tuned (merge path / binning) 0.91 / 0.86; CPU static 0.97 / 0.87; CPU dynamic 0.98 / 0.90). H3 (the skew penalty is GPU-specific) holds at N = 16, 32, 64, 128, 256, 512 where GPU row split loses more than CPU dynamic at CoV 16 (ratio of normalized throughputs < 0.9), and merge path recovers 66% of the gap at N = 16, 45% of the gap at N = 32, 36% of the gap at N = 64, 50% of the gap at N = 128, 59% of the gap at N = 256, 72% of the gap at N = 512 (log scale). [F33_h3_matched.png](figures/F33_h3_matched.png)
 ## Tuning and ablations
 
 - **F11 · How much does per-matrix tuning buy over the paper's fixed settings?** Tuning gains 1.81× [1.74, 1.89] over the paper's fixed CF 2 / RPB 8 across all (matrix, N); max 20.93×. [F11_tuning_gain_ecdf.png](figures/F11_tuning_gain_ecdf.png)
-- **F13 · Learned configuration selector: how close to the best configuration?** Held-out (27 matrices, 159 samples), geomean t_best ÷ t_chosen: selector 0.935, 5-NN baseline 0.920, traffic-model rule 0.772, paper default 0.831, best fixed 0.777, perfect choice within the 6-config portfolio 0.980. Leave-one-matrix-out: 0.939. Deployed model: 3-NN over a portfolio of up to 6 configs, chosen by leave-one-matrix-out CV on the training matrices only (best kNN 0.941, best tree 0.909).  Measured in the kernel launcher (X10/Y10), geomean t_tuned ÷ t_policy: learned selector 0.759 (n = 159, held-out); rulebook 0.851 (n = 159, held-out); auto 0.876 (n = 159, held-out). auto ran the merge path on 44% of its 160 rows. Rulebook constants (R1): beta = 3, nu = inf. Choosing costs 0.231 ms on the host (features + model, median; 0.24× one SpMM call), paid once per graph. [F13_selector.png](figures/F13_selector.png)
+- **F13 · Learned configuration selector: how close to the best configuration?** Held-out (27 matrices, 159 samples), geomean t_best ÷ t_chosen: selector 0.935, 5-NN baseline 0.920, traffic-model rule 0.772, paper default 0.831, best fixed 0.777, perfect choice within the 6-config portfolio 0.980. Leave-one-matrix-out: 0.939. Deployed model: 3-NN over a portfolio of up to 6 configs, chosen by leave-one-matrix-out CV on the training matrices only (best kNN 0.941, best tree 0.909).  Measured in the kernel launcher (X10/Y10), geomean t_tuned ÷ t_policy: learned selector 0.759 (n = 159, held-out); rulebook 0.851 (n = 159, held-out); auto 0.876 (n = 159, held-out). Against best cuSPARSE, geomean t_cusparse_best ÷ t_policy (kernel time across two runs: Y10 policy vs Y2 cuSPARSE): learned selector 0.98×; rulebook 1.10×; auto 1.14×. auto ran the merge path on 44% of its 160 rows. Rulebook constants (R1): beta = 3, nu = inf. Choosing costs 0.231 ms on the host (features + model, median; 0.24× one SpMM call), paid once per graph. [F13_selector.png](figures/F13_selector.png)
+- **T9 · Held-out coarsening-factor rule (mean degree and CoV thresholds).** Geomean q = min over CF of t ÷ t_rule on the 27 held-out matrices (the selector's split), rule fitted per N on the training matrices; the best measured CF is 1 by definition. N = 512: fitted rule 0.995 (worst 0.95; CF = 2 if mean degree ≤ 4 else 1; CF 1 if CoV > 2), fixed CF 2 0.966, best single CF on train (CF 1) 0.979; N = 16: fitted rule 1.000 (worst 1.00; CF = 1 if mean degree ≤ ∞ else 1; CF 1 if CoV > ∞), fixed CF 2 0.739, best single CF on train (CF 1) 1.000. All N in tables/T9_cf_rule.csv. [T9_cf_rule.csv](tables/T9_cf_rule.csv)
+
+| N | rule | geomean_q | worst_q | n_heldout | parameters |
+|---|---|---|---|---|---|
+| 16 | fitted rule | 1.00 | 1.00 | 27 | CF = 1 if mean degree ≤ ∞ else 1; CF 1 if CoV > ∞ |
+| 16 | fixed CF 2 (paper) | 0.74 | 0.44 | 27 |  |
+| 16 | best single CF on train (CF 1) | 1.00 | 1.00 | 27 |  |
+| 16 | best measured CF | 1.00 | 1.00 | 27 | per (matrix, N) oracle |
+| 32 | fitted rule | 1.00 | 1.00 | 27 | CF = 1 if mean degree ≤ ∞ else 1; CF 1 if CoV > ∞ |
+| 32 | fixed CF 2 (paper) | 0.74 | 0.47 | 27 |  |
+| 32 | best single CF on train (CF 1) | 1.00 | 1.00 | 27 |  |
+| 32 | best measured CF | 1.00 | 1.00 | 27 | per (matrix, N) oracle |
+| 64 | fitted rule | 0.99 | 0.82 | 27 | CF = 2 if mean degree ≤ 4 else 1; CF 1 if CoV > 2 |
+| 64 | fixed CF 2 (paper) | 0.84 | 0.58 | 27 |  |
+| 64 | best single CF on train (CF 1) | 0.99 | 0.95 | 27 |  |
+| 64 | best measured CF | 1.00 | 1.00 | 27 | per (matrix, N) oracle |
+| 128 | fitted rule | 0.99 | 0.91 | 27 | CF = 1 if mean degree ≤ ∞ else 1; CF 1 if CoV > ∞ |
+| 128 | fixed CF 2 (paper) | 0.88 | 0.64 | 27 |  |
+| 128 | best single CF on train (CF 1) | 0.99 | 0.91 | 27 |  |
+| 128 | best measured CF | 1.00 | 1.00 | 27 | per (matrix, N) oracle |
+| 256 | fitted rule | 0.99 | 0.89 | 27 | CF = 2 if mean degree ≤ 4 else 1; CF 1 if CoV > 2 |
+| 256 | fixed CF 2 (paper) | 0.94 | 0.76 | 27 |  |
+| 256 | best single CF on train (CF 1) | 0.98 | 0.89 | 27 |  |
+| 256 | best measured CF | 1.00 | 1.00 | 27 | per (matrix, N) oracle |
+| 512 | fitted rule | 0.99 | 0.95 | 24 | CF = 2 if mean degree ≤ 4 else 1; CF 1 if CoV > 2 |
+| 512 | fixed CF 2 (paper) | 0.97 | 0.83 | 24 |  |
+| 512 | best single CF on train (CF 1) | 0.98 | 0.84 | 24 |  |
+| 512 | best measured CF | 1.00 | 1.00 | 24 | per (matrix, N) oracle |
+
 - **F12 · Ablations at N = 512: vector width, read-only path, row swizzle, long-row split, 64-wide tile.** Geomean at N = 512: vector loads 1.028×, read-only path 1.011×, row swizzle 0.927× (swizzle only re-runs each matrix's 3 fastest configs). Long-row split, on the 61 matrices where it ran: geomean 1.02×, best 1.79× (grid_d64_cov16). 64-wide tile on 115 matrices: geomean 0.97×, faster on 35 (best 1.11×). [F12_ablations.png](figures/F12_ablations.png)
 - **T8 · What each optional knob is worth to the autotuner (best without ÷ best with).** As options the autotuner keeps only where they win, the knobs are worth (best without ÷ best with): row swizzle 1.030× at N = 16 (helps 18 matrices, max 1.45×), 1.001× at N = 512; long-row split 1.000× at N = 16 (helps 1 matrices, max 1.02×), 1.006× at N = 512; 64-wide tile 1.000× at N = 16 (helps 1 matrices, max 1.02×), 1.003× at N = 512; sub-warp rows 1.317× at N = 16 (helps 104 matrices, max 2.12×); merge path 1.173× at N = 16 (helps 59 matrices, max 2.92×), 1.031× at N = 512; row binning 1.002× at N = 16 (helps 4 matrices, max 1.11×), 1.000× at N = 512. F12's always-on ratios understate swizzle and split: they cost where they don't help and pay mostly at small N. [T8_option_value.csv](tables/T8_option_value.csv)
 ## Scaling
