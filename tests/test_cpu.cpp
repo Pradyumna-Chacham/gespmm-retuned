@@ -76,13 +76,17 @@ static void test_parse() {
   CHECK_THROWS(parse_cpu_config("mkl+pf8"));
   CHECK_THROWS(parse_cpu_config("omp:static:0+pf0"));
   CHECK_THROWS(parse_cpu_config("merge:0"));
-  for (const char* l : {"omp:static:0+pk4", "merge+pf8+pk2", "omp:dynamic:64+pk1@256", "merge:4+pk4", "omp:static:0+pf8+pk2@0"})
+  for (const char* l : {"omp:static:0+pk0", "merge+pk0", "merge+pf8+pk2", "omp:dynamic:64+pk1@256", "merge:4+pk2", "omp:static:0+pf8+pk2@0"})
     CHECK(parse_cpu_config(l).label() == l);
   c = parse_cpu_config("merge+pk2+pf8");  // either order parses; the label writes +pf first
   CHECK(c.pf == 8 && c.pk == 2 && c.label() == "merge+pf8+pk2");
-  CHECK(parse_cpu_config("omp:static:0").pk == 0);
-  for (const char* l : {"omp:static:0+pk3", "omp:static:0+pk0", "omp:static:0+pk8", "merge+pk", "serial+pk2", "mkl+pk2",
-                        "blk32:static:0+pk2"})
+  CHECK(parse_cpu_config("omp:static:0").pk == 4 && parse_cpu_config("merge:4").pk == 4);
+  CHECK(parse_cpu_config("omp:static:0+pk4").label() == "omp:static:0" && parse_cpu_config("merge+pk4").label() == "merge");
+  CHECK(parse_cpu_config("omp:static:0+pk0").pk == 0);
+  CHECK(parse_cpu_config("serial").pk == 0 && parse_cpu_config("mkl").pk == 0 && parse_cpu_config("blk32:static:0").pk == 0);
+  CHECK(parse_cpu_config("serial").label() == "serial" && parse_cpu_config("blk32:static:0").label() == "blk32:static:0");
+  for (const char* l : {"omp:static:0+pk3", "omp:static:0+pk8", "merge+pk", "serial+pk2", "serial+pk0", "mkl+pk2",
+                        "blk32:static:0+pk2", "blk32:static:0+pk0"})
     CHECK_THROWS(parse_cpu_config(l));
 }
 
@@ -101,7 +105,7 @@ static void test_all_variants() {
   for (const char* l : {"omp:dynamic:64+pf8", "blk32:static:0+pf8", "merge+pf8", "merge:4", "merge:16", "merge:4+pf8"})
     labels.push_back(l);
   for (const char* b : {"omp:static:0", "omp:dynamic:64", "merge"})  // B2b packing
-    for (const char* k : {"+pk1", "+pk2", "+pk4"}) labels.push_back(std::string(b) + k);
+    for (const char* k : {"+pk0", "+pk1", "+pk2", "+pk4"}) labels.push_back(std::string(b) + k);
   for (const char* l : {"omp:static:0+pf8+pk4", "merge+pf8+pk2", "merge:4+pk4"}) labels.push_back(l);
   if (mkl_available()) labels.push_back("mkl");
 

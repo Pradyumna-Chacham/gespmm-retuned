@@ -28,7 +28,9 @@ enum class Algo { Serial, OmpRows, Blocked, Merge, Mkl };
 //   merge[:<k>][+pf<D>][+pk<R>][@simd]     merge path: equal work per thread, long rows shared (D-159);
 //                                  k > 1: k segments per thread, dynamic schedule (B2d)
 // +pf<D>: prefetch the B row of the nonzero D ahead (B2a); not allowed on serial / mkl.
-// +pk<R>: short-row packing (B2b), R in {1, 2, 4}; only on omp:* and merge, and only acts at N = 16 / 32
+// +pk<R>: short-row packing (B2b), R in {0, 1, 2, 4}; only on omp:* and merge, and only acts at N = 16 / 32
+//   Default is +pk4 (D-179, not printed in labels); +pk0 selects the old per-row path (bit-identical to the
+//   pre-pk labels) and is printed. Serial, blk* and mkl have no pk.
 //   (any other N runs the base code). Rows shorter than 8 use one accumulator set; R > 1 also takes groups
 //   of R short rows together (omp: the schedule chunk then counts groups of R rows). Sums in nonzero
 //   order, so results differ from the base labels in the last bits. Labels write +pf before +pk.
@@ -42,7 +44,7 @@ struct CpuConfig {
   int simd = 512;
   int pf = 0;  // prefetch distance in nonzeros, 0 = off
   int k = 1;   // merge: segments per thread
-  int pk = 0;  // short-row packing group size R (1, 2, 4), 0 = off
+  int pk = 4;  // short-row packing group size R (1, 2, 4), 0 = off; 4 default on omp/merge, 0 elsewhere
 
   std::string label() const;
 };

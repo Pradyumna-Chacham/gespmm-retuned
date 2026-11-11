@@ -161,12 +161,13 @@ def cpu_table(df: pd.DataFrame, threads: int = 16) -> pd.DataFrame:
         ser = grp[grp["variant"] == "serial"]
         r["t_serial"] = ser["t"].min() if len(ser) else np.nan
         at = grp[grp["threads"] == threads]
-        omp = at[at["kernel"].isin(["omp", "blocked"]) & at["simd"].fillna(512).eq(512)]
+        base = at[~at["variant"].str.contains("+pk", regex=False)]  # packing rows only feed the t_*_pk0 / t_merge columns
+        omp = base[base["kernel"].isin(["omp", "blocked"]) & base["simd"].fillna(512).eq(512)]
         if len(omp):
             b = omp.loc[omp["t"].idxmin()]
             r.update(t_omp_best=b["t"], omp_best=b["variant"])
         for label, v in (("static", "omp:static:0"), ("dynamic", "omp:dynamic:64"), ("guided", "omp:guided:0")):
-            row = at[at["variant"] == v]
+            row = base[base["variant"] == v]
             r[f"t_{label}"] = row["t"].min() if len(row) else np.nan
             r[f"imb_{label}"] = row["imbalance"].min() if len(row) else np.nan
         mkl = at[at["variant"] == "mkl"]
@@ -175,9 +176,12 @@ def cpu_table(df: pd.DataFrame, threads: int = 16) -> pd.DataFrame:
         cands = [x for x in (r.get("t_omp_best", np.nan), r["t_mkl"]) if np.isfinite(x)]
         r["t_cpu_best"] = min(cands) if cands else np.nan
         for simd in (256, 0):
-            row = at[at["variant"] == f"omp:dynamic:64@{simd}"]
+            row = base[base["variant"] == f"omp:dynamic:64@{simd}"]
             r[f"t_simd{simd}"] = row["t"].min() if len(row) else np.nan
-        blk = at[at["kernel"] == "blocked"]
+        for col, v in (("t_dynamic_pk0", "omp:dynamic:64+pk0"), ("t_merge", "merge"), ("t_merge_pk0", "merge+pk0")):
+            row = at[at["variant"] == v]
+            r[col] = row["t"].min() if len(row) else np.nan
+        blk = base[base["kernel"] == "blocked"]
         r["t_blocked_best"] = blk["t"].min() if len(blk) else np.nan
         rows.append(r)
     return pd.DataFrame(rows)
