@@ -16,6 +16,9 @@
 //                        A rep is enough back-to-back calls to last >= 5 ms (iters column); time = rep / iters
 //   --target-s S         time budget per variant for choosing the rep count (default 2)
 //   --exp ID  --skip-existing
+//   --perf-iters K       profiling mode (for `perf stat`): one variant, one N, one thread count; load, build B,
+//                        mkl_prepare if mkl, one warm-up call, then exactly K calls. No validation, no CSV
+//                        (--out not needed). Prints `perf_iters K variant N nnz`.
 //
 // Protocol per (variant, threads, N): C poisoned with NaN, 1 run (t_first_ms) validated against the
 // double-precision reference (failing variants get status=wrong and are not timed), warm-up, then
@@ -65,6 +68,7 @@ struct Options {
   int warmup = 3, reps = 10;
   double target_s = 2.0;
   bool skip_existing = false;
+  int perf_iters = -1;  // >= 0: profiling mode
 };
 
 std::vector<std::string> split(const std::string& s) {
@@ -135,9 +139,11 @@ Options parse_args(int argc, char** argv) {
     else if (k == "--target-s") o.target_s = std::atof(val().c_str());
     else if (k == "--exp") o.exp = val();
     else if (k == "--skip-existing") o.skip_existing = true;
+    else if (k == "--perf-iters") o.perf_iters = std::atoi(val().c_str());
     else throw std::runtime_error("unknown option " + k);
   }
-  if (o.matrix.empty() || o.out.empty()) throw std::runtime_error("--matrix and --out are required");
+  if (o.matrix.empty() || (o.out.empty() && o.perf_iters < 0))
+    throw std::runtime_error("--matrix and --out are required");
   if (o.threads.empty()) o.threads.push_back(omp_get_num_procs());
   return o;
 }
@@ -195,6 +201,37 @@ int main(int argc, char** argv) {
   } catch (const std::exception& e) {
     std::fprintf(stderr, "bench_cpu: %s\n", e.what());
     return 2;
+  }
+  if (o.perf_iters >= 0) {
+    if (configs.size() != 1 || o.Ns.size() != 1) {
+      std::fprintf(stderr, "bench_cpu: --perf-iters needs exactly one variant and one N\n");
+      return 2;
+    }
+    Csr A;
+    try {
+      A = load_csrbin(o.matrix);
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "bench_cpu: %s\n", e.what());
+      return 2;
+    }
+    const CpuConfig& c = configs[0];
+    const int N = o.Ns[0];
+    omp_set_num_threads(c.algo == Algo::Serial ? 1 : o.threads[0]);
+    const std::vector<float> B = make_dense(size_t(A.K), size_t(N));
+    std::unique_ptr<float[]> C(new float[size_t(A.M) * N]);
+    std::vector<double> busy(size_t(std::max(o.threads[0], omp_get_num_procs())), 0.0);
+    if (c.algo == Algo::Mkl) {
+      double pre = 0;
+      if (!cpu::mkl_prepare(A, N, &pre)) {
+        std::fprintf(stderr, "bench_cpu: mkl_prepare failed\n");
+        return 2;
+      }
+    }
+    cpu::run_config(c, A, B.data(), C.get(), N, busy.data());  // warm-up
+    for (int i = 0; i < o.perf_iters; ++i) cpu::run_config(c, A, B.data(), C.get(), N, busy.data());
+    if (c.algo == Algo::Mkl) cpu::mkl_release();
+    std::printf("perf_iters %d %s %d %lld\n", o.perf_iters, c.label().c_str(), N, (long long)A.nnz);
+    return 0;
   }
   if (o.skip_existing && is_done(o.out)) {
     std::fprintf(stderr, "bench_cpu: %s already done, skipping\n", o.out.c_str());

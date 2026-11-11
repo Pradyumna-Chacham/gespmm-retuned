@@ -65,6 +65,17 @@ static void test_parse() {
   CHECK_THROWS(parse_cpu_config("omp:static:0@128"));
   CHECK(parse_cpu_config("merge").algo == Algo::Merge);
   CHECK(parse_cpu_config("merge@256").label() == "merge@256");
+  for (const char* l : {"omp:dynamic:64+pf8", "omp:static:0+pf16@256", "blk32:dynamic:64+pf4@0", "merge+pf8",
+                        "merge:4", "merge:16+pf8@256", "merge:4@0"})
+    CHECK(parse_cpu_config(l).label() == l);
+  c = parse_cpu_config("merge:16+pf8");
+  CHECK(c.algo == Algo::Merge && c.k == 16 && c.pf == 8);
+  CHECK(parse_cpu_config("merge").k == 1 && parse_cpu_config("omp:static:0").pf == 0);
+  CHECK(parse_cpu_config("merge:1").label() == "merge");
+  CHECK_THROWS(parse_cpu_config("serial+pf8"));
+  CHECK_THROWS(parse_cpu_config("mkl+pf8"));
+  CHECK_THROWS(parse_cpu_config("omp:static:0+pf0"));
+  CHECK_THROWS(parse_cpu_config("merge:0"));
 }
 
 static void test_all_variants() {
@@ -79,6 +90,8 @@ static void test_all_variants() {
   for (const char* s : {"static:0", "static:64", "dynamic:16", "guided:0"}) labels.push_back(std::string("omp:") + s);
   for (const char* s : {"blk16:static:0", "blk32:dynamic:64", "blk7:guided:0"}) labels.push_back(s);
   labels.push_back("merge");
+  for (const char* l : {"omp:dynamic:64+pf8", "blk32:static:0+pf8", "merge+pf8", "merge:4", "merge:16", "merge:4+pf8"})
+    labels.push_back(l);
   if (mkl_available()) labels.push_back("mkl");
 
   std::vector<double> busy(size_t(omp_get_num_procs()) + 8, 0.0);

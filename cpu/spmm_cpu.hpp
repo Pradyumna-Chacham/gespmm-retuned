@@ -9,10 +9,10 @@ namespace cpu {
 
 #define GESPMM_DECLARE_FLAVOUR(NS)                                                        \
   namespace NS {                                                                          \
-  void serial(const Csr& A, const float* B, float* C, int N);                             \
-  void omp_rows(const Csr& A, const float* B, float* C, int N, double* busy);             \
-  void blocked(const Csr& A, const float* B, float* C, int N, int NB, double* busy);      \
-  void omp_merge(const Csr& A, const float* B, float* C, int N, double* busy);            \
+  void serial(const Csr& A, const float* B, float* C, int N, int pf);                          \
+  void omp_rows(const Csr& A, const float* B, float* C, int N, double* busy, int pf);     \
+  void blocked(const Csr& A, const float* B, float* C, int N, int NB, double* busy, int pf); \
+  void omp_merge(const Csr& A, const float* B, float* C, int N, double* busy, int pf, int k); \
   }
 GESPMM_DECLARE_FLAVOUR(avx512)
 GESPMM_DECLARE_FLAVOUR(avx2)
@@ -23,9 +23,11 @@ enum class Algo { Serial, OmpRows, Blocked, Merge, Mkl };
 
 // One CPU configuration. Label grammar (bench_cpu --variants):
 //   serial[@simd]                  single thread
-//   omp:<sched>:<chunk>[@simd]     row-parallel; sched = static|dynamic|guided; chunk 0 = default
-//   blk<NB>:<sched>:<chunk>[@simd] column-blocked
-//   merge[@simd]                   merge path: equal work per thread, long rows shared (D-159)
+//   omp:<sched>:<chunk>[+pf<D>][@simd]     row-parallel; sched = static|dynamic|guided; chunk 0 = default
+//   blk<NB>:<sched>:<chunk>[+pf<D>][@simd] column-blocked
+//   merge[:<k>][+pf<D>][@simd]     merge path: equal work per thread, long rows shared (D-159);
+//                                  k > 1: k segments per thread, dynamic schedule (B2d)
+// +pf<D>: prefetch the B row of the nonzero D ahead (B2a); not allowed on serial / mkl.
 //   mkl                            Intel MKL mkl_sparse_s_mm (vendor baseline)
 // simd = 512 (AVX-512, default) | 256 (AVX2) | 0 (scalar, vectorisation disabled)
 struct CpuConfig {
@@ -34,6 +36,8 @@ struct CpuConfig {
   int chunk = 0;
   int nb = 0;
   int simd = 512;
+  int pf = 0;  // prefetch distance in nonzeros, 0 = off
+  int k = 1;   // merge: segments per thread
 
   std::string label() const;
 };

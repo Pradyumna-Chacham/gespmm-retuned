@@ -19,9 +19,10 @@ std::string CpuConfig::label() const {
     case Algo::Serial: s = "serial"; break;
     case Algo::OmpRows: s = "omp:" + sched + ":" + std::to_string(chunk); break;
     case Algo::Blocked: s = "blk" + std::to_string(nb) + ":" + sched + ":" + std::to_string(chunk); break;
-    case Algo::Merge: s = "merge"; break;
+    case Algo::Merge: s = k > 1 ? "merge:" + std::to_string(k) : "merge"; break;
     case Algo::Mkl: return "mkl";
   }
+  if (pf > 0) s += "+pf" + std::to_string(pf);
   return simd == 512 ? s : s + "@" + std::to_string(simd);
 }
 
@@ -34,16 +35,23 @@ CpuConfig parse_cpu_config(const std::string& in) {
     s = s.substr(0, at);
     if (c.simd != 512 && c.simd != 256 && c.simd != 0) throw std::runtime_error("simd must be 512, 256 or 0: " + in);
   }
-  if (s == "mkl") {
-    c.algo = Algo::Mkl;
+  const size_t plus = s.find("+pf");
+  if (plus != std::string::npos) {
+    c.pf = std::stoi(s.substr(plus + 3));
+    s = s.substr(0, plus);
+    if (c.pf <= 0) throw std::runtime_error("prefetch distance must be positive: " + in);
+  }
+  if (s == "mkl" || s == "serial") {
+    if (c.pf) throw std::runtime_error("+pf is not allowed on " + s + ": " + in);
+    c.algo = s == "mkl" ? Algo::Mkl : Algo::Serial;
     return c;
   }
-  if (s == "serial") {
-    c.algo = Algo::Serial;
-    return c;
-  }
-  if (s == "merge") {
+  if (s == "merge" || s.rfind("merge:", 0) == 0) {
     c.algo = Algo::Merge;
+    if (s.size() > 5) {
+      c.k = std::stoi(s.substr(6));
+      if (c.k <= 0) throw std::runtime_error("merge segments per thread must be positive: " + in);
+    }
     return c;
   }
   // omp:<sched>:<chunk> or blk<NB>:<sched>:<chunk>
@@ -88,10 +96,10 @@ void run_config(const CpuConfig& c, const Csr& A, const float* B, float* C, int 
   set_schedule(c);
 #define GESPMM_DISPATCH(NS)                                  \
   switch (c.algo) {                                          \
-    case Algo::Serial: NS::serial(A, B, C, N); return;       \
-    case Algo::OmpRows: NS::omp_rows(A, B, C, N, busy); return; \
-    case Algo::Blocked: NS::blocked(A, B, C, N, c.nb, busy); return; \
-    case Algo::Merge: NS::omp_merge(A, B, C, N, busy); return; \
+    case Algo::Serial: NS::serial(A, B, C, N, 0); return;       \
+    case Algo::OmpRows: NS::omp_rows(A, B, C, N, busy, c.pf); return; \
+    case Algo::Blocked: NS::blocked(A, B, C, N, c.nb, busy, c.pf); return; \
+    case Algo::Merge: NS::omp_merge(A, B, C, N, busy, c.pf, c.k); return; \
     default: return;                                         \
   }
   if (c.simd == 512) GESPMM_DISPATCH(avx512)
