@@ -1,6 +1,6 @@
 # Analysis summary
 
-Generated 2026-11-11 11:40 by `scripts/analysis/analyze.py`.
+Generated 2026-11-11 21:16 by `scripts/analysis/analyze.py`.
 
 ## Data coverage
 
@@ -9,8 +9,8 @@ Generated 2026-11-11 11:40 by `scripts/analysis/analyze.py`.
 | Y10 | gpu | 486 | 480 | 27 | 6 |
 | Y16 | gpu | 96 | 0 | 6 | 0 |
 | Y2 | gpu | 63050 | 62552 | 118 | 498 |
-| Y7 | cpu | 11092 | 11092 | 118 | 0 |
-| Y8 | cpu | 1872 | 1872 | 12 | 0 |
+| Y7 | cpu | 12508 | 12508 | 118 | 0 |
+| Y8 | cpu | 2592 | 2592 | 12 | 0 |
 
 Profiled (Nsight Compute): 18 matrices, 1095 variant calls.
 
@@ -18,10 +18,10 @@ Wrong results: **0**
 
 ## Provenance
 
-- **commits:** `adca363c9265` (76110), `6e867aa6775c` (486)
-- **run ids:** `nov2026` (76596)
-- **devices:** `NVIDIA GeForce RTX 5060 Ti` (63632), `AMD EPYC 9115 16-Core Processor` (12964)
-- **hosts:** `c53` (12019), `c7` (10300), `c51` (9925), `c10` (9763), `c58` (9378), `c4` (9248), `c52` (8983), `c9` (6980)
+- **commits:** `adca363c9265` (63146), `815b54ff5e62` (15100), `6e867aa6775c` (486)
+- **run ids:** `nov2026` (78732)
+- **devices:** `NVIDIA GeForce RTX 5060 Ti` (63632), `AMD EPYC 9115 16-Core Processor` (15100)
+- **hosts:** `c52` (11191), `c4` (11158), `c7` (10454), `c10` (9965), `c9` (9560), `c53` (9513), `c58` (8532), `c51` (8359)
 
 ## Reproduction
 
@@ -45,10 +45,10 @@ Wrong results: **0**
 - **F5 · H1: does CRC pay off only for long rows?** Spearman rank correlation of CRC's speedup with tile fill: N=32: ρ=0.35 (p=8e-05, n=118); N=128: ρ=0.47 (p=8.9e-08, n=118); N=512: ρ=0.56 (p=9.5e-11, n=115). H1 predicts ρ > 0.8. H1 not supported: ρ < 0.8 at every N. [F5_H1_crc_vs_degree.png](figures/F5_H1_crc_vs_degree.png)
 - **F6 · H2: best coarsening factor over the density × skew grid.** 42 of 42 grid cells measured. Cells by best CF, and Spearman ρ(CoV, best CF) pooled over cells: N = 16: CF 1: 19, CF 2: 23; ρ = 0.22 (p = 0.17); N = 32: CF 1: 31, CF 2: 11; ρ = -0.19 (p = 0.23); N = 64: CF 1: 42; ρ undefined (constant); N = 128: CF 1: 42; ρ undefined (constant); N = 256: CF 1: 42; ρ undefined (constant); N = 512: CF 1: 42; ρ undefined (constant). H2 predicts ρ < 0. H2 not supported (best CF is 1 in all cells at N = 64, 128, 256, 512; mixed at N = 16, 32). [F6_H2_best_cf_heatmap.png](figures/F6_H2_best_cf_heatmap.png)
 - **F7 · H3: is the skew penalty specific to the GPU?** At N = 512, the GPU's advantage over cuSPARSE vs skew: Spearman ρ = -0.30 (n = 115). Lowest: email-Eu-core-temporal (CoV 1.3) at 0.81×; swizzle is the best choice on 32 of 115 matrices. [F7_H3_skew.png](figures/F7_H3_skew.png)
-- **F8 · H4: does the CPU close the gap at small N?** Geomean GPU speedup over the best CPU variant: N=16: 1.9×, N=32: 2.8×, N=64: 3.2×, N=128: 4.1×, N=256: 4.5×, N=512: 4.8×. Spearman ρ(N, speedup) = 0.55; H4 predicts the ratio grows with N. [F8_H4_gpu_vs_cpu_by_N.png](figures/F8_H4_gpu_vs_cpu_by_N.png)
+- **F8 · H4: does the CPU close the gap at small N?** Geomean GPU speedup over the best CPU variant: N=16: 1.9×, N=32: 2.7×, N=64: 3.2×, N=128: 4.1×, N=256: 4.5×, N=512: 4.8×. Spearman ρ(N, speedup) = 0.58; H4 predicts the ratio grows with N. [F8_H4_gpu_vs_cpu_by_N.png](figures/F8_H4_gpu_vs_cpu_by_N.png)
 - **F30 · H6 / H8: merge path and row binning vs the best row split, by skew.** Geomean of best row split ÷ best merge path, per N: N = 16: 1.721× over 59 matrices with CoV ≥ 2 (54 wins), 0.775× over 22 with CoV < 1 (0 wins); N = 32: 1.263× over 59 matrices with CoV ≥ 2 (40 wins), 0.804× over 22 with CoV < 1 (0 wins); N = 64: 1.011× over 59 matrices with CoV ≥ 2 (29 wins), 0.729× over 22 with CoV < 1 (1 wins); N = 128: 1.064× over 59 matrices with CoV ≥ 2 (29 wins), 0.786× over 22 with CoV < 1 (1 wins); N = 256: 1.005× over 59 matrices with CoV ≥ 2 (26 wins), 0.795× over 22 with CoV < 1 (1 wins); N = 512: 0.941× over 57 matrices with CoV ≥ 2 (22 wins), 0.798× over 22 with CoV < 1 (1 wins). H6 fails at N = 512 (CoV ≥ 2 geomean 0.941×) (needs > 1 at CoV ≥ 2 for every N and ≤ 1.02 at CoV < 1). H8 fails: binning gets a median 0.32 of merge's gain (94 cells, CoV ≥ 2, N ≤ 32; holds if ≥ 0.5). [F30_decomp.png](figures/F30_decomp.png)
 - **F31 · H7: crossover CoV from row split to merge path / binning.** Crossover CoV (smallest skew from which merge path or binning wins at every larger skew), range over densities: N = 16: 1–2 (6 of 6 densities); N = 32: 2–16 (6 of 6 densities); N = 64: 0.5–16 (4 of 6 densities); N = 128: 0.5–16 (4 of 6 densities); N = 256: 0.5–16 (3 of 6 densities); N = 512: 0.5–16 (3 of 6 densities). Median over all (N, d) with one: 4 (26 of 36). Cells show best row split ÷ tuned. [F31_crossover.png](figures/F31_crossover.png)
-- **F33 · H3 matched: skew penalty on the GPU vs the CPU, same grid matrices.** Throughput normalized to each series' own CoV 0 cell, geomean over densities, at CoV 4 / CoV 16: N = 16 (GPU row split 0.40 / 0.31; GPU tuned (merge path / binning) 0.67 / 0.62; CPU static 0.85 / 0.85; CPU dynamic 0.89 / 0.90); N = 32 (GPU row split 0.77 / 0.67; GPU tuned (merge path / binning) 0.81 / 0.80; CPU static 0.98 / 0.94; CPU dynamic 1.00 / 1.00); N = 64 (GPU row split 0.85 / 0.72; GPU tuned (merge path / binning) 0.85 / 0.80; CPU static 1.02 / 0.95; CPU dynamic 0.99 / 0.96); N = 128 (GPU row split 0.85 / 0.71; GPU tuned (merge path / binning) 0.86 / 0.82; CPU static 1.00 / 0.93; CPU dynamic 1.00 / 0.95); N = 256 (GPU row split 0.88 / 0.76; GPU tuned (merge path / binning) 0.88 / 0.84; CPU static 0.97 / 0.87; CPU dynamic 0.97 / 0.90); N = 512 (GPU row split 0.91 / 0.79; GPU tuned (merge path / binning) 0.91 / 0.86; CPU static 0.97 / 0.87; CPU dynamic 0.98 / 0.90). H3 (the skew penalty is GPU-specific) holds at N = 16, 32, 64, 128, 256, 512 where GPU row split loses more than CPU dynamic at CoV 16 (ratio of normalized throughputs < 0.9), and merge path recovers 66% of the gap at N = 16, 45% of the gap at N = 32, 36% of the gap at N = 64, 50% of the gap at N = 128, 59% of the gap at N = 256, 72% of the gap at N = 512 (log scale). [F33_h3_matched.png](figures/F33_h3_matched.png)
+- **F33 · H3 matched: skew penalty on the GPU vs the CPU, same grid matrices.** Throughput normalized to each series' own CoV 0 cell, geomean over densities, at CoV 4 / CoV 16: N = 16 (GPU row split 0.40 / 0.31; GPU tuned (merge path / binning) 0.67 / 0.62; CPU static 0.80 / 0.83; CPU dynamic 0.80 / 0.82); N = 32 (GPU row split 0.77 / 0.67; GPU tuned (merge path / binning) 0.81 / 0.80; CPU static 0.88 / 0.85; CPU dynamic 0.90 / 0.90); N = 64 (GPU row split 0.85 / 0.72; GPU tuned (merge path / binning) 0.85 / 0.80; CPU static 1.02 / 0.95; CPU dynamic 1.00 / 0.96); N = 128 (GPU row split 0.85 / 0.71; GPU tuned (merge path / binning) 0.86 / 0.82; CPU static 0.98 / 0.92; CPU dynamic 0.99 / 0.94); N = 256 (GPU row split 0.88 / 0.76; GPU tuned (merge path / binning) 0.88 / 0.84; CPU static 0.97 / 0.87; CPU dynamic 0.97 / 0.90); N = 512 (GPU row split 0.91 / 0.79; GPU tuned (merge path / binning) 0.91 / 0.86; CPU static 0.97 / 0.86; CPU dynamic 0.98 / 0.90). H3 (the skew penalty is GPU-specific) holds at N = 16, 32, 64, 128, 256, 512 where GPU row split loses more than CPU dynamic at CoV 16 (ratio of normalized throughputs < 0.9), and merge path recovers 71% of the gap at N = 16, 60% of the gap at N = 32, 35% of the gap at N = 64, 51% of the gap at N = 128, 59% of the gap at N = 256, 71% of the gap at N = 512 (log scale). [F33_h3_matched.png](figures/F33_h3_matched.png)
 ## Tuning and ablations
 
 - **F11 · How much does per-matrix tuning buy over the paper's fixed settings?** Tuning gains 1.81× [1.74, 1.89] over the paper's fixed CF 2 / RPB 8 across all (matrix, N); max 20.93×. [F11_tuning_gain_ecdf.png](figures/F11_tuning_gain_ecdf.png)
@@ -86,7 +86,7 @@ Wrong results: **0**
 - **T8 · What each optional knob is worth to the autotuner (best without ÷ best with).** As options the autotuner keeps only where they win, the knobs are worth (best without ÷ best with): row swizzle 1.030× at N = 16 (helps 18 matrices, max 1.45×), 1.001× at N = 512; long-row split 1.000× at N = 16 (helps 1 matrices, max 1.02×), 1.006× at N = 512; 64-wide tile 1.000× at N = 16 (helps 1 matrices, max 1.02×), 1.003× at N = 512; sub-warp rows 1.317× at N = 16 (helps 104 matrices, max 2.12×); merge path 1.173× at N = 16 (helps 59 matrices, max 2.92×), 1.031× at N = 512; row binning 1.002× at N = 16 (helps 4 matrices, max 1.11×), 1.000× at N = 512. F12's always-on ratios understate swizzle and split: they cost where they don't help and pay mostly at small N. [T8_option_value.csv](tables/T8_option_value.csv)
 ## Scaling
 
-- **F9 · CPU strong scaling (course-required scaling plot).** N = 16, 32, 64, 128, 256, 512, omp dynamic 64. Speedup at 16 threads (Amdahl serial fraction s): amazon0312 6.3× (s=0.115); com-Amazon 5.8× (s=0.132); email-Enron 8.0× (s=0.069); grid_d128_cov0 5.7× (s=0.138); grid_d32_cov2 5.3× (s=0.155); grid_d64_cov1 5.4× (s=0.151); paper_er_m14_d10 10.6× (s=0.034); rmat_m18_d4 6.2× (s=0.114); web-BerkStan 6.3× (s=0.105); web-NotreDame 5.1× (s=0.162); wiki-RfA 10.0× (s=0.040); wiki-talk-temporal 4.7× (s=0.185). [F9_cpu_strong_scaling.png](figures/F9_cpu_strong_scaling.png)
+- **F9 · CPU strong scaling (course-required scaling plot).** N = 16, 32, 64, 128, 256, 512, omp dynamic 64. Speedup at 16 threads (Amdahl serial fraction s): amazon0312 6.2× (s=0.117); com-Amazon 5.9× (s=0.129); email-Enron 7.9× (s=0.070); grid_d128_cov0 5.6× (s=0.139); grid_d32_cov2 5.2× (s=0.157); grid_d64_cov1 5.3× (s=0.152); paper_er_m14_d10 10.6× (s=0.034); rmat_m18_d4 6.3× (s=0.110); web-BerkStan 6.2× (s=0.108); web-NotreDame 5.0× (s=0.166); wiki-RfA 9.9× (s=0.041); wiki-talk-temporal 4.7× (s=0.185). [F9_cpu_strong_scaling.png](figures/F9_cpu_strong_scaling.png)
 - **F10 · Problem-size scaling (d = 16, CoV = 1).** At N = 512, tuned GFLOPS from M = 16384 to 1048576: 980 → 794 → 482 → 219. [F10_size_scaling.png](figures/F10_size_scaling.png)
 - **F28 · GPU strong scaling: the same kernel on 8 to 36 SMs (green contexts)** — _skipped: no SM-partition rows (X15, bench_gpu --sm-counts)_
 ## Timing modes, energy, resources
@@ -110,7 +110,7 @@ Wrong results: **0**
 - **F27 · Half-precision features: fp16 B and C, fp32 accumulation** — _skipped: no fp16 rows (X17, bench_gpu --precision f16)_
 ## CPU variants
 
-- **T3 · CPU variants at N = 512, 16 threads.** 16-thread speedup over serial: geomean 6.8×. MKL vs best OpenMP: 0.77×. Blocking vs row-parallel: 0.86×. AVX2 and scalar vs AVX-512: 0.99× / 0.42×. [T3_cpu_variants.csv](tables/T3_cpu_variants.csv)
+- **T3 · CPU variants at N = 512, 16 threads.** 16-thread speedup over serial: geomean 6.7×. MKL vs best OpenMP: 0.77×. Blocking vs row-parallel: 0.86×. AVX2 and scalar vs AVX-512: 0.98× / 0.43×. [T3_cpu_variants.csv](tables/T3_cpu_variants.csv)
 ## End to end (PyTorch)
 
 - **T5 · End to end: 2-layer GCN training epoch and aggregation time (PyTorch op).** Training epoch vs torch.sparse (cuSPARSE, incl. its backward): geomean 2.06× faster (max 7.78× on grid_d16_cov1, hidden 16); aggregation alone 1.41×; selector vs paper config on aggregation 1.14× (max 2.07×). Features and labels are random with the real datasets' dimensions. [T5_gcn.csv](tables/T5_gcn.csv)
@@ -124,4 +124,4 @@ Wrong results: **0**
 - **F15 · Why warps wait: stall reasons per variant.** Dominant stall on amazon0601 at N = 512: long scoreboard (memory-latency bound, as expected for SpMM). [F15_stalls.png](figures/F15_stalls.png)
 ## Measurement quality
 
-- **F17 · Measurement noise: trial-to-trial coefficient of variation.** 357 of 75996 measurements have CV > 5% (flagged for re-runs); GPU median CV 0.07%. [F17_noise.png](figures/F17_noise.png)
+- **F17 · Measurement noise: trial-to-trial coefficient of variation.** 444 of 78132 measurements have CV > 5% (flagged for re-runs); GPU median CV 0.07%. [F17_noise.png](figures/F17_noise.png)
