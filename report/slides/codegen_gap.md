@@ -119,6 +119,12 @@ Every variant's output is bit-identical to ours (same summation order).
 
 Authors' code is `gpu/legacy_kernels.cuh` (verbatim upstream, ge-spmm commit f62f511). Ours is `gpu/gespmm.cuh`. The experiment's fixes are in `tools/legacy_ablation.cu`.
 
+| # | Authors' code (`legacy_kernels.cuh`) | Our code (`gespmm.cuh`) |
+|---|---|---|
+| 1 | `for (int kk=0; kk<32&&jj+kk<hb; kk++) {` (`:95`) | `const int count = min(kPerRow, hi - base);`<br>`for (int kk = 0; kk < count; ++kk) {` (`:241–242`) |
+| 2 | `if (blockIdx.y != gridDim.y-1) {` (`:150`) | `const bool full = (blockIdx.y + 1) * kColsPerBlock <= N;` (`:222`) |
+| 3 | `if (nout>0) { acc1 += val*B_dnVal[offset]; }`<br>`if (nout>1) { acc2 += val*B_dnVal[offset+32]; }` (`:184–189`) | `if (full \|\| col0 + SUB * VEC * c < N)`<br>`  fma_vec(acc + c * VEC, a, load<LDG>(…));` (`:248–251`) |
+
 ### Difference 1: the inner-loop bound (CF 1 and CF 2, every N)
 
 | | code | file:line |
