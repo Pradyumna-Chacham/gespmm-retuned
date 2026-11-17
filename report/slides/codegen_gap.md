@@ -115,6 +115,83 @@ Every variant's output is bit-identical to ours (same summation order).
 
 ---
 
+## Slide 4a: Line by line, where their code loses
+
+Authors' code is `gpu/legacy_kernels.cuh` (verbatim upstream, ge-spmm commit f62f511). Ours is `gpu/gespmm.cuh`. The experiment's fixes are in `tools/legacy_ablation.cu`.
+
+### Difference 1: the inner-loop bound (CF 1 and CF 2, every N)
+
+| | code | file:line |
+|---|---|---|
+| **authors'** | `for (int kk=0; kk<32&&jj+kk<hb; kk++) {` | `legacy_kernels.cuh:95` (CF 1, fast path), `:112` (CF 1, last block), `:159` / `:181` (CF 2) |
+| **ours** | `const int count = min(kPerRow, hi - base);`<br>`for (int kk = 0; kk < count; ++kk) {` | `gespmm.cuh:241–242` |
+| **fix tested** | `const int cnt = min(32, hb - jj);`<br>`for (int kk = 0; kk < cnt; kk++) {` | `legacy_ablation.cu:62–63` |
+
+The loop body is the same in all three:
+
+```cpp
+offset = colInd_sh[(shmem_offset+kk)] + cid;        // legacy_kernels.cuh:96
+acc += val_sh[(shmem_offset+kk)]*B_dnVal[offset];   // legacy_kernels.cuh:97  <- the B load
+```
+
+**Why it hurts:**
+- **The loop has two exits.** `kk<32 && jj+kk<hb` stops either at the end of the 32-entry tile or at the end of the row. To unroll such a loop, the compiler has to work out that the trip count is `min(32, hb-jj)`. For sm_61–sm_89 the front end does; for sm_120 it doesn't. Rewritten with a single bound, it unrolls on every architecture.
+- **Without unrolling, each pass of the loop is a dependency chain:** load the column index from shared memory, then load `B[offset]` from global memory, then the FMA waits for that load. The warp can't issue the next iteration's `B` load until the FMA has its operand.
+- **So each warp has one `B` load in flight.** Every nonzero pays a full global-memory latency, several hundred cycles, and the warp scheduler can only hide it if enough other warps are ready.
+- **Unrolled, the compiler issues the 8 `B` loads first, then 8 FMAs.** The 8 latencies overlap.
+
+**Why it is worst on skewed graphs:** a row with 10,000 nonzeros is walked by one warp, one latency per nonzero. With CF 1 at N = 16, wiki-Talk and com-Youtube are 4.2× slower, while roadNet-CA (rows of 1–4 nonzeros) is only 1.03× slower.
+
+### Difference 2: which column blocks take the bounds-checked path (CF 2)
+
+| | code | file:line |
+|---|---|---|
+| **authors'** | `if (blockIdx.y != gridDim.y-1) {` (fast path) `} else {` (checked path) | `legacy_kernels.cuh:150` (CF 2), `:86` (CF 1) |
+| **ours** | `const bool full = (blockIdx.y + 1) * kColsPerBlock <= N;` | `gespmm.cuh:222` |
+| **fix tested** | `if ((blockIdx.y + 1) * 64 <= B_ncols) {` | `legacy_ablation.cu:107` |
+
+**Why it hurts:**
+- **The authors' test is "am I the last column block", not "do I stick out past N".** The last block always takes the checked path, even when N is a multiple of the block width and nothing sticks out.
+- **At CF 2 a block covers 64 columns.** So the checked path runs in every block at N = 16, 32 and 64, half the blocks at N = 128, and an eighth at N = 512.
+- **Ours takes the fast path whenever the block is fully inside N,** so at N = 64 / 128 / 512 it never checks.
+- **The measured gap follows that fraction:** 1.39 / 1.29 / 1.14 at N = 64 / 128 / 512, and 0.96–0.97 once fixed.
+
+(CF 1 has the same test, but its checked loop has a single guard, `if (cid<B_ncols)` at `:114`, which compiles to a predicated load. Once the loop bound is fixed, CF 1's checked path is fast too.)
+
+### Difference 3: the bounds test inside the checked loop (CF 2, N ≤ 64)
+
+| | code | file:line |
+|---|---|---|
+| **authors'** | `if (nout>0) { acc1 += val*B_dnVal[offset]; }`<br>`if (nout>1) { acc2 += val*B_dnVal[offset+32]; }` (once per nonzero) | `legacy_kernels.cuh:184–189` |
+| **ours** | `if (full \|\| col0 + SUB * VEC * c < N)` around each column group, in a `#pragma unroll` loop over `c` | `gespmm.cuh:248–251` |
+| **fix tested** | test `nout` once per 32-nonzero tile, then run a branch-free loop (`if (nout > 1) { loop with both } else if (nout > 0) { loop with acc1 }`) | `legacy_ablation.cu:137–150` |
+
+**Why it hurts:**
+- **The compiler keeps the per-nonzero `if` as a real branch.** The sm_120 SASS shows one branch region per nonzero (`@!P0 BRA … BSYNC.RECONVERGENT`), with each region's FMA waiting on its own load.
+- **A load can't be moved above the branch that guards it,** because the guard is there precisely so that lanes past N don't read out of bounds. So even when the loop is unrolled, loads still go out one at a time.
+- **Ours ends up with predicated loads** (`@P0 LDG`, `@P1 LDG`) that the compiler can issue back to back. Testing once per tile has the same effect.
+- **Measured:** at N = 16 / 32, CF 2 goes from 1.65 / 1.62 to 0.90 / 0.92, slightly faster than ours.
+
+### Why their code got worse on Blackwell specifically
+
+Same source, same nvcc 12.9, counted at both compiler stages:
+
+| kernel | PTX (front end) sm_89 | PTX sm_120 | SASS (machine code) sm_89 | SASS sm_120 |
+|---|---|---|---|---|
+| authors' `spmm_test1` (CF 1) | 20 loads | **8** | 68 | **8** |
+| authors' `spmm_test2` (CF 2) | 34 | **10** | 82 | **10** |
+| ours `crc<1,8,1>` | 12 | 12 | 12 | **36** |
+| ours `crc<2,8,1>` | 19 | 19 | 19 | 19 |
+
+- **Front end (NVVM, source to PTX):** for sm_89 it unrolls the authors' two-exit loop, which the back end then unrolls further (20 → 68 loads). For sm_120 it leaves the loop rolled, and the back end (`ptxas`) can't unroll a loop with two exits either: 8 loads stay 8.
+- **Our single-bound loop** reaches the back end in the same form for both architectures. The sm_120 back end unrolls it more aggressively (12 → 36).
+- **Net effect:**
+  - On Pascal to Ada the authors' kernel has more loads in flight than ours and is up to 10–18% faster.
+  - On Blackwell it has the fewest of any kernel we compiled, and is 1.2–2× slower.
+- **We have not traced which compiler heuristic changed for sm_120.** The PTX counts show it is the front end's unrolling decision, made per target architecture. This is a property of nvcc 12.9's sm_120 code generation, not of the GPU hardware: the same GPU runs the authors' algorithm at our speed once the loop is written with one exit.
+
+---
+
 ## Slide 5: What this changes in our conclusions
 
 **Title:** "CRC fails on Blackwell" was a compiler effect
