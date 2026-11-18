@@ -138,6 +138,10 @@ def write_summary(out, df, gt, ct, nc, results):
             L.append(f"- **{r.id} · {r.title}{'' if r.title.endswith('?') else '.'}** {r.text} " + " ".join(f"[{os.path.basename(p)}]({p})" for p in r.files))
             if r.id in ("T1", "T9") and hasattr(r, "table"):
                 L += ["", to_markdown(r.table), ""]
+    later = os.path.join(out, "LATER_RUNS.md")  # hand-written context from runs after this campaign
+    if os.path.exists(later):
+        with open(later) as f:
+            L += ["", f.read().rstrip()]
     with open(os.path.join(out, "SUMMARY.md"), "w") as f:
         f.write("\n".join(L) + "\n")
 
