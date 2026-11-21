@@ -72,6 +72,9 @@
 //                                          SUB 16/8: CF 1/2, VEC 1/2; RPB 1/2/4/8/16)
 //   crc_cfX_rpbY_vV_ldg1_sw0_mpaI          the atomic twin of _mpI (CF 1/2, RPB 2/4, VEC 1/2/4 at SUB 32, VEC 1/2 at SUB 16/8)
 //   cusparse | cusparse_default | cusparse_csr_alg{1,2,3}
+//   cusparse_col | cusparse_col_default | cusparse_col_csr_alg{1,2,3}   (G10) the same on column-major B and C, fp32 only:
+//                                          preprocess_ms = the B transpose (+ ALG3 preprocessing), the timed launch is the bare
+//                                          SpMM; C is transposed back to row-major only for validation. `cusparse` is unchanged.
 //   selector                               the learned selector's choice for this matrix and N
 //                                          (include/selector_generated.hpp); row variant = "selector"
 //   rulebook                               the rulebook's choice (include/rulebook_generated.hpp, D-172): merge path
@@ -165,6 +168,7 @@ struct Variant {
   std::string label;
   double pre_ms = kNaN;   // selector / rulebook: host time to compute the features and walk the tree / rules
   bool half = false;      // Cusparse: fp16 data (--precision f16); ours carry it in cfg.half
+  bool col = false;       // Cusparse: column-major B and C (G10, fp32 only)
 };
 
 Variant ours(const KernelConfig& c) { return {Kind::Ours, 0, c, 0, c.name()}; }
@@ -232,6 +236,24 @@ std::vector<Variant> parse_variants(const std::string& spec) {
       out.push_back({Kind::Auto, 0, {}, 0, "auto"});
     } else if (t == "cusparse") {
       for (int k = 0; k < 4; ++k) out.push_back({Kind::Cusparse, 0, {}, k, kCusparseAlgs[k].name});
+    } else if (t == "cusparse_col") {
+      for (int k = 0; k < 4; ++k) {
+        Variant cv{Kind::Cusparse, 0, {}, k, "cusparse_col" + std::string(kCusparseAlgs[k].name).substr(8)};
+        cv.col = true;
+        out.push_back(cv);
+      }
+    } else if (t.rfind("cusparse_col_", 0) == 0) {
+      bool found = false;
+      for (int k = 0; k < 4; ++k) {
+        const std::string n = "cusparse_col" + std::string(kCusparseAlgs[k].name).substr(8);
+        if (t == n) {
+          Variant cv{Kind::Cusparse, 0, {}, k, n};
+          cv.col = true;
+          out.push_back(cv);
+          found = true;
+        }
+      }
+      if (!found) throw std::runtime_error("unknown variant '" + t + "'");
     } else {
       bool found = false;
       for (int k = 0; k < 4; ++k)
@@ -820,7 +842,7 @@ struct Bench {
           v.half ? csp->setup(kCusparseAlgs[v.alg].alg, A.M, A.K, N, int(A.nnz), d_rowptr, d_colind, d_valh, d_Bh, d_Ch,
                               &pre_ms, CUDA_R_16F)
                  : csp->setup(kCusparseAlgs[v.alg].alg, A.M, A.K, N, int(A.nnz), d_rowptr, d_colind, d_val, d_B, d_C,
-                              &pre_ms);
+                              &pre_ms, CUDA_R_32F, v.col);
       if (s != CUSPARSE_STATUS_SUCCESS) {
         r.status = s == CUSPARSE_STATUS_ALLOC_FAILED ? "oom" : "unsupported";
         csv->write(r);
@@ -861,6 +883,10 @@ struct Bench {
     cudaEventDestroy(e1);
     r.t_first_ms = first;
 
+    if (csp) {  // column-major cuSPARSE (G10): transpose Cc into row-major d_C for validation, outside every timed region
+      csp->to_row_major(cur_stream);
+      CUDA_OK(cudaStreamSynchronize(cur_stream));
+    }
     if (hv) fetch_checked_rows_h(d_Ch, hC, A.M, N, cr);
     else fetch_checked_rows(d_C, hC, A.M, N, cr);
     const double rel = hv ? kHalfRelTol : 0.0;  // fp16 output (and cuSPARSE's fp16 A) rounding
@@ -1165,6 +1191,10 @@ int main(int argc, char** argv) {
           v.cfg.cf = std::min(v.cfg.cf, 4);
           v.label = v.label == "selector" ? "selector_f16" : v.label == "rulebook" ? "rulebook_f16" : v.label == "auto" ? "auto_f16" : v.cfg.name();
         } else if (v.kind == Kind::Cusparse) {
+          if (v.col) {
+            std::fprintf(stderr, "note: %s is fp32 only, skipped under --precision f16\n", v.label.c_str());
+            continue;
+          }
           v.half = true;
           v.label = "cusparse_f16" + v.label.substr(std::string("cusparse").size());
         }
