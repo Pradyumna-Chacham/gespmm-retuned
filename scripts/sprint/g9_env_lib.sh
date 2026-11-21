@@ -20,10 +20,12 @@ g9_dgl_env() {
     rm -rf "$G9_LOCAL/gespmm-dgl"
     # data.dgl.ai (DGL's pip wheel index) refuses TLS from ARC and from campus (Nov 21), so DGL comes from the
     # dglteam conda channel (anaconda.org), which carries the same 2.4.0 build for torch 2.4 + cu124 (py312).
-    conda create -y -q -p "$env" python=3.12
+    # The dgl conda package depends only on networkx / numpy / psutil / requests / scipy / tqdm (no pytorch), which
+    # conda-forge supplies; torch then comes from pip so it matches DGL's th24 + cu124 build.
+    conda create -y -q -p "$env" -c dglteam/label/th24_cu124 -c conda-forge --override-channels \
+      python=3.12 dgl=2.4.0 'numpy<2' scipy pandas networkx requests tqdm psutil pydantic pyyaml packaging
     "$env/bin/pip" install -q torch==2.4.0 --index-url https://download.pytorch.org/whl/cu124
-    conda install -y -q -p "$env" --no-deps -c dglteam/label/th24_cu124 --override-channels dgl=2.4.0
-    "$env/bin/pip" install -q 'numpy<2' scipy pandas networkx requests tqdm psutil 'pydantic>=2' pyyaml packaging torch_geometric
+    "$env/bin/pip" install -q --no-deps torch_geometric
   fi
   conda activate "$env"
 }

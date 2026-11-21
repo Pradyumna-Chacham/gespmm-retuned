@@ -21,14 +21,16 @@ clone sputnik https://github.com/google-research/sputnik.git
 # dgSPARSE has no CMake build: its C library is src/ge-spmm/Makefile (libgespmm.a, GE-SpMM v2 kernels by the same authors:
 # rowcaching / parreduce / seqreduce, API in gespmm_v2.h), hard-coded to sm_70..86. Rebuild it for sm_89 + sm_120.
 GENC="-gencode arch=compute_89,code=sm_89 -gencode arch=compute_120,code=sm_120"
-( cd $EXT/dgsparse/src/ge-spmm && make clean > ../../build.log 2>&1;
-  make NVCC_FLAGS="-O3 -std=c++17 -Xcompiler -fPIC $GENC" >> ../../build.log 2>&1 && ls -l libgespmm.a >> ../../build.log ) \
-  && echo "dgsparse libgespmm.a BUILD OK" >> $OUT/build_status.txt \
-  || echo "dgsparse libgespmm.a BUILD FAILED (see $EXT/dgsparse/build.log)" >> $OUT/build_status.txt
+if [ -e $EXT/dgsparse/src/ge-spmm/libgespmm.a ]; then echo "dgsparse libgespmm.a BUILD OK (kept)" >> $OUT/build_status.txt
+elif ( cd $EXT/dgsparse/src/ge-spmm && make clean > ../../build.log 2>&1;
+       make NVCC_FLAGS="-O3 -std=c++17 -Xcompiler -fPIC $GENC" >> ../../build.log 2>&1 && ls -l libgespmm.a >> ../../build.log ); then
+  echo "dgsparse libgespmm.a BUILD OK" >> $OUT/build_status.txt
+else echo "dgsparse libgespmm.a BUILD FAILED (see $EXT/dgsparse/build.log)" >> $OUT/build_status.txt; fi
 
 # Sputnik: CMake, needs glog (not on ARC): a tiny conda-forge prefix in ~/gespmm-ext/deps provides it.
 source $HOME/miniforge3/etc/profile.d/conda.sh
 [ -e $EXT/deps/include/glog/logging.h ] || CONDA_PKGS_DIRS=/tmp/$USER/conda-pkgs conda create -y -q -p $EXT/deps -c conda-forge --override-channels glog=0.6 > $EXT/deps_create.log 2>&1
+export CPATH=$EXT/deps/include${CPATH:+:$CPATH} LIBRARY_PATH=$EXT/deps/lib${LIBRARY_PATH:+:$LIBRARY_PATH}   # FindCUDA does not pass GLOG_INCLUDE_DIR to .cu.cc compiles
 ( cd $EXT/sputnik && rm -rf build && mkdir build && cd build &&
   cmake .. -DCMAKE_BUILD_TYPE=Release -DCUDA_ARCHS="89;120" -DBUILD_TEST=OFF -DBUILD_BENCHMARK=OFF \
     -DGLOG_ROOT_DIR=$EXT/deps -DCMAKE_PREFIX_PATH=$EXT/deps > ../build.log 2>&1 &&
