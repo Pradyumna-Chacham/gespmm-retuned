@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 command -v sbatch >/dev/null || { echo "run on the ARC login node"; exit 1; }
 mkdir -p logs
-for part in rtx5060ti16g rtx4060ti16g rtx6000; do
+for part in ${PARTS:-rtx5060ti16g rtx4060ti16g rtx6000}; do   # PARTS="..." to re-run a subset
   j=$(sbatch --parsable -J gespmm-G5-$part -p $part -N 1 --exclusive -t 00:30:00 -o logs/g5_%j.out --wrap '
 set -uo pipefail
 PART='$part'
