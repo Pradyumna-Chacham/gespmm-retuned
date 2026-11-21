@@ -62,8 +62,15 @@ def amdahl_fit(threads, speedup) -> float:
     return float(res.x)
 
 
-def tie_threshold(cv_a: float, cv_b: float) -> float:
-    """Relative difference below which two timings count as a tie: 2 x the larger trial CV,
-    at least 1%."""
+# Between-run noise (D-184, X12 replicas on 3 nodes): median CV 0.71 %, so a ratio of two timings from
+# different runs has CV ~ sqrt(2) x 0.71 % ~ 1.0 %; two of those is the cross-run tie floor.
+CROSS_RUN_TIE_FLOOR = 0.02
+
+
+def tie_threshold(cv_a: float, cv_b: float, cross_run: bool = False) -> float:
+    """Relative difference below which two timings count as a tie: 2 x the larger trial CV, at least 1%
+    when both come from the same run (same process, same node), at least 2% when they come from different
+    runs (D-184: node offsets of about +-0.7 % that the trial CV does not see)."""
+    floor = CROSS_RUN_TIE_FLOOR if cross_run else 0.01
     cvs = [c for c in (cv_a, cv_b) if np.isfinite(c)]
-    return max(0.01, 2 * max(cvs)) if cvs else 0.01
+    return max(floor, 2 * max(cvs)) if cvs else floor
