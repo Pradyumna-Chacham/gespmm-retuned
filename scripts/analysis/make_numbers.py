@@ -80,7 +80,26 @@ def gpu_bandwidth():
     return out
 
 
-SOURCES = [stream, replicas_x12, campaign_nov2026, gpu_bandwidth]
+def z1():
+    """D-188 / D-189: same-run headline (results/analysis_z1/cells.csv from z1_analysis.py)."""
+    p = os.path.join(ROOT, "results", "analysis_z1", "cells.csv")
+    if not os.path.exists(p):
+        return {}
+    import numpy as np
+    m = pd.read_csv(p)
+    w = m[m.timing_mode == "warm"]
+    g = lambda s, col: f"{np.exp(np.log(s.cus_best / s[col]).mean()):.2f}"
+    held, real = w[w.split == "held-out"], w[w.family.isin(["snap", "gnn"])]
+    cold = m[m.timing_mode == "cold"]
+    return {
+        "ZAutoAll": g(w, "auto"), "ZAutoHeld": g(held, "auto"), "ZAutoReal": g(real, "auto"),
+        "ZSelHeld": g(held, "selector"), "ZRuleHeld": g(held, "rulebook"),
+        "ZConfAll": g(w, "confirmed"), "ZConfReal": g(real, "confirmed"), "ZAutoCold": g(cold, "auto"),
+        "ZCells": str(len(w)), "ZHeldCells": str(len(held)), "ZRealCells": str(len(real)),
+    }
+
+
+SOURCES = [stream, replicas_x12, campaign_nov2026, gpu_bandwidth, z1]
 
 
 def esc(v: str) -> str:
