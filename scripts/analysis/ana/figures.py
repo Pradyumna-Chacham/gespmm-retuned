@@ -1515,8 +1515,23 @@ def t2_ncu(nc: pd.DataFrame, fw: FigureWriter) -> Finding:
     return f
 
 
-def f14_roofline(nc: pd.DataFrame, fw: FigureWriter, bw_gbs: float = 448.0, peak_gflops: float = 24000.0) -> Finding:
+GPU_SPEC_BW = 448.0  # RTX 5060 Ti datasheet
+
+
+def measured_gpu_roof(raw_dir: str, part: str = "rtx5060ti16g") -> float | None:
+    """D-187: measured DRAM roof = best read-only bandwidth at footprints >= 4x L2 (results/raw/G5)."""
+    p = os.path.join(raw_dir, "G5", f"{part}.csv")
+    if not os.path.exists(p):
+        return None
+    g = pd.read_csv(p)
+    big = g[(g.kernel == "read") & (g.bytes_per_array >= 4 * g.l2_mb * 2**20)]
+    return float(big.best_gbps.max()) if len(big) else None
+
+
+def f14_roofline(nc: pd.DataFrame, fw: FigureWriter, bw_gbs: float | None = None, peak_gflops: float = 24000.0) -> Finding:
     f = Finding("F14", "Roofline: where each kernel sits (Nsight Compute, base clocks)")
+    measured = bw_gbs is not None
+    bw_gbs = bw_gbs if measured else GPU_SPEC_BW
     d = nc[(nc.get("mode") == "counters")].copy() if not nc.empty else nc
     if d.empty:
         f.skipped = "no ncu CSVs yet (X6)"
@@ -1530,7 +1545,10 @@ def f14_roofline(nc: pd.DataFrame, fw: FigureWriter, bw_gbs: float = 448.0, peak
     d["gflops"] = d["flops"] / (d["time_ms"] * 1e6)
     fig, ax = plt.subplots(figsize=(3.8, 3.0))
     x = np.logspace(-1, 2, 100)
-    ax.plot(x, np.minimum(bw_gbs * x, peak_gflops), color=INK2, lw=1, ls="--", label="DRAM roof (448 GB/s)")
+    ax.plot(x, np.minimum(bw_gbs * x, peak_gflops), color=INK2, lw=1, ls="--",
+            label=f"measured DRAM roof ({bw_gbs:.0f} GB/s)" if measured else f"DRAM roof ({bw_gbs:.0f} GB/s, spec)")
+    if measured:
+        ax.plot(x, np.minimum(GPU_SPEC_BW * x, peak_gflops), color=INK2, lw=0.6, ls=":", label="spec (448 GB/s)")
     for grp, color, lab in ((d["variant"].str.startswith("legacy"), PAPER, "authors"),
                             (d["variant"].map(derive.is_ours), OURS, "ours"),
                             (d["variant"].str.startswith("cusparse"), CUSPARSE, "cuSPARSE")):
@@ -1547,7 +1565,8 @@ def f14_roofline(nc: pd.DataFrame, fw: FigureWriter, bw_gbs: float = 448.0, peak
     above = (d["gflops"] > bw_gbs * d["ai"] * 1.02).sum()
     bw = d["dram_bytes"] / (d["time_ms"] * 1e6)
     f.text = (f"{len(d)} profiled calls; median arithmetic intensity {d['ai'].median():.2f} flop per DRAM byte "
-              f"(0.5 if every B read hit DRAM). Median DRAM bandwidth {bw.median():.0f} GB/s, max {bw.max():.0f} of 448."
+              f"(0.5 if every B read hit DRAM). Median DRAM bandwidth {bw.median():.0f} GB/s, max {bw.max():.0f} of "
+              f"{bw_gbs:.0f}{' measured (G5 read-only, D-187; spec 448)' if measured else ' (spec)'}."
               + (f" ⚠ {above} points above the DRAM roof: check units." if above else ""))
     return f
 

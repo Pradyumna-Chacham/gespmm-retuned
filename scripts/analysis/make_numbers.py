@@ -66,7 +66,21 @@ def campaign_nov2026():
     return {"NumMatrices": f"{d.matrix.nunique()}"}
 
 
-SOURCES = [stream, replicas_x12, campaign_nov2026]
+def gpu_bandwidth():
+    """D-187: measured GPU DRAM roofs (results/raw/G5), footprints >= 4x L2."""
+    out = {}
+    for part, key in (("rtx5060ti16g", "Fivek"), ("rtx4060ti16g", "Fourk"), ("rtx6000", "ProSix")):
+        p = raw("G5", f"{part}.csv")
+        if not os.path.exists(p):
+            continue
+        g = pd.read_csv(p)
+        big = g[g.bytes_per_array >= 4 * g.l2_mb * 2**20]
+        out[f"GpuRead{key}"] = f"{big[big.kernel == 'read'].best_gbps.max():.0f}"
+        out[f"GpuTriad{key}"] = f"{big[big.kernel == 'triad'].best_gbps.max():.0f}"
+    return out
+
+
+SOURCES = [stream, replicas_x12, campaign_nov2026, gpu_bandwidth]
 
 
 def esc(v: str) -> str:

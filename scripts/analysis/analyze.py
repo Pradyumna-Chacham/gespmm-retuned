@@ -88,7 +88,7 @@ def main() -> int:
         ("profiling", lambda: F.f23_model(nc, a.data, fw)),
         ("profiling", lambda: F.f24_timelines(a.raw, feats, fw)),
         ("profiling", lambda: F.f24b_merge_timelines(a.raw, feats, fw)),
-        ("profiling", lambda: F.f14_roofline(nc, fw)), ("profiling", lambda: F.f15_stalls(nc, fw)),
+        ("profiling", lambda: F.f14_roofline(nc, fw, F.measured_gpu_roof(a.raw))), ("profiling", lambda: F.f15_stalls(nc, fw)),
         ("measurement quality", lambda: F.f17_noise(df, fw)),
     ]
     results = []
