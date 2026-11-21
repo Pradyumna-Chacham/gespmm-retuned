@@ -21,7 +21,7 @@ for m in cora web-Google roadNet-CA; do
   ./build-arc/bench_gpu --matrix \"\$p\" --N 16,128,512 --variants cusparse,cusparse_col --exp G10_smoke \
     --device-name 5060 --out results/raw/G10_smoke/gpu_\$m.csv
 done
-cut -d, -f16,24,25,30,31,61 results/raw/G10_smoke/gpu_*.csv | column -t -s, | head -40")
+cut -d, -f16,24,25,30,31,61 results/raw/G10_smoke/gpu_*.csv | column -t -s,")
     echo "G10 smoke ${j%%;*}" ;;
   full)
     n=$(wc -l < "$MAN")
