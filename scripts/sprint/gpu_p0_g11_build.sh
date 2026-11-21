@@ -18,7 +18,7 @@ clone() { [ -d "$EXT/$1/.git" ] || git clone -q --depth 1 "$2" "$EXT/$1"; (cd "$
 clone dgsparse https://github.com/dgSPARSE/dgSPARSE-Library.git
 clone sputnik https://github.com/google-research/sputnik.git
 
-# dgSPARSE has no CMake build: its C library is src/ge-spmm/Makefile (libgespmm.a, the authors' GE-SpMM v2 kernels:
+# dgSPARSE has no CMake build: its C library is src/ge-spmm/Makefile (libgespmm.a, GE-SpMM v2 kernels by the same authors:
 # rowcaching / parreduce / seqreduce, API in gespmm_v2.h), hard-coded to sm_70..86. Rebuild it for sm_89 + sm_120.
 GENC="-gencode arch=compute_89,code=sm_89 -gencode arch=compute_120,code=sm_120"
 ( cd $EXT/dgsparse/src/ge-spmm && make clean > ../../build.log 2>&1;
