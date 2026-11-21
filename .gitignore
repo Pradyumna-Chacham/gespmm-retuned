@@ -34,3 +34,6 @@ results/archive/
 *.trace
 results/analysis_nov2026/figures/
 results/analysis_nov2026/tables/
+
+# report build output (tectonic)
+report/paper/main.pdf
