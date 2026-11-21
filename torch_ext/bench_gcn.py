@@ -9,6 +9,19 @@ torch.sparse.mm on a CSR tensor (cuSPARSE). The adjacency is A_hat = D^-1/2 (A+I
 graph's structure. Node features and labels are random with the real datasets' dimensions: our
 graph files hold only the structure, and timing does not depend on feature values. Before timing,
 every backend's first-epoch loss and gradients must match the torch baseline.
+
+External baselines (G9, docs/review/GPU.md), not in the default --backends; pass them via --backends:
+  dgl          DGL dgl.ops.u_mul_e_sum on a DGLGraph (needs the DGL env: g9_dgl_env, torch 2.4 + dgl 2.4.0)
+  pyg_sparse   torch_sparse SparseTensor.matmul, the fused CSR SpMM behind PyG GCNConv with a SparseTensor adjacency
+               (needs the PyG env: g9_pyg_env, with torch_sparse built)
+  pyg_scatter  PyG default edge_index path: scatter(H[src] * w, dst, reduce="sum") (needs torch_geometric)
+Library objects are built once per graph, only if requested. A backend whose import fails prints one
+"<backend>: skipped (<error>)" line and is skipped for the whole run. They go through the same correctness gate.
+
+Extra CSV columns: lib_version (library version string), agg2_ms_med (median aggregation time at width
+`classes`, 100 reps / 10 warmup, like agg_ms_med at width `hidden`), and spmm_share, an ESTIMATE of SpMM's share of
+epoch time: 2 * (agg_ms_med + agg2_ms_med) / epoch_ms_med. Per epoch there are 2 forward aggregations (widths
+hidden and classes) and 2 backward ones of the same cost (A_hat is symmetric), hence the factor 2.
 """
 from __future__ import annotations
 
@@ -18,6 +31,7 @@ import os
 import socket
 import subprocess
 import sys
+import types
 
 import numpy as np
 import torch
@@ -48,17 +62,70 @@ def resolve(backend, n):
 WHERE = {"cora": "gnn", "citeseer": "gnn", "pubmed": "gnn"}
 
 
-def aggregate(backend, g, A_torch, H):
+EXTERNAL = ("dgl", "pyg_sparse", "pyg_scatter")
+
+
+def lib_version(backend):
+    """Version string of the library behind a backend ('' for our kernels); import errors propagate."""
+    if backend == "dgl":
+        import dgl
+        return f"dgl {dgl.__version__}"
+    if backend == "pyg_sparse":
+        import torch_geometric
+        import torch_sparse
+        return f"torch_sparse {torch_sparse.__version__} / pyg {torch_geometric.__version__}"
+    if backend == "pyg_scatter":
+        import torch_geometric
+        return f"pyg {torch_geometric.__version__}"
     if backend == "torch_sparse":
-        return torch.sparse.mm(A_torch, H)
-    return spmm(g, H, resolve(backend, H.shape[1]))
+        return f"torch {torch.__version__}"
+    return ""
 
 
-def epoch_fn(backend, g, A_torch, X, y, W1, W2, opt):
+def build_ctx(g, A_torch, A_hat, backends):
+    """Context for aggregate(): g, A_torch, plus per-graph library objects for the requested external backends."""
+    ctx = types.SimpleNamespace(g=g, A_torch=A_torch, dg=None, S=None, src=None, dst=None, w=None)
+    if not any(b in EXTERNAL for b in backends):
+        return ctx
+    coo = A_hat.tocoo()
+    ctx.src = torch.from_numpy(coo.col.astype(np.int64)).cuda()   # column = source node
+    ctx.dst = torch.from_numpy(coo.row.astype(np.int64)).cuda()   # row = destination node
+    ctx.w = torch.from_numpy(coo.data.astype(np.float32)).cuda()
+    n = A_hat.shape[0]
+    if "dgl" in backends:
+        import dgl
+        dg = dgl.graph((ctx.src, ctx.dst), num_nodes=n, device="cuda")
+        dg = dg.formats(["csc", "csr", "coo"])
+        dg.create_formats_()  # materialise every format now so it is not timed
+        ctx.dg = dg
+    if "pyg_sparse" in backends:
+        from torch_sparse import SparseTensor
+        csr = A_hat.tocsr()
+        ctx.S = SparseTensor(rowptr=torch.from_numpy(csr.indptr.astype(np.int64)).cuda(),
+                             col=torch.from_numpy(csr.indices.astype(np.int64)).cuda(),
+                             value=torch.from_numpy(csr.data.astype(np.float32)).cuda(), sparse_sizes=(n, n))
+    return ctx
+
+
+def aggregate(backend, ctx, H):
+    if backend == "torch_sparse":
+        return torch.sparse.mm(ctx.A_torch, H)
+    if backend == "dgl":
+        import dgl
+        return dgl.ops.u_mul_e_sum(ctx.dg, H, ctx.w)
+    if backend == "pyg_sparse":
+        return ctx.S.matmul(H)
+    if backend == "pyg_scatter":
+        from torch_geometric.utils import scatter
+        return scatter(H[ctx.src] * ctx.w.unsqueeze(1), ctx.dst, dim=0, dim_size=H.shape[0], reduce="sum")
+    return spmm(ctx.g, H, resolve(backend, H.shape[1]))
+
+
+def epoch_fn(backend, ctx, X, y, W1, W2, opt):
     def run():
         opt.zero_grad(set_to_none=True)
-        h = F.relu(aggregate(backend, g, A_torch, X @ W1))
-        out = aggregate(backend, g, A_torch, h @ W2)
+        h = F.relu(aggregate(backend, ctx, X @ W1))
+        out = aggregate(backend, ctx, h @ W2)
         loss = F.nll_loss(F.log_softmax(out, dim=1), y)
         loss.backward()
         opt.step()
@@ -96,11 +163,22 @@ def main():
     commit = subprocess.run(["git", "-C", repo, "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True).stdout.strip()
     dev = torch.cuda.get_device_name()
     rows = []
+    want = [b for b in a.backends.split(",") if b != "torch_sparse"]
+    versions = {"torch_sparse": lib_version("torch_sparse")}
+    skipped = set()
+    for b in want:
+        try:
+            versions[b] = lib_version(b)
+        except ImportError as ex:
+            print(f"{b}: skipped ({ex})")
+            skipped.add(b)
+    want = [b for b in want if b not in skipped]
     for name in a.graphs.split(","):
         sub = WHERE.get(name, "snap" if not name.startswith(("grid_", "size_", "rmat_", "paper_er_")) else "synth")
         A_hat = gcn_normalize(read_csrbin(os.path.join(a.data, sub, f"{name}.csrbin")))
         g = Graph.from_scipy(A_hat)
         A_torch = g.torch_csr()
+        ctx = build_ctx(g, A_torch, A_hat, want)
         f_in, classes = DIMS.get(name, (128, 16))
         n = A_hat.shape[0]
         for hidden in map(int, a.hidden.split(",")):
@@ -109,34 +187,52 @@ def main():
             y = torch.randint(0, classes, (n,), device="cuda", generator=gen)
             W1_0 = torch.randn(f_in, hidden, device="cuda", generator=gen) * (1.0 / f_in ** 0.5)
             W2_0 = torch.randn(hidden, classes, device="cuda", generator=gen) * (1.0 / hidden ** 0.5)
+            H2 = torch.randn(n, classes, device="cuda", generator=gen)  # width-`classes` aggregation input
             ref = None
-            for backend in ["torch_sparse"] + [b for b in a.backends.split(",") if b != "torch_sparse"]:
-                W1, W2 = W1_0.clone().requires_grad_(), W2_0.clone().requires_grad_()
-                opt = torch.optim.Adam([W1, W2], lr=0.01)
-                step = epoch_fn(backend, g, A_torch, X, y, W1, W2, opt)
-                loss = step()  # correctness gate: first epoch must match the torch baseline
-                check = (loss.item(), W1.grad.clone(), W2.grad.clone())
-                if ref is None:
-                    ref = check
-                else:
-                    ok = (abs(check[0] - ref[0]) <= 1e-4 * max(1.0, abs(ref[0]))
-                          and torch.allclose(check[1], ref[1], rtol=1e-3, atol=1e-5)
-                          and torch.allclose(check[2], ref[2], rtol=1e-3, atol=1e-5))
-                    if not ok:
-                        print(f"{name} h={hidden} {backend}: MISMATCH vs torch_sparse; not timed")
-                        rows.append({"graph": name, "hidden": hidden, "backend": backend, "correct": 0})
-                        continue
-                ep = time_calls(step, a.epochs, a.warmup)
-                H1 = (X @ W1_0).contiguous()
-                ag = time_calls(lambda: aggregate(backend, g, A_torch, H1), 100, 10)
-                cfg = g.A.config(hidden, resolve(backend, hidden)) if backend != "torch_sparse" else ("", "", "", "", "")
-                rows.append({"ts": f"{dt.datetime.now():%Y-%m-%dT%H:%M:%S}", "host": socket.gethostname(), "device": dev,
-                             "exp_id": a.exp, "git_commit": commit, "torch": torch.__version__, "graph": name, "nodes": n,
-                             "nnz": A_hat.nnz, "f_in": f_in, "hidden": hidden, "classes": classes, "backend": backend,
-                             "cf": cfg[0], "rpb": cfg[1], "vec": cfg[2], "sub": cfg[3], "items": cfg[4], "correct": 1,
-                             "epoch_ms_med": float(np.median(ep)), "epoch_ms_p10": float(np.percentile(ep, 10)),
-                             "epoch_ms_p90": float(np.percentile(ep, 90)), "agg_ms_med": float(np.median(ag)),
-                             "agg_ms_min": float(ag.min()), "first_loss": check[0]})
+            for backend in ["torch_sparse"] + want:
+                try:
+                    W1, W2 = W1_0.clone().requires_grad_(), W2_0.clone().requires_grad_()
+                    opt = torch.optim.Adam([W1, W2], lr=0.01)
+                    step = epoch_fn(backend, ctx, X, y, W1, W2, opt)
+                    loss = step()  # correctness gate: first epoch must match the torch baseline
+                    check = (loss.item(), W1.grad.clone(), W2.grad.clone())
+                    if ref is None:
+                        ref = check
+                    else:
+                        ok = (abs(check[0] - ref[0]) <= 1e-4 * max(1.0, abs(ref[0]))
+                              and torch.allclose(check[1], ref[1], rtol=1e-3, atol=1e-5)
+                              and torch.allclose(check[2], ref[2], rtol=1e-3, atol=1e-5))
+                        if not ok:
+                            print(f"{name} h={hidden} {backend}: MISMATCH vs torch_sparse; not timed")
+                            rows.append({"graph": name, "hidden": hidden, "backend": backend, "correct": 0})
+                            continue
+                    ep = time_calls(step, a.epochs, a.warmup)
+                    H1 = (X @ W1_0).contiguous()
+                    ag = time_calls(lambda: aggregate(backend, ctx, H1), 100, 10)
+                    ag2 = time_calls(lambda: aggregate(backend, ctx, H2), 100, 10)
+                    cfg = (g.A.config(hidden, resolve(backend, hidden))
+                           if backend != "torch_sparse" and backend not in EXTERNAL else ("", "", "", "", ""))
+                    rows.append({"ts": f"{dt.datetime.now():%Y-%m-%dT%H:%M:%S}", "host": socket.gethostname(), "device": dev,
+                                 "exp_id": a.exp, "git_commit": commit, "torch": torch.__version__, "graph": name, "nodes": n,
+                                 "nnz": A_hat.nnz, "f_in": f_in, "hidden": hidden, "classes": classes, "backend": backend,
+                                 "cf": cfg[0], "rpb": cfg[1], "vec": cfg[2], "sub": cfg[3], "items": cfg[4], "correct": 1,
+                                 "epoch_ms_med": float(np.median(ep)), "epoch_ms_p10": float(np.percentile(ep, 10)),
+                                 "epoch_ms_p90": float(np.percentile(ep, 90)), "agg_ms_med": float(np.median(ag)),
+                                 "agg_ms_min": float(ag.min()), "first_loss": check[0],
+                                 "lib_version": versions.get(backend, ""), "agg2_ms_med": float(np.median(ag2)),
+                                 "spmm_share": 2 * (float(np.median(ag)) + float(np.median(ag2))) / float(np.median(ep)),
+                                 "status": "ok"})
+                except (torch.cuda.OutOfMemoryError, RuntimeError) as ex:
+                    if not isinstance(ex, torch.cuda.OutOfMemoryError) and "out of memory" not in str(ex).lower():
+                        raise  # only allocation failures (torch's or our extension's CUDA_OK message) are recorded
+                    # large graphs at hidden 256 (e.g. the H[src] gather of pyg_scatter) exceed 16 GB: record, move on
+                    print(f"{name} h={hidden} {backend}: out of memory")
+                    rows.append({"graph": name, "hidden": hidden, "backend": backend, "correct": "", "status": "oom"})
+                    step = None
+                    torch.cuda.empty_cache()
+                    if backend == "torch_sparse":
+                        break  # no reference for this (graph, hidden)
+                    continue
                 print(f"{name:14s} h={hidden:<4d} {backend:16s} epoch {np.median(ep):7.3f} ms  aggregation {np.median(ag):7.4f} ms")
     import pandas as pd
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)

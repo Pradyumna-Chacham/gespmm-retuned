@@ -16,16 +16,16 @@ g9_local() {
 g9_dgl_env() {
   g9_local
   local env=$G9_LOCAL/gespmm-dgl
-  if [ ! -x "$env/bin/python" ] || ! "$env/bin/python" -c 'import dgl' 2>/dev/null; then
+  if [ ! -x "$env/bin/ninja" ] || ! "$env/bin/python" -c 'import dgl, torch_geometric' 2>/dev/null; then
     rm -rf "$G9_LOCAL/gespmm-dgl"
     # data.dgl.ai (DGL's pip wheel index) refuses TLS from ARC and from campus (Nov 21), so DGL comes from the
     # dglteam conda channel (anaconda.org), which carries the same 2.4.0 build for torch 2.4 + cu124 (py312).
     # The dgl conda package depends only on networkx / numpy / psutil / requests / scipy / tqdm (no pytorch), which
-    # conda-forge supplies; torch then comes from pip so it matches DGL's th24 + cu124 build.
+    # conda-forge supplies; torch then comes from pip so it matches DGL's th24 + cu124 build. ninja: our extension's JIT build.
     conda create -y -q -p "$env" -c dglteam/label/th24_cu124 -c conda-forge --override-channels \
-      python=3.12 dgl=2.4.0 'numpy<2' scipy pandas networkx requests tqdm psutil pydantic pyyaml packaging
+      python=3.12 dgl=2.4.0 'numpy<2' scipy pandas networkx requests tqdm psutil pydantic pyyaml packaging ninja
     "$env/bin/pip" install -q torch==2.4.0 --index-url https://download.pytorch.org/whl/cu124
-    "$env/bin/pip" install -q --no-deps torch_geometric
+    "$env/bin/pip" install -q torch_geometric   # with its pure-Python deps (xxhash, aiohttp, ...); torch is already there
   fi
   conda activate "$env"
 }
