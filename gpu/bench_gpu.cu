@@ -894,7 +894,15 @@ struct Bench {
         // no stream argument: libgespmm.a is built with --default-stream per-thread, so this is cudaStreamPerThread
         SpMatCsrDescr_t desc{A.M, A.K, int(A.nnz), d_rowptr, d_colind, d_val};
         const gespmmAlg_t alg = kDgsparseAlgs[v.alg].alg;
-        launch = [=] { gespmmCsrSpMM(desc, d_B, N, d_C, true, alg); };
+        // The NNZBALANCE kernels accumulate into C with atomicAdd, so they need C zeroed first (the library leaves
+        // that to the caller). The memset is part of their call and is timed with it; row-balanced ones write C.
+        const bool zero_c = alg == GESPMM_ALG_SEQREDUCE_NNZBALANCE || alg == GESPMM_ALG_PARREDUCE_NNZBALANCE ||
+                            alg == GESPMM_ALG_ROWCACHING_NNZBALANCE;
+        const size_t c_bytes = sizeof(float) * size_t(A.M) * size_t(N);
+        launch = [=] {
+          if (zero_c) cudaMemsetAsync(d_C, 0, c_bytes, cudaStreamPerThread);
+          gespmmCsrSpMM(desc, d_B, N, d_C, true, alg);
+        };
 #else
         r.status = "unsupported";
         csv->write(r);

@@ -9,14 +9,25 @@ cd "$(dirname "$0")/../.."
 command -v sbatch >/dev/null || { echo "run on the ARC login node"; exit 1; }
 mkdir -p logs
 MAN="$HOME/gespmm-data/manifests/nov2026/all.txt"
+# dgSPARSE's NNZBALANCE algorithms crashed one process (illegal address, roadNet-CA N=32, job 344986), so they run in a
+# second process per matrix, with cusparse and auto again so every comparison stays within one process.
+VA="cusparse,dgsparse_default,dgsparse_seq_row,dgsparse_par_row,dgsparse_rc_row,sputnik,auto"
+VB="cusparse,dgsparse_seq_nnz,dgsparse_par_nnz,dgsparse_rc_nnz,auto"
 # the smoke block, shared by `build` and `smoke` (runs inside a job, after env_arc.sh)
 SMOKE="
+rm -rf results/raw/G11_smoke
 mkdir -p results/raw/G11_smoke
 for m in cora web-Google roadNet-CA; do
   p=\$(grep -m1 \"/\$m\\.csrbin\$\" $MAN)
-  ./build-arc-ext/bench_gpu --matrix \"\$p\" --N 16,32,128,512 --variants cusparse,dgsparse,sputnik,auto --timing warm,graph --exp G11_smoke \
+  ./build-arc-ext/bench_gpu --matrix \"\$p\" --N 16,32,128,512 --variants $VA --timing warm,graph --exp G11_smoke \
     --device-name 5060 --out results/raw/G11_smoke/gpu_\$m.csv
+  ./build-arc-ext/bench_gpu --matrix \"\$p\" --N 16,32,128,512 --variants $VB --timing warm,graph --exp G11_smoke \
+    --device-name 5060 --out results/raw/G11_smoke/gpu_\${m}_nnz.csv || echo \"nnz-balanced process aborted on \$m\"
 done
+# root cause of the roadNet-CA crash (Nov 22, 344986): one launch under memcheck
+p=\$(grep -m1 \"/roadNet-CA\\.csrbin\$\" $MAN)
+compute-sanitizer --tool memcheck --print-limit 5 ./build-arc-ext/bench_gpu --matrix \"\$p\" --N 32 \
+  --variants dgsparse_par_nnz --warmup 0 --trials 1 --exp G11_smoke --device-name 5060 --out results/raw/G11_smoke/sanitizer.csv 2>&1 | tail -40 || true
 python - <<'PY'
 import csv, glob
 cols = ['matrix', 'variant', 'N', 'timing_mode', 'time_ms_med', 'correct', 'status', 'preprocess_ms']
@@ -45,8 +56,11 @@ $SMOKE")
     echo "G11 smoke ${j%%;*}" ;;
   full)
     n=$(wc -l < "$MAN")
-    a=$(EXP=G11 MANIFEST="$MAN" BUILD=build-arc-ext VARIANTS="cusparse,dgsparse,sputnik,auto" NS="32,128,512" \
+    a=$(EXP=G11 MANIFEST="$MAN" BUILD=build-arc-ext VARIANTS="$VA" NS="32,128,512" \
         sbatch --parsable --export=ALL --array="0-$((n - 1))%9" -J gespmm-G11 scripts/slurm/gpu_array.sbatch)
-    echo "G11 ${a%%;*}" ;;
+    b=$(EXP=G11nnz MANIFEST="$MAN" BUILD=build-arc-ext VARIANTS="$VB" NS="32,128,512" \
+        sbatch --parsable --export=ALL --dependency=afterany:"${a%%;*}" --array="0-$((n - 1))%9" -J gespmm-G11n \
+        scripts/slurm/gpu_array.sbatch)
+    echo "G11 ${a%%;*}, G11nnz ${b%%;*}" ;;
   *) sed -n '2,6p' "$0"; exit 2 ;;
 esac
