@@ -11,6 +11,10 @@ mkdir -p logs
 MAN="$HOME/gespmm-data/manifests/nov2026/all.txt"
 # dgSPARSE's NNZBALANCE algorithms crashed one process (illegal address, roadNet-CA N=32, job 344986), so they run in a
 # second process per matrix, with cusparse and auto again so every comparison stays within one process.
+# Root causes (345157): dgSPARSE's gespmm_v2 csrSpmmMrgVector (used for power-of-two N <= 32) computes
+# `int tid = NT * blockIdx.x + threadIdx.x`, which overflows past 2^31 threads; Sputnik's DenseTile scales column
+# indices by N * 4 bytes in int, so it reads garbage once K * N >= 2^29 (status `wrong`, not timed). In G11nnz, N = 32
+# goes last so a crash there costs no other N.
 VA="cusparse,dgsparse_default,dgsparse_seq_row,dgsparse_par_row,dgsparse_rc_row,sputnik,auto"
 VB="cusparse,dgsparse_seq_nnz,dgsparse_par_nnz,dgsparse_rc_nnz,auto"
 # the smoke block, shared by `build` and `smoke` (runs inside a job, after env_arc.sh)
@@ -58,7 +62,7 @@ $SMOKE")
     n=$(wc -l < "$MAN")
     a=$(EXP=G11 MANIFEST="$MAN" BUILD=build-arc-ext VARIANTS="$VA" NS="32,128,512" \
         sbatch --parsable --export=ALL --array="0-$((n - 1))%9" -J gespmm-G11 scripts/slurm/gpu_array.sbatch)
-    b=$(EXP=G11nnz MANIFEST="$MAN" BUILD=build-arc-ext VARIANTS="$VB" NS="32,128,512" \
+    b=$(EXP=G11nnz MANIFEST="$MAN" BUILD=build-arc-ext VARIANTS="$VB" NS="128,512,32" \
         sbatch --parsable --export=ALL --dependency=afterany:"${a%%;*}" --array="0-$((n - 1))%9" -J gespmm-G11n \
         scripts/slurm/gpu_array.sbatch)
     echo "G11 ${a%%;*}, G11nnz ${b%%;*}" ;;
