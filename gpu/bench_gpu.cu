@@ -75,6 +75,11 @@
 //   cusparse_col | cusparse_col_default | cusparse_col_csr_alg{1,2,3}   (G10) the same on column-major B and C, fp32 only:
 //                                          preprocess_ms = the B transpose (+ ALG3 preprocessing), the timed launch is the bare
 //                                          SpMM; C is transposed back to row-major only for validation. `cusparse` is unchanged.
+//   dgsparse | dgsparse_{default,seq_row,par_row,seq_nnz,par_nnz,rc_row,rc_nnz}   (G11) dgSPARSE's row-major GE-SpMM kernels
+//                                          (libgespmm.a, needs a build with GESPMM_DGSPARSE_DIR); fp32 sum only, no preprocessing
+//                                          (preprocess_ms empty); launched on the default stream, so skipped under --sm-counts
+//   sputnik                                (G11) Sputnik's CudaSpmm (needs a build with GESPMM_SPUTNIK_DIR); preprocess_ms = its row
+//                                          swizzle (host sort of the rows by length + upload, once per matrix); fp32 sum only
 //   selector                               the learned selector's choice for this matrix and N
 //                                          (include/selector_generated.hpp); row variant = "selector"
 //   rulebook                               the rulebook's choice (include/rulebook_generated.hpp, D-172): merge path
@@ -115,6 +120,7 @@
 #include "bench_common.hpp"
 #include "csr.hpp"
 #include "cusparse_spmm.cuh"
+#include "external_spmm.cuh"
 #include "features.hpp"
 #include "gespmm.cuh"
 #include "merge_spmm.cuh"
@@ -158,7 +164,7 @@ struct Options {
   bool op_max = false;         // --op max: max aggregation instead of sum (I-16)
 };
 
-enum class Kind { Legacy, Ours, Cusparse, Selector, Rulebook, Auto };
+enum class Kind { Legacy, Ours, Cusparse, Selector, Rulebook, Auto, External };
 
 struct Variant {
   Kind kind;
@@ -169,6 +175,7 @@ struct Variant {
   double pre_ms = kNaN;   // selector / rulebook: host time to compute the features and walk the tree / rules
   bool half = false;      // Cusparse: fp16 data (--precision f16); ours carry it in cfg.half
   bool col = false;       // Cusparse: column-major B and C (G10, fp32 only)
+  int ext = 0;            // External: 0 = dgSPARSE (alg indexes kDgsparseAlgs), 1 = Sputnik
 };
 
 Variant ours(const KernelConfig& c) { return {Kind::Ours, 0, c, 0, c.name()}; }
@@ -234,6 +241,28 @@ std::vector<Variant> parse_variants(const std::string& spec) {
       out.push_back({Kind::Rulebook, 0, {}, 0, "rulebook"});
     } else if (t == "auto") {
       out.push_back({Kind::Auto, 0, {}, 0, "auto"});
+    } else if (t == "sputnik") {
+#if GESPMM_HAVE_SPUTNIK
+      Variant sv{Kind::External, 0, {}, 0, "sputnik"};
+      sv.ext = 1;
+      out.push_back(sv);
+#else
+      throw std::runtime_error("variant 'sputnik' needs a build with GESPMM_SPUTNIK_DIR");
+#endif
+    } else if (t.rfind("dgsparse", 0) == 0) {
+#if GESPMM_HAVE_DGSPARSE
+      bool found = false;
+      for (int k = 0; k < kNumDgsparseAlgs; ++k)
+        if (t == "dgsparse" || t == kDgsparseAlgs[k].name) {
+          Variant dv{Kind::External, 0, {}, k, kDgsparseAlgs[k].name};
+          dv.ext = 0;
+          out.push_back(dv);
+          found = true;
+        }
+      if (!found) throw std::runtime_error("unknown variant '" + t + "'");
+#else
+      throw std::runtime_error("variant '" + t + "' needs a build with GESPMM_DGSPARSE_DIR");
+#endif
     } else if (t == "cusparse") {
       for (int k = 0; k < 4; ++k) out.push_back({Kind::Cusparse, 0, {}, k, kCusparseAlgs[k].name});
     } else if (t == "cusparse_col") {
@@ -631,6 +660,20 @@ struct Bench {
     }
     return p.get();
   }
+#if GESPMM_HAVE_SPUTNIK
+  // Sputnik's row-index buffer (G11): built once per matrix on first use, its time is every sputnik row's preprocess_ms
+  SputnikSpmm sputnik;
+  bool sputnik_ready = false, sputnik_ok = false;
+  double sputnik_ms = kNaN;
+  bool sputnik_setup() {
+    if (!sputnik_ready) {
+      sputnik_ready = true;
+      sputnik_ok = sputnik.setup(A.M, A.rowptr.data(), &sputnik_ms);
+      std::fprintf(stderr, "sputnik row swizzle: %d rows, %.3f ms\n", A.M, sputnik_ms);
+    }
+    return sputnik_ok;
+  }
+#endif
   CsvWriter* csv = nullptr;
   int wrong = 0;
   Telemetry tel;
@@ -760,7 +803,9 @@ struct Bench {
     r.variant = v.label;
     r.kernel = v.label;
     r.timing_mode = "warm";
-    if (v.kind == Kind::Legacy) {
+    if (v.kind == Kind::External) {
+      r.kernel = v.ext == 0 ? "dgsparse" : "sputnik";
+    } else if (v.kind == Kind::Legacy) {
       r.kernel = legacy::kMethodCRC[v.legacy_method] ? "legacy_crc" : "legacy_naive";
       r.cf = legacy::kMethodCF[v.legacy_method];
       r.rpb = legacy::kPaperTileRow;
@@ -834,6 +879,56 @@ struct Bench {
         const dim3 g = grid_of(cfg, rows, N), b = block_of(cfg);
         r.grid_x = int(g.x); r.grid_y = int(g.y); r.block_x = int(b.x); r.block_y = int(b.y);
         fill_resources(r, kernel_ptr(cfg), 0);
+      }
+    } else if (v.kind == Kind::External) {
+      r.kernel = v.ext == 0 ? "dgsparse" : "sputnik";
+      r.variant = v.label;
+      if (o.f16 || o.op_max) {  // main() already drops these; kept as a guard
+        r.status = "unsupported";
+        csv->write(r);
+        std::fprintf(stderr, "N=%-4d %-28s unsupported (fp32 sum only)\n", N, v.label.c_str());
+        return r;
+      }
+      if (v.ext == 0) {
+#if GESPMM_HAVE_DGSPARSE
+        // no stream argument: libgespmm.a is built with --default-stream per-thread, so this is cudaStreamPerThread
+        SpMatCsrDescr_t desc{A.M, A.K, int(A.nnz), d_rowptr, d_colind, d_val};
+        const gespmmAlg_t alg = kDgsparseAlgs[v.alg].alg;
+        launch = [=] { gespmmCsrSpMM(desc, d_B, N, d_C, true, alg); };
+#else
+        r.status = "unsupported";
+        csv->write(r);
+        return r;
+#endif
+      } else {
+#if GESPMM_HAVE_SPUTNIK
+        if (!sputnik_setup()) {
+          r.status = "oom";
+          csv->write(r);
+          std::fprintf(stderr, "N=%-4d %-28s oom (row index buffer)\n", N, v.label.c_str());
+          return r;
+        }
+        r.preprocess_ms = sputnik_ms;
+        const SputnikSpmm* sp = &sputnik;
+        const int M = A.M, K = A.K, nz = int(A.nnz);
+        const int *rp = d_rowptr, *ci = d_colind;
+        const float* val = d_val;
+        launch = [=] { sp->launch(M, K, N, nz, rp, ci, val, d_B, d_C, cur_stream); };
+        // a rejected problem is reported by CudaSpmm's return value: probe once (the gate re-poisons C and launches again)
+        cudaError_t pe = sp->launch(M, K, N, nz, rp, ci, val, d_B, d_C, cur_stream);
+        if (pe == cudaSuccess) pe = cudaGetLastError();
+        if (pe != cudaSuccess) {
+          cudaGetLastError();
+          r.status = "unsupported";
+          csv->write(r);
+          std::fprintf(stderr, "N=%-4d %-28s unsupported (%s)\n", N, v.label.c_str(), cudaGetErrorString(pe));
+          return r;
+        }
+#else
+        r.status = "unsupported";
+        csv->write(r);
+        return r;
+#endif
       }
     } else {
       csp.reset(new CusparseSpmm(handle));
@@ -988,7 +1083,9 @@ struct Bench {
       csv->write(g);
       std::fprintf(stderr, "N=%-4d %-28s %9.4f ms (graph%s)\n", N, v.label.c_str(), g.time_ms_med, ok ? "" : ": capture failed");
     }
-    if (v.kind != Kind::Legacy)  // SM-count scaling: the same launches confined to k SMs
+    if (v.kind == Kind::External && v.ext == 0 && !green.parts().empty())  // dgSPARSE has no stream argument
+      std::fprintf(stderr, "note: %s launches on the default stream, skipped under --sm-counts\n", v.label.c_str());
+    if (v.kind != Kind::Legacy && !(v.kind == Kind::External && v.ext == 0))  // SM-count scaling: the same launches confined to k SMs
       for (const SmPartition& part : green.parts()) {
         ResultRow k = timing_copy(r, ("sm" + std::to_string(part.sms)).c_str());
         cur_stream = part.stream;
@@ -1165,6 +1262,13 @@ int main(int argc, char** argv) {
       std::vector<Variant> mv;
       std::set<std::string> mseen;
       for (Variant v : vs) {
+        if (v.kind == Kind::External) {  // no max aggregation in dgSPARSE / Sputnik (G11)
+          ResultRow xr = b.base_row(v, N);
+          xr.status = "unsupported";
+          csv.write(xr);
+          std::fprintf(stderr, "note: %s has no max aggregation, skipped under --op max\n", v.label.c_str());
+          continue;
+        }
         if (v.kind != Kind::Ours || !v.cfg.crc) continue;
         v.cfg.max = true;
         v.cfg.sub = 32;
@@ -1182,6 +1286,13 @@ int main(int argc, char** argv) {
       std::set<std::string> hseen;
       for (Variant v : vs) {
         if (v.kind == Kind::Legacy) continue;  // the authors' kernels are fp32 only
+        if (v.kind == Kind::External) {  // dgSPARSE / Sputnik are fp32 only (G11)
+          ResultRow xr = b.base_row(v, N);
+          xr.status = "unsupported";
+          csv.write(xr);
+          std::fprintf(stderr, "note: %s is fp32 only, skipped under --precision f16\n", v.label.c_str());
+          continue;
+        }
         if (v.kind == Kind::Ours) {
           if (!v.cfg.crc) continue;
           v.cfg.half = true;

@@ -8,6 +8,6 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 source scripts/env_arc.sh >/dev/null 2>&1
 B="${BUILD_DIR:-build-arc}"
-cmake -S . -B "$B" -DCMAKE_BUILD_TYPE=Release -DGESPMM_CPU_MARCH=znver4 "$@" 2>&1 | grep -E "MKL|GPU targets|Selector|Error" || true
+cmake -S . -B "$B" -DCMAKE_BUILD_TYPE=Release -DGESPMM_CPU_MARCH=znver4 "$@" 2>&1 | grep -E "MKL|GPU targets|Selector|dgSPARSE|Sputnik|Error" || true
 cmake --build "$B" -j "$(nproc)"
 echo "built in $B ($(sed -n 's/.*"\(.*\)".*/\1/p' "$B"/generated/git_version.h 2>/dev/null)): $(ls "$B" | grep -E '^(bench_|test_|gen_|mtx2|features)' | tr '\n' ' ')"
