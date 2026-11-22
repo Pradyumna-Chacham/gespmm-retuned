@@ -14,10 +14,16 @@ SMOKE="
 mkdir -p results/raw/G11_smoke
 for m in cora web-Google roadNet-CA; do
   p=\$(grep -m1 \"/\$m\\.csrbin\$\" $MAN)
-  ./build-arc-ext/bench_gpu --matrix \"\$p\" --N 16,32,128,512 --variants cusparse,dgsparse,sputnik,auto --graph --exp G11_smoke \
+  ./build-arc-ext/bench_gpu --matrix \"\$p\" --N 16,32,128,512 --variants cusparse,dgsparse,sputnik,auto --timing warm,graph --exp G11_smoke \
     --device-name 5060 --out results/raw/G11_smoke/gpu_\$m.csv
 done
-cut -d, -f16,24,25,30,31,61 results/raw/G11_smoke/gpu_*.csv | column -t -s,"
+python - <<'PY'
+import csv, glob
+cols = ['matrix', 'variant', 'N', 'timing_mode', 'time_ms_med', 'correct', 'status', 'preprocess_ms']
+for f in sorted(glob.glob('results/raw/G11_smoke/gpu_*.csv')):
+    for r in csv.DictReader(open(f)):
+        print(' '.join(str(r.get(c, '?'))[:22].ljust(14) for c in cols))
+PY"
 case "${1:-}" in
   build)
     j=$(sbatch --parsable -J gespmm-G11b -p rtx5060ti16g -N 1 --exclusive -t 00:45:00 -o logs/g11build_%j.out --wrap "
