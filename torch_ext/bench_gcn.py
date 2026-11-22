@@ -173,21 +173,54 @@ def main():
             print(f"{b}: skipped ({ex})")
             skipped.add(b)
     want = [b for b in want if b not in skipped]
+    import gc
+    import pandas as pd
+
+    def is_oom(ex):
+        return isinstance(ex, torch.cuda.OutOfMemoryError) or "out of memory" in str(ex).lower()
+
+    def free():
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    def save():  # after every graph, so a later crash or time-out keeps the finished graphs
+        os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+        pd.DataFrame(rows).to_csv(a.out, index=False)
+
     for name in a.graphs.split(","):
+        g = A_torch = ctx = X = y = W1_0 = W2_0 = H2 = H1 = step = None
+        free()  # the previous graph's tensors go before the next one is allocated (peak = one graph, not two)
         sub = WHERE.get(name, "snap" if not name.startswith(("grid_", "size_", "rmat_", "paper_er_")) else "synth")
         A_hat = gcn_normalize(read_csrbin(os.path.join(a.data, sub, f"{name}.csrbin")))
-        g = Graph.from_scipy(A_hat)
-        A_torch = g.torch_csr()
-        ctx = build_ctx(g, A_torch, A_hat, want)
         f_in, classes = DIMS.get(name, (128, 16))
         n = A_hat.shape[0]
+        try:
+            g = Graph.from_scipy(A_hat)
+            A_torch = g.torch_csr()
+            ctx = build_ctx(g, A_torch, A_hat, want)
+        except (torch.cuda.OutOfMemoryError, RuntimeError) as ex:
+            if not is_oom(ex):
+                raise
+            print(f"{name}: out of memory while building the graph; skipped")
+            rows.append({"graph": name, "backend": "setup", "correct": "", "status": "oom"})
+            save()
+            continue
         for hidden in map(int, a.hidden.split(",")):
-            gen = torch.Generator(device="cuda").manual_seed(0)
-            X = torch.randn(n, f_in, device="cuda", generator=gen)
-            y = torch.randint(0, classes, (n,), device="cuda", generator=gen)
-            W1_0 = torch.randn(f_in, hidden, device="cuda", generator=gen) * (1.0 / f_in ** 0.5)
-            W2_0 = torch.randn(hidden, classes, device="cuda", generator=gen) * (1.0 / hidden ** 0.5)
-            H2 = torch.randn(n, classes, device="cuda", generator=gen)  # width-`classes` aggregation input
+            X = y = W1_0 = W2_0 = H2 = H1 = step = None
+            free()
+            try:
+                gen = torch.Generator(device="cuda").manual_seed(0)
+                X = torch.randn(n, f_in, device="cuda", generator=gen)
+                y = torch.randint(0, classes, (n,), device="cuda", generator=gen)
+                W1_0 = torch.randn(f_in, hidden, device="cuda", generator=gen) * (1.0 / f_in ** 0.5)
+                W2_0 = torch.randn(hidden, classes, device="cuda", generator=gen) * (1.0 / hidden ** 0.5)
+                H2 = torch.randn(n, classes, device="cuda", generator=gen)  # width-`classes` aggregation input
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as ex:
+                if not is_oom(ex):
+                    raise
+                print(f"{name} h={hidden}: out of memory while allocating the inputs; skipped")
+                rows.append({"graph": name, "hidden": hidden, "backend": "setup", "correct": "", "status": "oom"})
+                continue
             ref = None
             for backend in ["torch_sparse"] + want:
                 try:
@@ -223,20 +256,21 @@ def main():
                                  "spmm_share": 2 * (float(np.median(ag)) + float(np.median(ag2))) / float(np.median(ep)),
                                  "status": "ok"})
                 except (torch.cuda.OutOfMemoryError, RuntimeError) as ex:
-                    if not isinstance(ex, torch.cuda.OutOfMemoryError) and "out of memory" not in str(ex).lower():
+                    if not is_oom(ex):
                         raise  # only allocation failures (torch's or our extension's CUDA_OK message) are recorded
                     # large graphs at hidden 256 (e.g. the H[src] gather of pyg_scatter) exceed 16 GB: record, move on
                     print(f"{name} h={hidden} {backend}: out of memory")
                     rows.append({"graph": name, "hidden": hidden, "backend": backend, "correct": "", "status": "oom"})
-                    step = None
-                    torch.cuda.empty_cache()
+                    step = H1 = None
+                    free()
                     if backend == "torch_sparse":
                         break  # no reference for this (graph, hidden)
                     continue
                 print(f"{name:14s} h={hidden:<4d} {backend:16s} epoch {np.median(ep):7.3f} ms  aggregation {np.median(ag):7.4f} ms")
-    import pandas as pd
-    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    pd.DataFrame(rows).to_csv(a.out, index=False)
+                step = H1 = None  # the previous backend's autograd state and buffers go before the next one runs
+                free()
+        save()
+    save()
     print(f"wrote {len(rows)} rows to {a.out}")
 
 
