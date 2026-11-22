@@ -80,7 +80,7 @@ struct SputnikSpmm {
   bool setup(int m, const int* rowptr, double* pre_ms) {
     release();
     const auto t0 = std::chrono::steady_clock::now();
-    std::vector<int> idx(size_t(m));
+    std::vector<int> idx(static_cast<size_t>(m));
     std::iota(idx.begin(), idx.end(), 0);
     std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return rowptr[a + 1] - rowptr[a] > rowptr[b + 1] - rowptr[b]; });
     bool ok = cudaMalloc(&d_row_indices, std::max<size_t>(1, idx.size()) * sizeof(int)) == cudaSuccess;
