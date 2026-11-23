@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Correctness of the PyTorch op against torch's own sparse matmul (cuSPARSE):
 forward and backward, selector / paper / explicit configs, awkward N, empty rows, a real graph;
-max aggregation against gather + scatter_reduce(amax), forward and backward.
+max aggregation against gather + scatter_reduce(amax), forward and backward;
+float16 / bfloat16 features (row split and merge) against fp32 torch.sparse.mm on the rounded inputs, with
+relative tolerance 3 * unit roundoff of sum |a b|.
 Run on a GPU node:  python torch_ext/test_op.py [--data ~/gespmm-data]"""
 from __future__ import annotations
 
@@ -77,6 +79,58 @@ def check(name, A: sp.csr_matrix, Ns, configs):
             print(f"  ok   N={N} merge + max raises ValueError")
 
 
+LOWP = ((torch.float16, 2.0 ** -11), (torch.bfloat16, 2.0 ** -8))
+
+
+def _csr(c, absolute=False):
+    return torch.sparse_csr_tensor(c.rowptr, c.colind, c.val.abs() if absolute else c.val, (c.M, c.K), check_invariants=False)
+
+
+def within(got, want, bound, what):
+    """|got - want| <= 3 u * sum|a b| (bound already holds 3 u * sum|a b|), elementwise."""
+    global failures
+    err = (got.float() - want).abs()
+    ok = bool((err <= bound + 1e-30).all())
+    rel = (err / bound.clamp_min(1e-30)).max().item() if err.numel() else 0.0
+    print(f"  {'ok  ' if ok else 'FAIL'} {what}: max err / bound {rel:.2f}")
+    failures += not ok
+
+
+def check_lowp(name, A: sp.csr_matrix, Ns, configs):
+    g = Graph.from_scipy(A)
+    ref, refT, absA, absAT = _csr(g.A), _csr(g.AT), _csr(g.A, True), _csr(g.AT, True)
+    print(f"{name} (float16 / bfloat16): {A.shape[0]}x{A.shape[1]}, nnz {A.nnz}")
+    for dtype, u in LOWP:
+        for N in Ns:
+            X = torch.randn(A.shape[1], N, device="cuda").to(dtype).requires_grad_()
+            Xf = X.detach().float()
+            want = torch.sparse.mm(ref, Xf)
+            bound = 3 * u * torch.sparse.mm(absA, Xf.abs())
+            dY = torch.randn(A.shape[0], N, device="cuda").to(dtype)
+            want_g = torch.sparse.mm(refT, dY.float())
+            bound_g = 3 * u * torch.sparse.mm(absAT, dY.float().abs())
+            for cfg in configs:
+                got = spmm(g, X, cfg)
+                (gx,) = torch.autograd.grad(got, X, dY)
+                tag = f"{dtype} N={N} {cfg}"
+                if got.dtype != dtype or gx.dtype != dtype:
+                    print(f"  FAIL {tag}: output dtype {got.dtype}, grad dtype {gx.dtype}")
+                    globals()["failures"] += 1
+                    continue
+                within(got, want, bound, f"{tag} forward")
+                within(gx, want_g, bound_g, f"{tag} backward (A^T)")
+                if isinstance(cfg, str) and cfg in ("merge", "rulebook", "auto") or (isinstance(cfg, tuple) and len(cfg) == 5):
+                    same = torch.equal(got, spmm(g, X, cfg))
+                    print(f"  {'ok  ' if same else 'FAIL'} {tag} deterministic")
+                    globals()["failures"] += not same
+            try:
+                spmm(g, X, "paper", reduce="max")
+                print(f"  FAIL {dtype} N={N} max did not raise")
+                globals()["failures"] += 1
+            except ValueError:
+                print(f"  ok   {dtype} N={N} max raises ValueError")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default=os.path.expanduser("~/gespmm-data"))
@@ -89,9 +143,13 @@ def main():
     A = sp.random(300, 500, density=0.02, format="csr", random_state=1, dtype=np.float32)
     A = sp.vstack([A, sp.csr_matrix((5, 500), dtype=np.float32), sp.csr_matrix(rng.random((1, 500)).astype(np.float32))]).tocsr()
     check("random rectangular", A, [1, 7, 16, 33, 64, 100, 256], configs)
+    lowp_configs = ["selector", "rulebook", "auto", "paper", "merge", (1, 1, 4), (8, 2, 2), (2, 4, 1, 8), (1, 2, 2, 16),
+                    (1, 2, 1, 32, 32), (2, 4, 2, 32, 128), (2, 2, 1, 8, 32)]
+    check_lowp("random rectangular", A, [1, 7, 16, 33, 64, 100, 256], lowp_configs)
     cora = os.path.join(a.data, "gnn", "cora.csrbin")
     if os.path.exists(cora):
         check("Cora (GCN-normalised)", gcn_normalize(read_csrbin(cora)), [7, 16, 64, 256], configs)
+        check_lowp("Cora (GCN-normalised)", gcn_normalize(read_csrbin(cora)), [7, 16, 64, 256], lowp_configs)
     print("all passed" if failures == 0 else f"{failures} FAILED")
     return 1 if failures else 0
 

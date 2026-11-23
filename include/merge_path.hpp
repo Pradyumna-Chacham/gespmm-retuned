@@ -105,15 +105,16 @@ GESPMM_HD int head_first(int s, Coord c0, Coord c1, const int* rowptr, int S, in
 }  // namespace merge
 
 // Device bytes per segment of a MergePlan: carry (4 * max_n), counters (4 * ceil(max_n / 8)), meta int4, coord int2.
-inline size_t merge_bytes_per_segment(int max_n) {
-  return size_t(4) * size_t(max_n) + size_t(4) * size_t((max_n + 7) / 8) + 16 + 8;
+// lowp (O5, fp16 / bf16 features): a second fp32 buffer of the same size (hcarry), so the carry term doubles.
+inline size_t merge_bytes_per_segment(int max_n, bool lowp = false) {
+  return size_t(lowp ? 8 : 4) * size_t(max_n) + size_t(4) * size_t((max_n + 7) / 8) + 16 + 8;
 }
 
 // Smallest items per segment >= `items` whose plan (S = ceil(L / items) segments) fits `budget_bytes`;
 // `items` itself when it already fits or L == 0. CPU only.
-inline int merge_items_for_budget(long long L, int items, int max_n, size_t budget_bytes) {
+inline int merge_items_for_budget(long long L, int items, int max_n, size_t budget_bytes, bool lowp = false) {
   if (L == 0) return items;
-  const size_t seg = merge_bytes_per_segment(max_n);
+  const size_t seg = merge_bytes_per_segment(max_n, lowp);
   const long long s_max = budget_bytes / seg > 0 ? (long long)(budget_bytes / seg) : 1;
   if ((L + items - 1) / items <= s_max) return items;
   return int((L + s_max - 1) / s_max);

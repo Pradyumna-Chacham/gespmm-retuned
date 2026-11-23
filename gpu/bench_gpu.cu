@@ -45,9 +45,12 @@
 //   --trace DIR            no timing: each crc variant is launched once instrumented (per-warp
 //                          %globaltimer start/end and SM id for column block 0), rows unsorted and
 //                          swizzled, into DIR/<matrix>__<variant>_sw{0,1}_N<N>.trace (ana/trace.py)
-//   --precision f16        every variant in half precision: B and C fp16 (accumulation fp32); ours are
-//                          labelled _f16, cuSPARSE runs its fp16 SpMM as cusparse_f16_*; the authors'
-//                          kernels (fp32 only) are dropped. Validated against the fp16-rounded B.
+//   --precision f16|bf16   every variant in half precision: B and C fp16 (or bf16; accumulation fp32); ours are
+//                          labelled _f16 / _bf16, cuSPARSE runs its 2-byte SpMM as cusparse_f16_* / cusparse_bf16_*;
+//                          the authors' kernels (fp32 only) are dropped. Validated against the rounded B.
+//                          Merge path runs in this mode too (O5): MODE 0 fused kernels, B and C in 2 bytes; the owner's
+//                          part of a carried row goes to an fp32 hcarry buffer (MergePlan built lowp) so C is rounded
+//                          once. Atomic / fix-up / pipe merge variants, split, bins, tile 64 and max stay fp32 only.
 //   --op max               max aggregation (C[i,j] = max_k a_ik B[k,j], 0 for empty rows) with our kernels
 //                          only (cuSPARSE and the authors' kernels have no max); labels get _max
 //   --sm-counts LIST       also time every variant (not the authors' kernels, which launch on stream 0)
@@ -76,7 +79,7 @@
 //                                          merge: fused only, no swizzle. Bit-identical to the _pp0 (unlabelled) kernel
 //   auto_pp1 | auto_pp2 | auto_pp3         (O2) auto's choice with the pipe knob P; skipped (one stderr line, no row) at an
 //                                          N where the choice has no pipe kernel (e.g. sub-warp at N <= 32); not with
-//                                          --op max / --precision f16. --autotune does not add pipe configs
+//                                          --op max / --precision f16|bf16. --autotune does not add pipe configs
 //   cusparse | cusparse_default | cusparse_csr_alg{1,2,3}
 //   cusparse_col | cusparse_col_default | cusparse_col_csr_alg{1,2,3}   (G10) the same on column-major B and C, fp32 only:
 //                                          preprocess_ms = the B transpose (+ ALG3 preprocessing), the timed launch is the bare
@@ -90,10 +93,12 @@
 //                                          (include/selector_generated.hpp); row variant = "selector"
 //   rulebook                               the rulebook's choice (include/rulebook_generated.hpp, D-172): merge path
 //                                          (`_mp32`) when R1 fires, else its row split; row variant = "rulebook"
-//                                          (--max / --f16: row split only, "rulebook_max" / "rulebook_f16")
+//                                          (--max: row split only, "rulebook_max"; --precision f16|bf16: merge kept,
+//                                          "rulebook_f16" / "rulebook_bf16")
 //   auto                                   the deployed default (S-auto): the rulebook's merge path (`_mp32`) when R1 fires
 //                                          (fp32 sum), else the kNN selector's choice; row variant = "auto"
-//                                          (--max / --f16: the selector's choice, "auto_max" / "auto_f16")
+//                                          (--max: the selector's choice, "auto_max"; --precision f16|bf16: merge kept,
+//                                          "auto_f16" / "auto_bf16")
 //
 // Protocol per (variant, N): C poisoned with NaN, 1 launch (t_first_ms), validation against the
 // double-precision reference (a failing variant gets correct=0, status=wrong and is not timed),
@@ -166,6 +171,8 @@ struct Options {
   double energy_ms = 0;
   std::string trace;  // --trace DIR: per-warp timelines instead of timing
   bool f16 = false;   // --precision f16: B, C (and cuSPARSE's A values) in half precision (I-18)
+  bool bf16 = false;  // --precision bf16: the same in bfloat16 (O5); exclusive with f16
+  bool lowp() const { return f16 || bf16; }
   std::vector<int> sm_counts;  // --sm-counts: also time on green-context SM partitions (I-12)
   bool op_max = false;         // --op max: max aggregation instead of sum (I-16)
 };
@@ -182,6 +189,7 @@ struct Variant {
   bool half = false;      // Cusparse: fp16 data (--precision f16); ours carry it in cfg.half
   bool col = false;       // Cusparse: column-major B and C (G10, fp32 only)
   int ext = 0;            // External: 0 = dgSPARSE (alg indexes kDgsparseAlgs), 1 = Sputnik
+  bool bf16 = false;      // Cusparse: bf16 data (--precision bf16); ours carry it in cfg.bf16
 };
 
 Variant ours(const KernelConfig& c) { return {Kind::Ours, 0, c, 0, c.name()}; }
@@ -385,8 +393,9 @@ Options parse_args(int argc, char** argv) {
       for (const auto& t : split(val())) o.sm_counts.push_back(std::atoi(t.c_str()));
     else if (k == "--precision") {
       const std::string pr = val();
-      if (pr != "f32" && pr != "f16") throw std::runtime_error("--precision must be f32 or f16");
+      if (pr != "f32" && pr != "f16" && pr != "bf16") throw std::runtime_error("--precision must be f32, f16 or bf16");
       o.f16 = pr == "f16";
+      o.bf16 = pr == "bf16";
     }
     else if (k == "--energy-ms") o.energy_ms = std::stod(val());
     else if (k == "--timing") {
@@ -412,7 +421,7 @@ Options parse_args(int argc, char** argv) {
   if (o.bin_top < 0) o.bin_top = 0;  // D-169: opt-in, not part of --autotune
   if (o.tile64_top < 0) o.tile64_top = o.autotune ? 3 : 0;
   if (o.merge_top < 0) o.merge_top = o.autotune ? 3 : 0;
-  if (o.f16 && o.op_max) throw std::runtime_error("--precision f16 and --op max can't be combined (no fp16 max kernels)");
+  if (o.lowp() && o.op_max) throw std::runtime_error("--precision f16 / bf16 and --op max can't be combined (no 2-byte max kernels)");
   return o;
 }
 
@@ -458,6 +467,8 @@ constexpr int kColdReps = 20;
 // fp16 runs: C is rounded to half (2^-11 of |c| <= sum|a*b|) and cuSPARSE also rounds A's values (another
 // 2^-11 of sum|a*b|), so the tolerance grows by 1.5e-3 * sum|a*b| (> 2^-10).
 constexpr double kHalfRelTol = 1.5e-3;
+// bf16 runs: the same argument with the unit roundoff 2^-9 (3 * 2^-9 = 5.9e-3, 6e-3 with the same small margin).
+constexpr double kBf16RelTol = 6e-3;
 
 // Evicts L2 by reading a buffer twice its size. Read-only, so it leaves clean lines behind and the
 // timed kernel pays no write-back of flush data; the conditional store keeps the loads alive.
@@ -605,23 +616,29 @@ void write_meta(const Options& o, const cudaDeviceProp& p, const std::string& ma
                uuid, p.major, p.minor, p.multiProcessorCount, p.l2CacheSize / 1048576.0,
                p.totalGlobalMem / 1073741824.0, clock_khz / 1000, mem_khz / 1000, bus, driver, runtime, csp, o.warmup,
                o.trials, o.target_ms, o.variants.c_str(), int(o.autotune), kSelectorModel, kSelectorTrainedOn,
-               o.cold ? ",cold" : "", o.graph ? ",graph" : "", kColdReps, o.energy_ms, int(nvml), o.f16 ? "f16" : "f32", o.op_max ? "max" : "sum");
+               o.cold ? ",cold" : "", o.graph ? ",graph" : "", kColdReps, o.energy_ms, int(nvml), o.f16 ? "f16" : o.bf16 ? "bf16" : "f32", o.op_max ? "max" : "sum");
   std::fclose(f);
 }
 
 // Copy the rows the validator will look at back to the host (all of them, or the sample).
 // The host buffer is left uninitialised elsewhere so large sampled problems don't touch M*N floats.
-// fp16 output -> float host rows (the validator works in float).
-void fetch_checked_rows_h(const __half* dC, float* hC, int M, int N, const CheckRows& cr) {
+// 2-byte output (fp16, or bf16 when `bf`: dC then holds __nv_bfloat16) -> float host rows (the validator works in float).
+void fetch_checked_rows_h(const __half* dC, float* hC, int M, int N, const CheckRows& cr, bool bf = false) {
   std::vector<__half> row(static_cast<size_t>(N) * (cr.full ? size_t(M) : 1));
+  auto to_f = [bf](__half h) {
+    if (!bf) return __half2float(h);
+    __nv_bfloat16 b;
+    std::memcpy(&b, &h, sizeof b);
+    return __bfloat162float(b);
+  };
   if (cr.full) {
     CUDA_OK(cudaMemcpy(row.data(), dC, row.size() * sizeof(__half), cudaMemcpyDeviceToHost));
-    for (size_t k = 0; k < row.size(); ++k) hC[k] = __half2float(row[k]);
+    for (size_t k = 0; k < row.size(); ++k) hC[k] = to_f(row[k]);
     return;
   }
   for (int i : cr.rows) {
     CUDA_OK(cudaMemcpy(row.data(), dC + size_t(i) * N, size_t(N) * sizeof(__half), cudaMemcpyDeviceToHost));
-    for (int j = 0; j < N; ++j) hC[size_t(i) * N + j] = __half2float(row[size_t(j)]);
+    for (int j = 0; j < N; ++j) hC[size_t(i) * N + j] = to_f(row[size_t(j)]);
   }
 }
 
@@ -644,8 +661,8 @@ struct Bench {
   cusparseHandle_t handle = nullptr;
   int *d_rowptr = nullptr, *d_colind = nullptr;
   float* d_val = nullptr;
-  __half* d_valh = nullptr;                   // fp16 copy of A's values, for cuSPARSE's fp16 SpMM
-  __half *d_Bh = nullptr, *d_Ch = nullptr;    // per N, --precision f16
+  __half* d_valh = nullptr;                   // 2-byte copy of A's values, for cuSPARSE's fp16 / bf16 SpMM (bf16: same bytes, reinterpreted)
+  __half *d_Bh = nullptr, *d_Ch = nullptr;    // per N, --precision f16 / bf16 (bf16: __nv_bfloat16 data behind the same pointers)
   RowPerm perm;
   float perm_ms = 0;
   SplitPlan splan;  // long-row split (I-20), built once per matrix
@@ -661,7 +678,7 @@ struct Bench {
     auto& p = mplans[items];
     if (!p) {
       p.reset(new MergePlan);
-      merge_ms[items] = p->build(A.M, int(A.nnz), d_rowptr, items, max_n, 0, size_t(o.merge_carry_mb) << 20);
+      merge_ms[items] = p->build(A.M, int(A.nnz), d_rowptr, items, max_n, 0, size_t(o.merge_carry_mb) << 20, o.lowp());
       if (p->items() != items)
         std::fprintf(stderr, "merge plan: %d -> %d items per segment, %d segments, %.3f ms\n", items, p->items(),
                      p->segments(), merge_ms[items]);
@@ -860,9 +877,37 @@ struct Bench {
       const int* p = cfg.swizzle ? perm.perm() : nullptr;
       if (cfg.swizzle) r.preprocess_ms = perm_ms;
       if (v.label.rfind("selector", 0) == 0 || v.label.rfind("rulebook", 0) == 0 || v.label.rfind("auto", 0) == 0) r.preprocess_ms = v.pre_ms;  // the selector's own cost (I-14)
-      if (cfg.half) {
+      if (cfg.half || cfg.bf16) {  // 2-byte B and C; merge (O5) or row split; fp32 sums, one rounding of C
+        MergePlan* mp = nullptr;
+        if (cfg.merge) {
+          mp = merge_plan(cfg.merge);
+          r.preprocess_ms = merge_ms[cfg.merge] + (v.label.rfind("rulebook", 0) == 0 || v.label.rfind("auto", 0) == 0 ? v.pre_ms : 0.0);
+          r.chunk = mp->items();
+        }
+        const int M = A.M;
+        const int *rp = d_rowptr, *ci = d_colind;
+        const float* vl = d_val;
         __half *hB = d_Bh, *hC2 = d_Ch;
-        launch = [=] { launch_gespmm_h(cfg, A.M, N, d_rowptr, d_colind, d_val, hB, hC2, p, cur_stream); };
+        std::function<cudaError_t()> lp;
+        if (cfg.bf16) {
+          const __nv_bfloat16* bB = reinterpret_cast<const __nv_bfloat16*>(hB);
+          __nv_bfloat16* bC = reinterpret_cast<__nv_bfloat16*>(hC2);
+          if (mp) lp = [=] { return mp->launch_lp<__nv_bfloat16>(cfg, N, rp, ci, vl, bB, bC, cur_stream); };
+          else lp = [=] { return launch_gespmm_lp<__nv_bfloat16>(cfg, M, N, rp, ci, vl, bB, bC, p, cur_stream); };
+        } else {
+          if (mp) lp = [=] { return mp->launch_lp<__half>(cfg, N, rp, ci, vl, hB, hC2, cur_stream); };
+          else lp = [=] { return launch_gespmm_lp<__half>(cfg, M, N, rp, ci, vl, hB, hC2, p, cur_stream); };
+        }
+        launch = [lp] { lp(); };
+        cudaError_t pe = lp();  // probe: a refused launch is "unsupported", not an abort (the gate launches again)
+        if (pe == cudaSuccess) pe = cudaGetLastError();
+        if (pe != cudaSuccess) {
+          cudaGetLastError();
+          r.status = "unsupported";
+          csv->write(r);
+          std::fprintf(stderr, "N=%-4d %-28s unsupported (%s)\n", N, v.label.c_str(), cudaGetErrorString(pe));
+          return r;
+        }
       } else if (cfg.merge) {  // partition (once per size, preprocessing), SpMM, carry fix-up
         MergePlan* mp = merge_plan(cfg.merge);
         r.preprocess_ms = merge_ms[cfg.merge] + (v.label.rfind("rulebook", 0) == 0 || v.label.rfind("auto", 0) == 0 ? v.pre_ms : 0.0);  // + the rulebook's / auto's own cost
@@ -894,7 +939,7 @@ struct Bench {
     } else if (v.kind == Kind::External) {
       r.kernel = v.ext == 0 ? "dgsparse" : "sputnik";
       r.variant = v.label;
-      if (o.f16 || o.op_max) {  // main() already drops these; kept as a guard
+      if (o.lowp() || o.op_max) {  // main() already drops these; kept as a guard
         r.status = "unsupported";
         csv->write(r);
         std::fprintf(stderr, "N=%-4d %-28s unsupported (fp32 sum only)\n", N, v.label.c_str());
@@ -953,8 +998,8 @@ struct Bench {
       csp.reset(new CusparseSpmm(handle));
       float pre_ms = 0;
       cusparseStatus_t s =
-          v.half ? csp->setup(kCusparseAlgs[v.alg].alg, A.M, A.K, N, int(A.nnz), d_rowptr, d_colind, d_valh, d_Bh, d_Ch,
-                              &pre_ms, CUDA_R_16F)
+          v.half || v.bf16 ? csp->setup(kCusparseAlgs[v.alg].alg, A.M, A.K, N, int(A.nnz), d_rowptr, d_colind, d_valh, d_Bh, d_Ch,
+                              &pre_ms, v.bf16 ? CUDA_R_16BF : CUDA_R_16F)
                  : csp->setup(kCusparseAlgs[v.alg].alg, A.M, A.K, N, int(A.nnz), d_rowptr, d_colind, d_val, d_B, d_C,
                               &pre_ms, CUDA_R_32F, v.col);
       if (s != CUSPARSE_STATUS_SUCCESS) {
@@ -962,6 +1007,17 @@ struct Bench {
         csv->write(r);
         std::fprintf(stderr, "N=%-4d %-28s %s (%s)\n", N, v.label.c_str(), r.status.c_str(), cusparseGetErrorString(s));
         return r;
+      }
+      if (v.bf16) {  // an algorithm that only refuses at run time is "unsupported" too
+        s = csp->run();
+        if (s == CUSPARSE_STATUS_SUCCESS) s = cudaDeviceSynchronize() == cudaSuccess ? CUSPARSE_STATUS_SUCCESS : CUSPARSE_STATUS_EXECUTION_FAILED;
+        if (s != CUSPARSE_STATUS_SUCCESS) {
+          cudaGetLastError();
+          r.status = "unsupported";
+          csv->write(r);
+          std::fprintf(stderr, "N=%-4d %-28s unsupported (%s)\n", N, v.label.c_str(), cusparseGetErrorString(s));
+          return r;
+        }
       }
       r.preprocess_ms = pre_ms;
       CusparseSpmm* raw = csp.get();
@@ -972,7 +1028,8 @@ struct Bench {
     }
 
     // Correctness gate: poison C, one launch (timed as t_first), compare with the reference.
-    const bool hv = (v.kind == Kind::Ours && v.cfg.half) || (v.kind == Kind::Cusparse && v.half);
+    const bool bfv = (v.kind == Kind::Ours && v.cfg.bf16) || (v.kind == Kind::Cusparse && v.bf16);
+    const bool hv = bfv || (v.kind == Kind::Ours && v.cfg.half) || (v.kind == Kind::Cusparse && v.half);
     if (hv) CUDA_OK(cudaMemset(d_Ch, 0xFF, size_t(A.M) * N * sizeof(__half)));  // 0xFFFF = NaN
     else CUDA_OK(cudaMemset(d_C, 0xFF, size_t(A.M) * N * sizeof(float)));       // 0xFFFFFFFF = NaN
     cudaEvent_t e0, e1;
@@ -1001,9 +1058,9 @@ struct Bench {
       csp->to_row_major(cur_stream);
       CUDA_OK(cudaStreamSynchronize(cur_stream));
     }
-    if (hv) fetch_checked_rows_h(d_Ch, hC, A.M, N, cr);
+    if (hv) fetch_checked_rows_h(d_Ch, hC, A.M, N, cr, bfv);
     else fetch_checked_rows(d_C, hC, A.M, N, cr);
-    const double rel = hv ? kHalfRelTol : 0.0;  // fp16 output (and cuSPARSE's fp16 A) rounding
+    const double rel = bfv ? kBf16RelTol : hv ? kHalfRelTol : 0.0;  // 2-byte output (and cuSPARSE's 2-byte A) rounding
     const bool mx = v.kind == Kind::Ours && v.cfg.max;
     const Validation val = mx ? validate_spmm_max(A, B.data(), hC, N, cr)
                            : cache && cache->ok() ? cache->validate(hC, rel)
@@ -1222,9 +1279,14 @@ int main(int argc, char** argv) {
   std::fprintf(stderr, "bin plan: B1 %d, B2 %d, B3 %d rows, %d long rows (> %d nnz) in %d chunks, %.2f ms\n",
                b.bplan.n_bin(1), b.bplan.n_bin(2), b.bplan.n_bin(3), b.bplan.n_long(), kSplitChunk, b.bplan.n_chunks(),
                b.bin_ms);
-  if (o.f16) {  // fp16 copy of A's values for cuSPARSE (ours keeps A in fp32)
+  if (o.lowp()) {  // 2-byte copy of A's values for cuSPARSE (ours keeps A in fp32)
     std::vector<__half> vh(std::max<size_t>(1, size_t(A.nnz)));
-    for (size_t k = 0; k < size_t(A.nnz); ++k) vh[k] = __float2half_rn(A.val[k]);
+    for (size_t k = 0; k < size_t(A.nnz); ++k) {
+      if (o.bf16) {
+        const __nv_bfloat16 bv = __float2bfloat16_rn(A.val[k]);
+        std::memcpy(&vh[k], &bv, sizeof bv);
+      } else vh[k] = __float2half_rn(A.val[k]);
+    }
     CUDA_OK(cudaMalloc(&b.d_valh, vh.size() * sizeof(__half)));
     CUDA_OK(cudaMemcpy(b.d_valh, vh.data(), vh.size() * sizeof(__half), cudaMemcpyHostToDevice));
   }
@@ -1242,8 +1304,8 @@ int main(int argc, char** argv) {
         const auto tr0 = std::chrono::steady_clock::now();
         const rules::RuleChoice rc = rules::select_rule(b.feat, N);
         const double rule_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
-        // merge path has no max / fp16 kernels: those runs use the row part
-        const bool merge = rc.decomp == 2 && !o.op_max && !o.f16;
+        // merge path has no max kernels: --op max runs use the row part (2-byte runs keep the merge path, O5)
+        const bool merge = rc.decomp == 2 && !o.op_max;
         const rules::SelectedRule& rr = merge ? rc.merge : rc.row;
         KernelConfig rcfg{true, rr.cf, rr.rpb, rr.vec, true, false};
         rcfg.sub = rr.sub;
@@ -1256,7 +1318,7 @@ int main(int argc, char** argv) {
         const rules::RuleChoice rc = rules::select_rule(b.feat, N);
         const SelectedConfig sc = select_config(b.feat, N);
         const double auto_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count();
-        const bool merge = rc.decomp == 2 && !o.op_max && !o.f16;
+        const bool merge = rc.decomp == 2 && !o.op_max;
         KernelConfig acfg{true, merge ? rc.merge.cf : sc.cf, merge ? rc.merge.rpb : sc.rpb, merge ? rc.merge.vec : sc.vec, true, false};
         acfg.sub = merge ? rc.merge.sub : sc.sub;
         if (merge) acfg.merge = rc.items;  // the plan is built on demand (merge_plan)
@@ -1305,7 +1367,8 @@ int main(int argc, char** argv) {
       vs.swap(mv);
       seen.swap(mseen);
     }
-    if (o.f16) {  // the same list in half precision (instantiated set: crc, full warps, CF <= 4, LDG on)
+    if (o.lowp()) {  // the same list in half precision (crc: full warps, CF <= 4, LDG on; merge: MODE 0, pipe 0, as picked)
+      const char* prec = o.bf16 ? "bf16" : "f16";
       std::vector<Variant> hv;
       std::set<std::string> hseen;
       for (Variant v : vs) {
@@ -1314,24 +1377,35 @@ int main(int argc, char** argv) {
           ResultRow xr = b.base_row(v, N);
           xr.status = "unsupported";
           csv.write(xr);
-          std::fprintf(stderr, "note: %s is fp32 only, skipped under --precision f16\n", v.label.c_str());
+          std::fprintf(stderr, "note: %s is fp32 only, skipped under --precision %s\n", v.label.c_str(), prec);
           continue;
         }
         if (v.kind == Kind::Ours) {
-          if (!v.cfg.crc || v.cfg.pipe != 0) continue;  // no pipe kernels in fp16
-          v.cfg.half = true;
-          v.cfg.sub = 32;
-          v.cfg.split = false;
-          v.cfg.ldg = true;
-          v.cfg.cf = std::min(v.cfg.cf, 4);
-          v.label = v.label == "selector" ? "selector_f16" : v.label == "rulebook" ? "rulebook_f16" : v.label == "auto" ? "auto_f16" : v.cfg.name();
+          if (!v.cfg.crc || v.cfg.pipe != 0) continue;  // no pipe kernels in 2-byte precision
+          if (v.cfg.merge) {  // only the fused MODE 0 kernels exist
+            if (v.cfg.matomic || v.cfg.mfix) {
+              std::fprintf(stderr, "note: %s is fp32 only, skipped under --precision %s\n", v.label.c_str(), prec);
+              continue;
+            }
+            v.cfg.ldg = true;
+          } else {
+            v.cfg.sub = 32;
+            v.cfg.split = false;
+            v.cfg.ldg = true;
+            v.cfg.cf = std::min(v.cfg.cf, 4);
+          }
+          v.cfg.half = o.f16;
+          v.cfg.bf16 = o.bf16;
+          const std::string sel = std::string("_") + prec;
+          v.label = v.label == "selector" ? "selector" + sel : v.label == "rulebook" ? "rulebook" + sel : v.label == "auto" ? "auto" + sel : v.cfg.name();
         } else if (v.kind == Kind::Cusparse) {
           if (v.col) {
-            std::fprintf(stderr, "note: %s is fp32 only, skipped under --precision f16\n", v.label.c_str());
+            std::fprintf(stderr, "note: %s is fp32 only, skipped under --precision %s\n", v.label.c_str(), prec);
             continue;
           }
-          v.half = true;
-          v.label = "cusparse_f16" + v.label.substr(std::string("cusparse").size());
+          v.half = o.f16;
+          v.bf16 = o.bf16;
+          v.label = std::string("cusparse_") + prec + v.label.substr(std::string("cusparse").size());
         }
         if (hseen.insert(v.label).second) hv.push_back(v);
       }
@@ -1353,11 +1427,17 @@ int main(int argc, char** argv) {
       continue;
     }
     std::vector<float> B = make_dense(size_t(A.K), size_t(N));
-    if (o.f16) {  // every variant sees the fp16-rounded B, and so does the reference
+    if (o.lowp()) {  // every variant sees the rounded B (fp16 or bf16), and so does the reference
       std::vector<__half> Bh(B.size());
       for (size_t k = 0; k < B.size(); ++k) {
-        Bh[k] = __float2half_rn(B[k]);
-        B[k] = __half2float(Bh[k]);
+        if (o.bf16) {
+          const __nv_bfloat16 bv = __float2bfloat16_rn(B[k]);
+          std::memcpy(&Bh[k], &bv, sizeof bv);
+          B[k] = __bfloat162float(bv);
+        } else {
+          Bh[k] = __float2half_rn(B[k]);
+          B[k] = __half2float(Bh[k]);
+        }
       }
       CUDA_OK(cudaMalloc(&b.d_Bh, Bh.size() * sizeof(__half)));
       CUDA_OK(cudaMalloc(&b.d_Ch, size_t(A.M) * N * sizeof(__half)));
@@ -1384,13 +1464,13 @@ int main(int argc, char** argv) {
       if (seen.insert(c.name()).second) b.run(ours(c), N, d_B, d_C, B, cr, hC.get());
     }
     // Follow-up 1b: the fastest configs with long rows split across warps (only if there are any).
-    for (int k = 0; !o.f16 && !o.op_max && b.splan.n_long() && k < o.split_top && k < int(crc_times.size()); ++k) {
+    for (int k = 0; !o.lowp() && !o.op_max && b.splan.n_long() && k < o.split_top && k < int(crc_times.size()); ++k) {
       KernelConfig c = crc_times[size_t(k)].second;
       c.split = true;
       if (seen.insert(c.name()).second) b.run(ours(c), N, d_B, d_C, B, cr, hC.get());
     }
     // Follow-up 1c: the fastest configs with 64-wide tiles (where instantiated: CF 1-2, RPB 4 or 8).
-    for (int k = 0, tried = 0; !o.f16 && !o.op_max && tried < o.tile64_top && k < int(crc_times.size()); ++k) {
+    for (int k = 0, tried = 0; !o.lowp() && !o.op_max && tried < o.tile64_top && k < int(crc_times.size()); ++k) {
       KernelConfig c = crc_times[size_t(k)].second;
       c.tile = 64;
       if (c.sub != 32 || !config_valid(c, N)) continue;
@@ -1398,7 +1478,7 @@ int main(int argc, char** argv) {
       if (seen.insert(c.name()).second) b.run(ours(c), N, d_B, d_C, B, cr, hC.get());
     }
     // Follow-up 1f: the fastest full-warp configs with row binning (A1): sub-warps for short rows at N <= 32.
-    for (int k = 0, tried = 0; !o.f16 && !o.op_max && tried < o.bin_top && k < int(crc_times.size()); ++k) {
+    for (int k = 0, tried = 0; !o.lowp() && !o.op_max && tried < o.bin_top && k < int(crc_times.size()); ++k) {
       KernelConfig c = crc_times[size_t(k)].second;
       c.bins = true;
       if (c.sub != 32 || !config_valid(c, N)) continue;
@@ -1409,7 +1489,7 @@ int main(int argc, char** argv) {
     // SUB {32,16,8} x CF {1,2} x VEC {1,2,4} x RPB {2,4} x items (default {32,128}, D-168), no idle columns.
     // --merge-top K > 0 is only the on/off switch. At N >= 128 each config also runs its two-kernel twin (_mpf, D-167):
     // same bits as the fused kernel, faster where the serial last-arriver sum bounds the kernel (as-735, grid_d16).
-    if (!o.f16 && !o.op_max && o.merge_top > 0) {
+    if (!o.lowp() && !o.op_max && o.merge_top > 0) {
       const std::vector<int> items1d = o.merge_items.empty() ? std::vector<int>{32, 128} : o.merge_items;
       for (int sub : {32, 16, 8})
         for (int cf : {1, 2})
@@ -1434,7 +1514,7 @@ int main(int argc, char** argv) {
               }
     }
     // Follow-up 1e: the full merge grid (--merge-grid), every valid config with no idle columns.
-    if (o.merge_grid && !o.f16 && !o.op_max) {
+    if (o.merge_grid && !o.lowp() && !o.op_max) {
       const std::vector<int> items1e = o.merge_items.empty() ? std::vector<int>{64, 256, 1024} : o.merge_items;
       for (int sub : {32, 16, 8})
         for (int cf : {1, 2, 4, 8})
@@ -1450,7 +1530,7 @@ int main(int argc, char** argv) {
           }
     }
     // Follow-up 2: the fastest config with the other LDG setting.
-    if (o.ldg_ablation && !o.f16 && !o.op_max && !crc_times.empty()) {
+    if (o.ldg_ablation && !o.lowp() && !o.op_max && !crc_times.empty()) {
       KernelConfig c = crc_times.front().second;
       c.ldg = !c.ldg;
       if (seen.insert(c.name()).second) b.run(ours(c), N, d_B, d_C, B, cr, hC.get());

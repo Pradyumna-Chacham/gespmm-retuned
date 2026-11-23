@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -85,6 +86,14 @@ static std::vector<Case> make_cases() {
   return cs;
 }
 
+// O5: host-side rounding to the 2-byte feature types (fp16 and bf16), and back.
+template <typename T> static T f2t(float f);
+template <> __half f2t<__half>(float f) { return __float2half_rn(f); }
+template <> __nv_bfloat16 f2t<__nv_bfloat16>(float f) { return __float2bfloat16_rn(f); }
+template <typename T> static float t2f(T t);
+template <> float t2f<__half>(__half t) { return __half2float(t); }
+template <> float t2f<__nv_bfloat16>(__nv_bfloat16 t) { return __bfloat162float(t); }
+
 static std::vector<KernelConfig> all_configs() {
   std::vector<KernelConfig> v;
   for (int cf : {1, 2, 4, 8}) v.push_back({false, cf, 8, 1, true, false});
@@ -147,6 +156,7 @@ int main() {
     bad("sub 16", [](KernelConfig& c) { c.sub = 16; });
     bad("tile 64", [](KernelConfig& c) { c.tile = 64; });
     bad("half", [](KernelConfig& c) { c.half = true; });
+    bad("bf16", [](KernelConfig& c) { c.bf16 = true; });
     bad("max", [](KernelConfig& c) { c.max = true; });
     bad("split", [](KernelConfig& c) { c.split = true; });
     bad("bins", [](KernelConfig& c) { c.bins = true; });
@@ -164,6 +174,69 @@ int main() {
       c.pipe = 3;
       CHECK(!config_valid(c, 33));  // VEC 2 does not divide N
     }
+  }
+  {  // O5: config_valid for the 2-byte types (no N or GPU needed)
+    for (int which = 0; which < 2; ++which) {
+      auto lp = [&](KernelConfig c) {
+        c.half = which == 0;
+        c.bf16 = which == 1;
+        return c;
+      };
+      const KernelConfig crc_ok = lp(KernelConfig{true, 2, 4, 2, true, false});
+      CHECK(config_valid(crc_ok, 128));
+      KernelConfig sw = crc_ok;
+      sw.swizzle = true;
+      CHECK(config_valid(sw, 128));
+      KernelConfig mg = crc_ok;
+      mg.merge = 32;
+      CHECK(config_valid(mg, 128));
+      mg.sub = 16;  // SUB 16 / 8 with CF / VEC <= 2 is in the fp32 set, so in the lowp set
+      CHECK(config_valid(mg, 32));
+      auto bad = [&](const char* what, KernelConfig c, int N = 128) {
+        CHECK(!config_valid(c, N));
+        if (config_valid(c, N)) std::fprintf(stderr, "  config_valid accepted a %s config with %s\n", which ? "bf16" : "f16", what);
+      };
+      KernelConfig both = crc_ok;
+      both.half = both.bf16 = true;
+      bad("half and bf16", both);
+      both.merge = 32;
+      bad("half and bf16 (merge)", both);
+      KernelConfig m = crc_ok;
+      m.merge = 32;
+      auto mut = [&](KernelConfig c, auto f) { f(c); return c; };
+      bad("matomic", mut(m, [](KernelConfig& c) { c.matomic = true; }));
+      bad("mfix", mut(m, [](KernelConfig& c) { c.mfix = true; }));
+      bad("merge + pipe", mut(m, [](KernelConfig& c) { c.pipe = 1; }));
+      bad("merge + swizzle", mut(m, [](KernelConfig& c) { c.swizzle = true; }));
+      bad("merge CF 8 VEC 4", mut(m, [](KernelConfig& c) { c.cf = 8; c.vec = 4; }));
+      bad("merge SUB 16 CF 4", mut(m, [](KernelConfig& c) { c.sub = 16; c.cf = 4; }));
+      bad("merge RPB 3", mut(m, [](KernelConfig& c) { c.rpb = 3; }));
+      bad("merge ldg off", mut(m, [](KernelConfig& c) { c.ldg = false; }));
+      bad("pipe", mut(crc_ok, [](KernelConfig& c) { c.pipe = 1; }));
+      bad("split", mut(crc_ok, [](KernelConfig& c) { c.split = true; }));
+      bad("bins", mut(crc_ok, [](KernelConfig& c) { c.bins = true; }));
+      bad("tile 64", mut(crc_ok, [](KernelConfig& c) { c.tile = 64; }));
+      bad("max", mut(crc_ok, [](KernelConfig& c) { c.max = true; }));
+      bad("naive", mut(crc_ok, [](KernelConfig& c) { c.crc = false; c.vec = 1; c.rpb = 8; }));
+      bad("sub 16", mut(crc_ok, [](KernelConfig& c) { c.sub = 16; c.vec = 1; }));
+      bad("CF 8", mut(crc_ok, [](KernelConfig& c) { c.cf = 8; }));
+      bad("ldg off", mut(crc_ok, [](KernelConfig& c) { c.ldg = false; }));
+      bad("VEC not dividing N", crc_ok, 33);
+    }
+    // the fp32 launcher refuses lowp configs, and the lowp launcher refuses a mismatched flag
+    KernelConfig hc{true, 2, 4, 2, true, false}, bc = hc;
+    hc.half = true;
+    bc.bf16 = true;
+    CHECK(launch_gespmm(hc, 1, 128, nullptr, nullptr, nullptr, nullptr, nullptr) == cudaErrorInvalidValue);
+    CHECK(launch_gespmm(bc, 1, 128, nullptr, nullptr, nullptr, nullptr, nullptr) == cudaErrorInvalidValue);
+    CHECK(launch_gespmm_lp<__half>(bc, 1, 128, nullptr, nullptr, nullptr, nullptr, nullptr) == cudaErrorInvalidValue);
+    CHECK(launch_gespmm_lp<__nv_bfloat16>(hc, 1, 128, nullptr, nullptr, nullptr, nullptr, nullptr) == cudaErrorInvalidValue);
+    cudaGetLastError();
+    // a lowp plan's carry budget counts both fp32 buffers; an fp32 plan's is unchanged
+    CHECK(merge_bytes_per_segment(128, true) == merge_bytes_per_segment(128) + 4 * 128);
+    CHECK(merge_items_for_budget(100000, 32, 128, size_t(1) << 40, true) == 32);
+    CHECK(merge_items_for_budget(100000, 32, 128, 7 * merge_bytes_per_segment(128), false) !=
+          merge_items_for_budget(100000, 32, 128, 7 * merge_bytes_per_segment(128), true));
   }
   int64_t launches = 0, rejected = 0;
   bool traced_done = false;  // the traced merge kernel is checked once (first matrix with segments, smallest N)
@@ -198,6 +271,18 @@ int main() {
     MergePlan cap_plan;
     cap_plan.build(A.M, int(A.nnz), d_rowptr, 32, Ns.back(), 0, cap_budget);
     CHECK(cap_plan.items() == merge_items_for_budget((long long)A.M + A.nnz, 32, Ns.back(), cap_budget));
+    // O5: lowp plans (one per 2-byte type), the same segment sizes; hcarry doubles the carry buffer
+    std::vector<MergePlan> lp_plans_h(merge_items.size()), lp_plans_b(merge_items.size());
+    for (size_t k = 0; k < merge_items.size(); ++k) {
+      lp_plans_h[k].build(A.M, int(A.nnz), d_rowptr, merge_items[k], Ns.back(), 0, kMergeCarryBudget, true);
+      lp_plans_b[k].build(A.M, int(A.nnz), d_rowptr, merge_items[k], Ns.back(), 0, kMergeCarryBudget, true);
+      CHECK(lp_plans_h[k].lowp() && lp_plans_b[k].lowp() && !mplans[k].lowp());
+    }
+    MergePlan lp_cap;
+    lp_cap.build(A.M, int(A.nnz), d_rowptr, 32, Ns.back(), 0, 7 * merge_bytes_per_segment(Ns.back(), true), true);
+    MergePlan cap_plan_lp_fp32;  // the fp32 plan with the lowp cap plan's (raised) items, for the bitwise comparison
+    cap_plan_lp_fp32.build(A.M, int(A.nnz), d_rowptr, lp_cap.items(), Ns.back());
+    CHECK(lp_cap.items() == merge_items_for_budget((long long)A.M + A.nnz, 32, Ns.back(), 7 * merge_bytes_per_segment(Ns.back(), true), true));
     CUDA_REQUIRE(cudaDeviceSynchronize());
     CHECK(splan.n_short() + splan.n_long() == A.M);
     CHECK(bplan.n_bin(1) + bplan.n_bin(2) + bplan.n_bin(3) + bplan.n_long() == A.M);
@@ -527,6 +612,139 @@ int main() {
           check_output("legacy" + std::to_string(m));
         }
       }
+      // O5: 2-byte features, bitwise. T output must equal round_T(fp32 output on the same T-rounded B): the fp32
+      // kernels run on float(B_T), the T kernels on B_T, and every fp32 operation is the same, so only the final
+      // rounding differs. Row split: every valid lowp crc config; merge: every config in the lowp set x segment size.
+      auto lowp_checks = [&](auto tag) {
+        using T = decltype(tag);
+        constexpr bool kH = std::is_same_v<T, __half>;
+        std::vector<MergePlan>& lplans = kH ? lp_plans_h : lp_plans_b;
+        const std::string tname = kH ? "f16" : "bf16";
+        std::vector<T> Bt(B.size()), Ct(size_t(A.M) * N);
+        std::vector<float> Bf(B.size()), Cf(size_t(A.M) * N);
+        for (size_t k = 0; k < B.size(); ++k) {
+          Bt[k] = f2t<T>(B[k]);
+          Bf[k] = t2f<T>(Bt[k]);
+        }
+        T *d_Bt, *d_Ct;
+        float *d_Bf, *d_Cf;
+        CUDA_REQUIRE(cudaMalloc(&d_Bt, std::max<size_t>(1, Bt.size()) * sizeof(T)));
+        CUDA_REQUIRE(cudaMalloc(&d_Ct, size_t(A.M) * N * sizeof(T) + 16));
+        CUDA_REQUIRE(cudaMalloc(&d_Bf, std::max<size_t>(1, Bf.size()) * sizeof(float)));
+        CUDA_REQUIRE(cudaMalloc(&d_Cf, size_t(A.M) * N * sizeof(float) + 16));
+        CUDA_REQUIRE(cudaMemcpy(d_Bt, Bt.data(), Bt.size() * sizeof(T), cudaMemcpyHostToDevice));
+        CUDA_REQUIRE(cudaMemcpy(d_Bf, Bf.data(), Bf.size() * sizeof(float), cudaMemcpyHostToDevice));
+        auto with_t = [&](KernelConfig c) {
+          c.half = kH;
+          c.bf16 = !kH;
+          return c;
+        };
+        auto compare = [&](const std::string& label) {  // d_Cf (fp32 run) against d_Ct (2-byte run), bit for bit
+          CUDA_REQUIRE(cudaDeviceSynchronize());
+          CUDA_REQUIRE(cudaMemcpy(Cf.data(), d_Cf, Cf.size() * sizeof(float), cudaMemcpyDeviceToHost));
+          CUDA_REQUIRE(cudaMemcpy(Ct.data(), d_Ct, Ct.size() * sizeof(T), cudaMemcpyDeviceToHost));
+          long long bad = 0;
+          size_t first = 0;
+          for (size_t k = 0; k < Cf.size(); ++k) {
+            const T r = f2t<T>(Cf[k]);
+            if (std::memcmp(&r, &Ct[k], sizeof(T)) != 0 && bad++ == 0) first = k;
+          }
+          CHECK(bad == 0);
+          if (bad)
+            std::fprintf(stderr, "  %s N=%d %s: %lld of %zu elements differ from round(fp32), first at %zu\n", cs.name.c_str(), N,
+                         label.c_str(), bad, Cf.size(), first);
+          ++launches;
+        };
+        for (const KernelConfig& cfg : configs) {  // row split
+          if (!cfg.crc) continue;
+          const KernelConfig lc = with_t(cfg);
+          if (!config_valid(lc, N)) continue;
+          CHECK(config_valid(cfg, N));
+          CUDA_REQUIRE(cudaMemset(d_Cf, 0xFF, size_t(A.M) * N * sizeof(float)));
+          CUDA_REQUIRE(cudaMemset(d_Ct, 0xFF, size_t(A.M) * N * sizeof(T)));
+          CHECK(launch_gespmm(cfg, A.M, N, d_rowptr, d_colind, d_val, d_Bf, d_Cf, perm.perm()) == cudaSuccess);
+          CHECK(launch_gespmm_lp<T>(lc, A.M, N, d_rowptr, d_colind, d_val, d_Bt, d_Ct, perm.perm()) == cudaSuccess);
+          compare(lc.name());
+        }
+        for (size_t k = 0; k < mplans.size(); ++k) {  // merge path
+          CHECK(lplans[k].items() == mplans[k].items() && lplans[k].segments() == mplans[k].segments());
+          for (int sub : {32, 16, 8})
+            for (int cf : {1, 2, 4, 8})
+              for (int rpb : {1, 2, 4, 8, 16})
+                for (int vec : {1, 2, 4}) {
+                  KernelConfig mc{true, cf, rpb, vec, true, false};
+                  mc.sub = sub;
+                  mc.merge = merge_items[k];
+                  const KernelConfig lc = with_t(mc);
+                  CHECK(config_valid(lc, N) == config_valid(mc, N));  // the lowp set is the fp32 MODE 0 set
+                  if (!config_valid(lc, N)) continue;
+                  CHECK(kernels::pick_merge_lp<T>(lc.cf, lc.rpb, lc.vec, lc.sub) != nullptr);
+                  CUDA_REQUIRE(cudaMemset(d_Cf, 0xFF, size_t(A.M) * N * sizeof(float)));
+                  mplans[k].launch(mc, N, d_rowptr, d_colind, d_val, d_Bf, d_Cf);
+                  CUDA_REQUIRE(cudaGetLastError());
+                  for (int rep = 0; rep < 2; ++rep) {  // twice: counters self-reset, hcarry is rewritten
+                    CUDA_REQUIRE(cudaMemset(d_Ct, 0xFF, size_t(A.M) * N * sizeof(T)));
+                    CHECK(lplans[k].launch_lp<T>(lc, N, d_rowptr, d_colind, d_val, d_Bt, d_Ct) == cudaSuccess);
+                    compare(lc.name());
+                  }
+                }
+          {  // refusals: an fp32 plan, a mismatched flag, matomic / mfix / pipe (nothing may be launched)
+            KernelConfig lc = with_t(KernelConfig{true, 1, 4, 1, true, false});
+            lc.merge = merge_items[k];
+            CUDA_REQUIRE(cudaMemset(d_Ct, 0x5A, size_t(A.M) * N * sizeof(T)));
+            CHECK(mplans[k].launch_lp<T>(lc, N, d_rowptr, d_colind, d_val, d_Bt, d_Ct) == cudaErrorInvalidValue);
+            KernelConfig other = lc;
+            other.half = !kH;
+            other.bf16 = kH;
+            CHECK(lplans[k].launch_lp<T>(other, N, d_rowptr, d_colind, d_val, d_Bt, d_Ct) == cudaErrorInvalidValue);
+            KernelConfig f32c = lc;
+            f32c.half = f32c.bf16 = false;
+            CHECK(lplans[k].launch_lp<T>(f32c, N, d_rowptr, d_colind, d_val, d_Bt, d_Ct) == cudaErrorInvalidValue);
+            for (int which = 0; which < 3; ++which) {
+              KernelConfig x = lc;
+              x.cf = 2;
+              x.rpb = 4;
+              if (which == 0) x.matomic = true;
+              else if (which == 1) x.mfix = true;
+              else x.pipe = 1;
+              CHECK(lplans[k].launch_lp<T>(x, N, d_rowptr, d_colind, d_val, d_Bt, d_Ct) == cudaErrorInvalidValue);
+            }
+            KernelConfig absent = lc;  // no kernel: CF 8 with VEC 4
+            absent.cf = 8;
+            absent.vec = 4;
+            CHECK(lplans[k].launch_lp<T>(absent, N, d_rowptr, d_colind, d_val, d_Bt, d_Ct) == cudaErrorInvalidValue);
+            CUDA_REQUIRE(cudaGetLastError());
+            CUDA_REQUIRE(cudaDeviceSynchronize());
+            std::vector<T> chk(Ct.size());
+            CUDA_REQUIRE(cudaMemcpy(chk.data(), d_Ct, chk.size() * sizeof(T), cudaMemcpyDeviceToHost));
+            bool untouched = true;
+            for (const T& t : chk) {
+              unsigned char bytes[sizeof(T)];
+              std::memcpy(bytes, &t, sizeof(T));
+              for (unsigned char b : bytes) untouched &= b == 0x5A;
+            }
+            CHECK(untouched);
+          }
+        }
+        {  // capped lowp plan: items raised by the doubled budget, still bitwise
+          KernelConfig mc{true, 1, 4, 1, true, false};
+          mc.merge = lp_cap.items();
+          const KernelConfig lc = with_t(mc);
+          if (config_valid(lc, N)) {
+            CUDA_REQUIRE(cudaMemset(d_Cf, 0xFF, size_t(A.M) * N * sizeof(float)));
+            CUDA_REQUIRE(cudaMemset(d_Ct, 0xFF, size_t(A.M) * N * sizeof(T)));
+            cap_plan_lp_fp32.launch(mc, N, d_rowptr, d_colind, d_val, d_Bf, d_Cf);
+            CHECK(lp_cap.launch_lp<T>(lc, N, d_rowptr, d_colind, d_val, d_Bt, d_Ct) == cudaSuccess);
+            compare(lc.name() + "_cap");
+          }
+        }
+        cudaFree(d_Bt);
+        cudaFree(d_Ct);
+        cudaFree(d_Bf);
+        cudaFree(d_Cf);
+      };
+      lowp_checks(__half{});
+      lowp_checks(__nv_bfloat16{});
       cudaFree(d_B);
       cudaFree(d_C);
       cudaFree(d_Bh);

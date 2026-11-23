@@ -18,6 +18,7 @@
 #pragma once
 #include <climits>
 #include <cstdio>
+#include <type_traits>
 #include <cuda_runtime.h>
 
 #include "gespmm.cuh"
@@ -52,10 +53,15 @@ __global__ void merge_meta(int S, int M, int nnz, const int* __restrict__ rowptr
 // (t0, t1, first row, items, SM, ns spent from the first arrive to the end).
 // PIPE (O2, MODE 0 / SUB 32 only; 0 = off): bit 0 prefetches the next chunk's colind / val, bit 1 issues B loads in
 // batches ahead of the row-boundary loop. Bit-identical to PIPE 0.
-template <int CF, int RPB, int VEC, bool LDG, int SUB = 32, int MODE = 0, bool TRACE = false, int PIPE = 0>
+// T (O5): element type of B and C, float or __half / __nv_bfloat16 (MODE 0, PIPE 0, no TRACE). A's values, the sums
+// and `carry` stay fp32. The owner of a carried row writes its part to an fp32 second buffer, hcarry =
+// carry + S * N (the plan allocates 2 * S * max_n floats), instead of to C, so C is rounded once, from the
+// finished sum: the output is round_T of the fp32 kernel's output on the same B.
+template <int CF, int RPB, int VEC, bool LDG, int SUB = 32, int MODE = 0, bool TRACE = false, int PIPE = 0,
+          typename T = float>
 __global__ void __launch_bounds__(32 * RPB)
 merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __restrict__ colind,
-           const float* __restrict__ val, const float* __restrict__ B, float* __restrict__ C,
+           const float* __restrict__ val, const T* __restrict__ B, T* __restrict__ C,
            const int2* __restrict__ coord, float* __restrict__ carry, const int4* __restrict__ meta,
            int* __restrict__ counters) {
   static_assert(SUB == 32 || SUB == 16 || SUB == 8, "SUB must be 32, 16 or 8");
@@ -63,7 +69,11 @@ merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __res
   static_assert(!TRACE || MODE == 0, "TRACE is for the fused kernel only");
   static_assert(PIPE >= 0 && PIPE <= 3, "PIPE must be 0..3");
   static_assert(PIPE == 0 || (MODE == 0 && SUB == 32 && !TRACE), "PIPE needs the fused full-warp kernel");
-  using V = typename VecT<VEC>::type;
+  constexpr bool kLowp = !std::is_same_v<T, float>;
+  static_assert(!kLowp || (MODE == 0 && PIPE == 0 && !TRACE), "low precision: fused MODE 0 only, no PIPE / TRACE");
+  using VF = typename VecT<VEC>::type;      // carry traffic (fp32)
+  using VT = typename VecTT<T, VEC>::type;  // B loads and C stores
+  using V = VT;
   constexpr int kGroups = 32 / SUB;
   constexpr int kCols = SUB * CF * VEC;
   // SUB = 32 spelled out as constants: the compiler can't know blockDim.x == 32, so threadIdx.x / 32
@@ -84,13 +94,21 @@ merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __res
   float acc[CF * VEC];
 #pragma unroll
   for (int i = 0; i < CF * VEC; ++i) acc[i] = 0.0f;
-  auto flush = [&](float* row) {  // row points at this lane's first column; resets the sums
+  auto flush = [&](T* row) {  // C: row points at this lane's first column; resets the sums
 #pragma unroll
     for (int c = 0; c < CF; ++c)
-      if (full || col0 + SUB * VEC * c < N) store_vec(row + SUB * VEC * c, acc + c * VEC, static_cast<V*>(nullptr));
+      if (full || col0 + SUB * VEC * c < N) store_vec(row + SUB * VEC * c, acc + c * VEC, static_cast<VT*>(nullptr));
 #pragma unroll
     for (int i = 0; i < CF * VEC; ++i) acc[i] = 0.0f;
   };
+  auto flush_carry = [&](float* row) {  // carry / hcarry (fp32 whatever T is); resets the sums
+#pragma unroll
+    for (int c = 0; c < CF; ++c)
+      if (full || col0 + SUB * VEC * c < N) store_vec(row + SUB * VEC * c, acc + c * VEC, static_cast<VF*>(nullptr));
+#pragma unroll
+    for (int i = 0; i < CF * VEC; ++i) acc[i] = 0.0f;
+  };
+  [[maybe_unused]] float* const hcarry = carry + size_t(S) * N;  // lowp only: the owners' parts of carried rows
   // ATOMIC ablation: add the sums into row (scalar atomicAdd, same guards as flush); resets them.
   auto flush_atomic = [&](float* row) {
 #pragma unroll
@@ -105,7 +123,13 @@ merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __res
   auto flush_row = [&](int row) {
     if constexpr (MODE == 1) {
       if (row == c0.x && m.w >= 0) {
-        flush_atomic(C + size_t(row) * N + col0);
+        flush_atomic(reinterpret_cast<float*>(C) + size_t(row) * N + col0);  // MODE 1 is fp32 only
+        return;
+      }
+    }
+    if constexpr (kLowp) {
+      if (row == c0.x && m.w >= 0) {  // the owner's part of a carried row: fp32, rounded once by arrive
+        flush_carry(hcarry + size_t(s) * N + col0);
         return;
       }
     }
@@ -154,7 +178,7 @@ merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __res
           jj[u] = __shfl_sync(mask, my_col, ks, SUB);
           av[u] = __shfl_sync(mask, my_val, ks, SUB);
           if (k + u < cnt) {
-            const float* b = B + size_t(jj[u]) * N + col0;
+            const T* b = B + size_t(jj[u]) * N + col0;
 #pragma unroll
             for (int c = 0; c < CF; ++c)
               if (full || col0 + SUB * VEC * c < N) bq[u][c] = load<LDG>(reinterpret_cast<const V*>(b + SUB * VEC * c));
@@ -185,10 +209,10 @@ merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __res
       }
       const int j = __shfl_sync(mask, my_col, k, SUB);
       const float a = __shfl_sync(mask, my_val, k, SUB);
-      const float* b = B + size_t(j) * N + col0;
+      const T* b = B + size_t(j) * N + col0;
 #pragma unroll
       for (int c = 0; c < CF; ++c)
-        if (full || col0 + SUB * VEC * c < N) fma_vec(acc + c * VEC, a, load<LDG>(reinterpret_cast<const V*>(b + SUB * VEC * c)));
+        if (full || col0 + SUB * VEC * c < N) fma_vec(acc + c * VEC, a, load<LDG>(reinterpret_cast<const VT*>(b + SUB * VEC * c)));
     }
   }
   while (r < c1.x) {  // rows that end after the segment's last nonzero (and empty rows)
@@ -196,10 +220,10 @@ merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __res
     ++r;
   }
   if constexpr (MODE == 1) {
-    if (m.x >= 0) flush_atomic(C + size_t(m.x) * N + col0);  // the unfinished last row: added, no carry
+    if (m.x >= 0) flush_atomic(reinterpret_cast<float*>(C) + size_t(m.x) * N + col0);  // the unfinished last row: added, no carry
     return;  // no arrive calls
   }
-  if (m.x >= 0) flush(carry + size_t(s) * N + col0);  // the unfinished last row (tail run)
+  if (m.x >= 0) flush_carry(carry + size_t(s) * N + col0);  // the unfinished last row (tail run)
   if constexpr (MODE == 2) return;  // merge_fixup_runs adds the carries
 
   // Segments first .. owner-1 carry for `row`, `owner` writes its part with "=". Every participant calls
@@ -223,10 +247,13 @@ merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __res
 #pragma unroll
           for (int v = 0; v < VEC; ++v) sum[v] = 0.0f;
           for (int t = first; t < owner; ++t)
-            fma_vec(sum, 1.0f, __ldcg(reinterpret_cast<const V*>(carry + size_t(t) * N + col0 + SUB * VEC * c)));
-          float* cr = C + size_t(row) * N + col0 + SUB * VEC * c;
-          fma_vec(sum, 1.0f, __ldcg(reinterpret_cast<const V*>(cr)));
-          store_vec(cr, sum, static_cast<V*>(nullptr));
+            fma_vec(sum, 1.0f, __ldcg(reinterpret_cast<const VF*>(carry + size_t(t) * N + col0 + SUB * VEC * c)));
+          T* cr = C + size_t(row) * N + col0 + SUB * VEC * c;
+          if constexpr (kLowp)  // the owner's part is in hcarry (fp32), not in C: one rounding, at the store
+            fma_vec(sum, 1.0f, __ldcg(reinterpret_cast<const VF*>(hcarry + size_t(owner) * N + col0 + SUB * VEC * c)));
+          else
+            fma_vec(sum, 1.0f, __ldcg(reinterpret_cast<const VF*>(cr)));
+          store_vec(cr, sum, static_cast<VT*>(nullptr));
         }
       if (lane == 0) *cnt = 0;  // self-reset; the next launch is stream-ordered
     }
@@ -272,8 +299,10 @@ __global__ void merge_zero_carried(int S, int N, const int4* __restrict__ meta, 
   for (int col = threadIdx.x % 32; col < N; col += 32) row[col] = 0.0f;
 }
 
-using MergeFn = void (*)(int, int, int, const int*, const int*, const float*, const float*, float*, const int2*,
-                         float*, const int4*, int*);
+template <typename T>
+using MergeFnT = void (*)(int, int, int, const int*, const int*, const float*, const T*, T*, const int2*, float*,
+                          const int4*, int*);
+using MergeFn = MergeFnT<float>;
 
 template <int CF, int RPB, int SUB>
 MergeFn pick_merge_vec(int vec) {
@@ -318,6 +347,50 @@ inline MergeFn pick_merge(int cf, int rpb, int vec, int sub = 32) {
     case 32: return pick_merge_sub<32>(cf, rpb, vec);
     case 16: return pick_merge_sub<16>(cf, rpb, vec);
     case 8: return pick_merge_sub<8>(cf, rpb, vec);
+    default: return nullptr;
+  }
+}
+
+// Low-precision fused kernels (O5; T = __half or __nv_bfloat16): the same (CF, RPB, VEC, SUB) set as pick_merge, MODE 0,
+// PIPE 0, no TRACE, read-only loads: 95 kernels per type.
+template <typename T, int CF, int RPB, int SUB>
+MergeFnT<T> pick_merge_lp_vec(int vec) {
+  switch (vec) {
+    case 1: return &merge_spmm<CF, RPB, 1, true, SUB, 0, false, 0, T>;
+    case 2: return &merge_spmm<CF, RPB, 2, true, SUB, 0, false, 0, T>;
+    case 4:
+      if constexpr (SUB == 32 && CF != 8) return &merge_spmm<CF, RPB, 4, true, 32, 0, false, 0, T>;
+      else return nullptr;
+    default: return nullptr;
+  }
+}
+template <typename T, int CF, int SUB>
+MergeFnT<T> pick_merge_lp_rpb(int rpb, int vec) {
+  switch (rpb) {
+    case 1: return pick_merge_lp_vec<T, CF, 1, SUB>(vec);
+    case 2: return pick_merge_lp_vec<T, CF, 2, SUB>(vec);
+    case 4: return pick_merge_lp_vec<T, CF, 4, SUB>(vec);
+    case 8: return pick_merge_lp_vec<T, CF, 8, SUB>(vec);
+    case 16: return pick_merge_lp_vec<T, CF, 16, SUB>(vec);
+    default: return nullptr;
+  }
+}
+template <typename T, int SUB>
+MergeFnT<T> pick_merge_lp_sub(int cf, int rpb, int vec) {
+  switch (cf) {
+    case 1: return pick_merge_lp_rpb<T, 1, SUB>(rpb, vec);
+    case 2: return pick_merge_lp_rpb<T, 2, SUB>(rpb, vec);
+    case 4: return SUB == 32 ? pick_merge_lp_rpb<T, 4, 32>(rpb, vec) : nullptr;
+    case 8: return SUB == 32 ? pick_merge_lp_rpb<T, 8, 32>(rpb, vec) : nullptr;
+    default: return nullptr;
+  }
+}
+template <typename T>
+MergeFnT<T> pick_merge_lp(int cf, int rpb, int vec, int sub = 32) {
+  switch (sub) {
+    case 32: return pick_merge_lp_sub<T, 32>(cf, rpb, vec);
+    case 16: return pick_merge_lp_sub<T, 16>(cf, rpb, vec);
+    case 8: return pick_merge_lp_sub<T, 8>(cf, rpb, vec);
     default: return nullptr;
   }
 }
@@ -436,6 +509,8 @@ inline MergeFn pick_merge_pipe(int cf, int rpb, int vec, int pipe) {
 
 // The SpMM kernel a merge config launches, for cudaFuncGetAttributes / occupancy queries (bench_gpu).
 inline const void* merge_kernel_ptr(const KernelConfig& c) {
+  if (c.half) return reinterpret_cast<const void*>(kernels::pick_merge_lp<__half>(c.cf, c.rpb, c.vec, c.sub));
+  if (c.bf16) return reinterpret_cast<const void*>(kernels::pick_merge_lp<__nv_bfloat16>(c.cf, c.rpb, c.vec, c.sub));
   if (c.pipe != 0) return reinterpret_cast<const void*>(kernels::pick_merge_pipe(c.cf, c.rpb, c.vec, c.pipe));
   return reinterpret_cast<const void*>(c.matomic ? kernels::pick_merge_atomic(c.cf, c.rpb, c.vec, c.sub)
                                         : c.mfix ? kernels::pick_merge_fix(c.cf, c.rpb, c.vec, c.sub)
@@ -457,23 +532,26 @@ class MergePlan {
 
   // d_rowptr is the device CSR row pointer; items = rows + nonzeros per segment (per warp); max_n sizes
   // the carry buffer (segments x max_n floats). Returns the partition time in ms (preprocessing).
+  // lowp (O5): the plan serves fp16 / bf16 features (launch_lp): the carry buffer holds 2 * S * max_n floats
+  // (carry, then hcarry) and the budget counts both.
   float build(int M, int nnz, const int* d_rowptr, int items, int max_n, cudaStream_t stream = 0,
-              size_t budget_bytes = kMergeCarryBudget) {
+              size_t budget_bytes = kMergeCarryBudget, bool lowp = false) {
     release();
+    lowp_ = lowp;
     M_ = M;
     max_n_ = max_n;  // set before the empty-matrix return, so callers see the width they asked for
     requested_items_ = items;
     const long long L = (long long)M + nnz;
-    items = merge_items_for_budget(L, items, max_n, budget_bytes);
+    items = merge_items_for_budget(L, items, max_n, budget_bytes, lowp);
     items_ = items;
     S_ = L == 0 ? 0 : int((L + items - 1) / items);
     if (items != requested_items_)
       std::fprintf(stderr, "merge plan: carry budget %zu MiB: items %d -> %d (%d segments, %zu MiB)\n",
-                   budget_bytes >> 20, requested_items_, items, S_, (size_t(S_) * merge_bytes_per_segment(max_n)) >> 20);
+                   budget_bytes >> 20, requested_items_, items, S_, (size_t(S_) * merge_bytes_per_segment(max_n, lowp)) >> 20);
     if (S_ == 0) return 0.0f;
     // A failed allocation releases the plan (segments 0) and returns -1; cudaGetLastError then reports it.
     if (cudaMalloc(&coord_, sizeof(int2) * size_t(S_ + 1)) != cudaSuccess ||
-        cudaMalloc(&carry_, sizeof(float) * size_t(S_) * size_t(max_n)) != cudaSuccess ||
+        cudaMalloc(&carry_, sizeof(float) * size_t(lowp ? 2 : 1) * size_t(S_) * size_t(max_n)) != cudaSuccess ||
         cudaMalloc(&meta_, sizeof(int4) * size_t(S_)) != cudaSuccess ||
         cudaMalloc(&counters_, sizeof(int) * size_t(S_) * size_t((max_n + 7) / 8)) != cudaSuccess) {  // narrowest column block: 8
       release();
@@ -499,6 +577,7 @@ class MergePlan {
   int items() const { return items_; }  // effective (after the budget)
   int requested_items() const { return requested_items_; }
   int max_n() const { return max_n_; }
+  bool lowp() const { return lowp_; }
 
   // Enqueues the SpMM (fix-up fused in; cfg.mfix: a second kernel adds the carries). The caller checks
   // config_valid(cfg, N) and N <= max_n(). Launches of one plan must not overlap (shared carry buffer and
@@ -520,6 +599,26 @@ class MergePlan {
     if (cfg.mfix) kernels::merge_fixup_runs<<<dim3(S_, (N + 127) / 128), 128, 0, stream>>>(S_, N, meta_, carry_, C);
   }
 
+  // Low-precision SpMM (O5): B and C as T = __half / __nv_bfloat16 (cfg.half / cfg.bf16 must match T), fused MODE 0.
+  // The caller checks config_valid(cfg, N) and N <= max_n(). Returns cudaErrorInvalidValue, launching nothing, if
+  // the plan is not lowp, cfg is matomic / mfix / piped, the precision flag does not match T, or no kernel exists;
+  // cudaSuccess for an empty plan or N == 0; otherwise the launch's cudaGetLastError().
+  template <typename T>
+  cudaError_t launch_lp(const KernelConfig& cfg, int N, const int* rowptr, const int* colind, const float* val,
+                        const T* B, T* C, cudaStream_t stream = 0) const {
+    static_assert(std::is_same_v<T, __half> || std::is_same_v<T, __nv_bfloat16>, "T must be __half or __nv_bfloat16");
+    constexpr bool kHalf = std::is_same_v<T, __half>;
+    if (!lowp_ || cfg.matomic || cfg.mfix || cfg.pipe != 0 || (kHalf ? (!cfg.half || cfg.bf16) : (!cfg.bf16 || cfg.half)))
+      return cudaErrorInvalidValue;
+    const kernels::MergeFnT<T> fn = kernels::pick_merge_lp<T>(cfg.cf, cfg.rpb, cfg.vec, cfg.sub);
+    if (!fn) return cudaErrorInvalidValue;
+    if (S_ == 0 || N == 0) return cudaSuccess;
+    const int cols = cfg.sub * cfg.cf * cfg.vec, per_block = cfg.rpb * (32 / cfg.sub);  // segments per block
+    fn<<<dim3((S_ + per_block - 1) / per_block, (N + cols - 1) / cols), dim3(32, cfg.rpb), 0, stream>>>(
+        S_, M_, N, rowptr, colind, val, B, C, coord_, carry_, meta_, counters_);
+    return cudaGetLastError();
+  }
+
  private:
   void release() {
     for (void* p : {static_cast<void*>(coord_), static_cast<void*>(carry_), static_cast<void*>(meta_),
@@ -532,6 +631,7 @@ class MergePlan {
     S_ = 0;
   }
   int M_ = 0, S_ = 0, items_ = 0, requested_items_ = 0, max_n_ = 0;
+  bool lowp_ = false;
   int2* coord_ = nullptr;
   float* carry_ = nullptr;
   int4* meta_ = nullptr;

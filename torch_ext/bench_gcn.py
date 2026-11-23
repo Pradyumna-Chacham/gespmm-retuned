@@ -18,6 +18,14 @@ External baselines (G9, docs/review/GPU.md), not in the default --backends; pass
 Library objects are built once per graph, only if requested. A backend whose import fails prints one
 "<backend>: skipped (<error>)" line and is skipped for the whole run. They go through the same correctness gate.
 
+--precision f32|f16|bf16 (default f32) applies to our backends only: aggregate casts H to float16 / bfloat16, runs our
+SpMM and casts the result back to float32; model, weights, loss and optimizer stay fp32 (the other backends run fp32).
+Every row has a `precision` column (the precision that backend ran in). The first-epoch gate for a lowp row is loss
+relative error <= 1e-2 and gradient max-abs error <= 5e-2 * max|reference gradient|; the measured errors are recorded for every
+row in gate_loss_err and gate_grad_err (worst of W1 / W2 for the gradient, relative to its reference maximum).
+--loss-curve PATH: after the timed epochs of each (graph, hidden, backend), train --epochs more epochs untimed from the
+same initial weights as the gate and append `graph,hidden,backend,precision,epoch,loss` rows to PATH (truncated at start).
+
 Extra CSV columns: lib_version (library version string), agg2_ms_med (median aggregation time at width
 `classes`, 100 reps / 10 warmup, like agg_ms_med at width `hidden`), and spmm_share, an ESTIMATE of SpMM's share of
 epoch time: 2 * (agg_ms_med + agg2_ms_med) / epoch_ms_med. Per epoch there are 2 forward aggregations (widths
@@ -84,7 +92,7 @@ def lib_version(backend):
 
 def build_ctx(g, A_torch, A_hat, backends):
     """Context for aggregate(): g, A_torch, plus per-graph library objects for the requested external backends."""
-    ctx = types.SimpleNamespace(g=g, A_torch=A_torch, dg=None, S=None, src=None, dst=None, w=None)
+    ctx = types.SimpleNamespace(g=g, A_torch=A_torch, dg=None, S=None, src=None, dst=None, w=None, dtype=None)
     if not any(b in EXTERNAL for b in backends):
         return ctx
     coo = A_hat.tocoo()
@@ -118,6 +126,8 @@ def aggregate(backend, ctx, H):
     if backend == "pyg_scatter":
         from torch_geometric.utils import scatter
         return scatter(H[ctx.src] * ctx.w.unsqueeze(1), ctx.dst, dim=0, dim_size=H.shape[0], reduce="sum")
+    if ctx.dtype is not None:  # lowp: our SpMM on 2-byte features, result back in fp32 (autograd casts the gradient)
+        return spmm(ctx.g, H.to(ctx.dtype), resolve(backend, H.shape[1])).float()
     return spmm(ctx.g, H, resolve(backend, H.shape[1]))
 
 
@@ -131,6 +141,21 @@ def epoch_fn(backend, ctx, X, y, W1, W2, opt):
         opt.step()
         return loss
     return run
+
+
+PRECISIONS = {"f32": None, "f16": torch.float16, "bf16": torch.bfloat16}
+
+
+def eff_precision(backend, prec):
+    """The precision a backend actually runs in: only our kernels honour --precision."""
+    return prec if backend in CONFIG else "f32"
+
+
+def train_curve(backend, ctx, X, y, W1_0, W2_0, epochs):
+    """Per-epoch loss of `epochs` untimed epochs from the gate's initial weights."""
+    W1, W2 = W1_0.clone().requires_grad_(), W2_0.clone().requires_grad_()
+    step = epoch_fn(backend, ctx, X, y, W1, W2, torch.optim.Adam([W1, W2], lr=0.01))
+    return [step().item() for _ in range(epochs)]
 
 
 def time_calls(fn, reps, warmup):
@@ -158,11 +183,19 @@ def main():
     ap.add_argument("--warmup", type=int, default=20)
     ap.add_argument("--backends", default=BACKENDS, help="torch_sparse always runs first, as the reference")
     ap.add_argument("--exp", default="X11")
+    ap.add_argument("--precision", default="f32", choices=list(PRECISIONS), help="feature precision of our backends (default f32)")
+    ap.add_argument("--loss-curve", default=None, metavar="PATH", help="append per-epoch training loss of every run to PATH (CSV)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     commit = subprocess.run(["git", "-C", repo, "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True).stdout.strip()
     dev = torch.cuda.get_device_name()
     rows = []
+    prec = a.precision
+    lowp = prec != "f32"
+    if a.loss_curve:
+        os.makedirs(os.path.dirname(os.path.abspath(a.loss_curve)), exist_ok=True)
+        with open(a.loss_curve, "w") as f:
+            f.write("graph,hidden,backend,precision,epoch,loss\n")
     want = [b for b in a.backends.split(",") if b != "torch_sparse"]
     versions = {"torch_sparse": lib_version("torch_sparse")}
     skipped = set()
@@ -202,7 +235,7 @@ def main():
             if not is_oom(ex):
                 raise
             print(f"{name}: out of memory while building the graph; skipped")
-            rows.append({"graph": name, "backend": "setup", "correct": "", "status": "oom"})
+            rows.append({"graph": name, "backend": "setup", "precision": prec, "correct": "", "status": "oom"})
             save()
             continue
         for hidden in map(int, a.hidden.split(",")):
@@ -219,31 +252,45 @@ def main():
                 if not is_oom(ex):
                     raise
                 print(f"{name} h={hidden}: out of memory while allocating the inputs; skipped")
-                rows.append({"graph": name, "hidden": hidden, "backend": "setup", "correct": "", "status": "oom"})
+                rows.append({"graph": name, "hidden": hidden, "backend": "setup", "precision": prec, "correct": "", "status": "oom"})
                 continue
             ref = None
             for backend in ["torch_sparse"] + want:
                 try:
                     W1, W2 = W1_0.clone().requires_grad_(), W2_0.clone().requires_grad_()
                     opt = torch.optim.Adam([W1, W2], lr=0.01)
+                    bprec = eff_precision(backend, prec)
+                    ctx.dtype = PRECISIONS[bprec]
                     step = epoch_fn(backend, ctx, X, y, W1, W2, opt)
                     loss = step()  # correctness gate: first epoch must match the torch baseline
                     check = (loss.item(), W1.grad.clone(), W2.grad.clone())
                     if ref is None:
                         ref = check
+                        gate_loss_err = gate_grad_err = 0.0
                     else:
-                        ok = (abs(check[0] - ref[0]) <= 1e-4 * max(1.0, abs(ref[0]))
-                              and torch.allclose(check[1], ref[1], rtol=1e-3, atol=1e-5)
-                              and torch.allclose(check[2], ref[2], rtol=1e-3, atol=1e-5))
+                        gate_loss_err = abs(check[0] - ref[0]) / max(1.0, abs(ref[0]))
+                        gate_grad_err = max(((check[i] - ref[i]).abs().max() / ref[i].abs().max().clamp_min(1e-30)).item()
+                                            for i in (1, 2))  # max-abs error relative to max|reference gradient|
+                        if bprec == "f32":
+                            ok = (abs(check[0] - ref[0]) <= 1e-4 * max(1.0, abs(ref[0]))
+                                  and torch.allclose(check[1], ref[1], rtol=1e-3, atol=1e-5)
+                                  and torch.allclose(check[2], ref[2], rtol=1e-3, atol=1e-5))
+                        else:
+                            ok = gate_loss_err <= 1e-2 and gate_grad_err <= 5e-2
                         if not ok:
                             print(f"{name} h={hidden} {backend}: MISMATCH vs torch_sparse; not timed")
-                            rows.append({"graph": name, "hidden": hidden, "backend": backend, "correct": 0})
+                            rows.append({"graph": name, "hidden": hidden, "backend": backend, "precision": bprec, "correct": 0,
+                                         "gate_loss_err": gate_loss_err, "gate_grad_err": gate_grad_err})
                             continue
                     ep = time_calls(step, a.epochs, a.warmup)
                     H1 = (X @ W1_0).contiguous()
                     ag = time_calls(lambda: aggregate(backend, ctx, H1), 100, 10)
                     ag2 = time_calls(lambda: aggregate(backend, ctx, H2), 100, 10)
-                    cfg = (g.A.config(hidden, resolve(backend, hidden))
+                    if a.loss_curve:
+                        curve = train_curve(backend, ctx, X, y, W1_0, W2_0, a.epochs)
+                        with open(a.loss_curve, "a") as f:
+                            f.writelines(f"{name},{hidden},{backend},{bprec},{i + 1},{v!r}\n" for i, v in enumerate(curve))
+                    cfg = (g.A.config(hidden, resolve(backend, hidden), bprec != "f32")
                            if backend != "torch_sparse" and backend not in EXTERNAL else ("", "", "", "", ""))
                     rows.append({"ts": f"{dt.datetime.now():%Y-%m-%dT%H:%M:%S}", "host": socket.gethostname(), "device": dev,
                                  "exp_id": a.exp, "git_commit": commit, "torch": torch.__version__, "graph": name, "nodes": n,
@@ -252,7 +299,8 @@ def main():
                                  "epoch_ms_med": float(np.median(ep)), "epoch_ms_p10": float(np.percentile(ep, 10)),
                                  "epoch_ms_p90": float(np.percentile(ep, 90)), "agg_ms_med": float(np.median(ag)),
                                  "agg_ms_min": float(ag.min()), "first_loss": check[0],
-                                 "lib_version": versions.get(backend, ""), "agg2_ms_med": float(np.median(ag2)),
+                                 "lib_version": versions.get(backend, ""), "precision": bprec,
+                                 "gate_loss_err": gate_loss_err, "gate_grad_err": gate_grad_err, "agg2_ms_med": float(np.median(ag2)),
                                  "spmm_share": 2 * (float(np.median(ag)) + float(np.median(ag2))) / float(np.median(ep)),
                                  "status": "ok"})
                 except (torch.cuda.OutOfMemoryError, RuntimeError) as ex:
@@ -260,7 +308,8 @@ def main():
                         raise  # only allocation failures (torch's or our extension's CUDA_OK message) are recorded
                     # large graphs at hidden 256 (e.g. the H[src] gather of pyg_scatter) exceed 16 GB: record, move on
                     print(f"{name} h={hidden} {backend}: out of memory")
-                    rows.append({"graph": name, "hidden": hidden, "backend": backend, "correct": "", "status": "oom"})
+                    rows.append({"graph": name, "hidden": hidden, "backend": backend, "precision": eff_precision(backend, prec),
+                                 "correct": "", "status": "oom"})
                     step = H1 = None
                     free()
                     if backend == "torch_sparse":

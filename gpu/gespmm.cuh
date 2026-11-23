@@ -27,9 +27,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <type_traits>
 #include <string>
 #include <vector>
 #include <cub/device/device_radix_sort.cuh>
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -52,6 +54,7 @@ struct KernelConfig {
   bool mfix = false;     // merge only: two-kernel deterministic fix-up (merge_fixup_runs), label _mpf; excludes matomic
   bool bins = false;     // row binning by length (A1, BinPlan): sub-warps for short rows at N <= 32; sub must be 32, label _bin1
   int pipe = 0;  // O2: bit 0 = prefetch the next tile's colind/val, bit 1 = batched B loads; 0 = off
+  bool bf16 = false;  // O5: B and C in bf16, accumulation in fp32; excludes half (launch_gespmm_lp<__nv_bfloat16>)
 
   // Columns covered by one block column.
   int cols_per_block() const { return sub * cf * vec; }
@@ -61,7 +64,7 @@ struct KernelConfig {
     if (!crc) return "naive_cf" + std::to_string(cf) + "_rpb" + std::to_string(rpb);
     return "crc_cf" + std::to_string(cf) + "_rpb" + std::to_string(rpb) + "_v" + std::to_string(vec) +
            "_ldg" + std::to_string(int(ldg)) + "_sw" + std::to_string(int(swizzle)) + (split ? "_sp1" : "") + (bins ? "_bin1" : "") +
-           (sub != 32 ? "_sub" + std::to_string(sub) : "") + (half ? "_f16" : "") + (max ? "_max" : "") + (tile != 32 ? "_t" + std::to_string(tile) : "") +
+           (sub != 32 ? "_sub" + std::to_string(sub) : "") + (half ? "_f16" : "") + (bf16 ? "_bf16" : "") + (max ? "_max" : "") + (tile != 32 ? "_t" + std::to_string(tile) : "") +
            (merge ? (matomic ? "_mpa" : mfix ? "_mpf" : "_mp") + std::to_string(merge) : "") +
            (pipe != 0 ? "_pp" + std::to_string(pipe) : "");
   }
@@ -135,6 +138,53 @@ __device__ __forceinline__ void store_vec(__half* p, const float* acc, __half2*)
 }
 __device__ __forceinline__ void store_vec(__half* p, const float* acc, Half4*) {
   *reinterpret_cast<Half4*>(p) = Half4{__floats2half2_rn(acc[0], acc[1]), __floats2half2_rn(acc[2], acc[3])};
+}
+
+// bf16 features (O5): same layout as the fp16 block. Only conversions that cuda_bf16.h provides below sm_80
+// (no bf16 arithmetic); the cache-operator loads go through the raw 16 / 32 / 64-bit integer types.
+struct alignas(8) Bf164 {
+  __nv_bfloat162 lo, hi;
+};
+template <> struct VecTT<__nv_bfloat16, 1> { using type = __nv_bfloat16; };
+template <> struct VecTT<__nv_bfloat16, 2> { using type = __nv_bfloat162; };
+template <> struct VecTT<__nv_bfloat16, 4> { using type = Bf164; };
+
+template <bool LDG>
+__device__ __forceinline__ __nv_bfloat16 load(const __nv_bfloat16* p) {
+  const unsigned short u = LDG ? __ldg(reinterpret_cast<const unsigned short*>(p)) : __ldca(reinterpret_cast<const unsigned short*>(p));
+  __nv_bfloat16 h;
+  memcpy(&h, &u, sizeof h);
+  return h;
+}
+template <bool LDG>
+__device__ __forceinline__ __nv_bfloat162 load(const __nv_bfloat162* p) {
+  const unsigned u = LDG ? __ldg(reinterpret_cast<const unsigned*>(p)) : __ldca(reinterpret_cast<const unsigned*>(p));
+  __nv_bfloat162 h;
+  memcpy(&h, &u, sizeof h);
+  return h;
+}
+template <bool LDG>
+__device__ __forceinline__ Bf164 load(const Bf164* p) {  // 8-byte load, then reinterpret
+  const uint2 u = LDG ? __ldg(reinterpret_cast<const uint2*>(p)) : __ldca(reinterpret_cast<const uint2*>(p));
+  Bf164 h;
+  memcpy(&h, &u, sizeof h);
+  return h;
+}
+__device__ __forceinline__ void fma_vec(float* acc, float a, __nv_bfloat16 b) { acc[0] += a * __bfloat162float(b); }
+__device__ __forceinline__ void fma_vec(float* acc, float a, __nv_bfloat162 b) {
+  const float2 f = __bfloat1622float2(b);
+  acc[0] += a * f.x; acc[1] += a * f.y;
+}
+__device__ __forceinline__ void fma_vec(float* acc, float a, Bf164 b) {
+  fma_vec(acc, a, b.lo);
+  fma_vec(acc + 2, a, b.hi);
+}
+__device__ __forceinline__ void store_vec(__nv_bfloat16* p, const float* acc, __nv_bfloat16*) { *p = __float2bfloat16_rn(acc[0]); }
+__device__ __forceinline__ void store_vec(__nv_bfloat16* p, const float* acc, __nv_bfloat162*) {
+  *reinterpret_cast<__nv_bfloat162*>(p) = __floats2bfloat162_rn(acc[0], acc[1]);
+}
+__device__ __forceinline__ void store_vec(__nv_bfloat16* p, const float* acc, Bf164*) {
+  *reinterpret_cast<Bf164*>(p) = Bf164{__floats2bfloat162_rn(acc[0], acc[1]), __floats2bfloat162_rn(acc[2], acc[3])};
 }
 
 // ---------------------------------------------------------------- Algorithm 1
@@ -567,37 +617,42 @@ inline CrcFn pick_crc_max(int cf, int rpb, int vec, bool ldg, int sub) {
   return nullptr;
 }
 
-// fp16 instantiations (I-18): LDG on, full warps, CF 1-4, every RPB and VEC.
-using CrcFnH = void (*)(int, int, const int*, const int*, const float*, const __half*, __half*, const int*);
-template <int CF, int RPB>
-CrcFnH pick_h_vec(int vec) {
+// Low-precision instantiations (I-18 fp16, O5 bf16; T = __half or __nv_bfloat16): LDG on, full warps, CF 1-4,
+// every RPB and VEC. One code path for both types.
+template <typename T>
+using CrcFnT = void (*)(int, int, const int*, const int*, const float*, const T*, T*, const int*);
+using CrcFnH = CrcFnT<__half>;
+template <typename T, int CF, int RPB>
+CrcFnT<T> pick_lp_vec(int vec) {
   switch (vec) {
-    case 1: return &crc<CF, RPB, 1, true, false, 32, __half>;
-    case 2: return &crc<CF, RPB, 2, true, false, 32, __half>;
-    case 4: return &crc<CF, RPB, 4, true, false, 32, __half>;
+    case 1: return &crc<CF, RPB, 1, true, false, 32, T>;
+    case 2: return &crc<CF, RPB, 2, true, false, 32, T>;
+    case 4: return &crc<CF, RPB, 4, true, false, 32, T>;
   }
   return nullptr;
 }
-template <int CF>
-CrcFnH pick_h_rpb(int rpb, int vec) {
+template <typename T, int CF>
+CrcFnT<T> pick_lp_rpb(int rpb, int vec) {
   switch (rpb) {
-    case 1: return pick_h_vec<CF, 1>(vec);
-    case 2: return pick_h_vec<CF, 2>(vec);
-    case 4: return pick_h_vec<CF, 4>(vec);
-    case 8: return pick_h_vec<CF, 8>(vec);
-    case 16: return pick_h_vec<CF, 16>(vec);
+    case 1: return pick_lp_vec<T, CF, 1>(vec);
+    case 2: return pick_lp_vec<T, CF, 2>(vec);
+    case 4: return pick_lp_vec<T, CF, 4>(vec);
+    case 8: return pick_lp_vec<T, CF, 8>(vec);
+    case 16: return pick_lp_vec<T, CF, 16>(vec);
   }
   return nullptr;
 }
-inline CrcFnH pick_crc_h(int cf, int rpb, int vec, bool ldg, int sub) {
+template <typename T>
+CrcFnT<T> pick_crc_lp(int cf, int rpb, int vec, bool ldg, int sub) {
   if (!ldg || sub != 32) return nullptr;
   switch (cf) {
-    case 1: return pick_h_rpb<1>(rpb, vec);
-    case 2: return pick_h_rpb<2>(rpb, vec);
-    case 4: return pick_h_rpb<4>(rpb, vec);
+    case 1: return pick_lp_rpb<T, 1>(rpb, vec);
+    case 2: return pick_lp_rpb<T, 2>(rpb, vec);
+    case 4: return pick_lp_rpb<T, 4>(rpb, vec);
   }
   return nullptr;
 }
+inline CrcFnH pick_crc_h(int cf, int rpb, int vec, bool ldg, int sub) { return pick_crc_lp<__half>(cf, rpb, vec, ldg, sub); }
 
 using NaiveFn = void (*)(int, int, const int*, const int*, const float*, const float*, float*);
 inline NaiveFn pick_naive(int cf) {
@@ -626,12 +681,14 @@ inline KernelConfig bin_sub_config(KernelConfig c, int sub, int N) {
 
 // Is this configuration valid for this N? (VEC must divide N; naive has no VEC/LDG/swizzle.)
 inline bool config_valid(const KernelConfig& c, int N) {
+  if (c.half && c.bf16) return false;  // one low-precision type at a time
+  const bool lowp = c.half || c.bf16;
   if (!c.crc)
-    return kernels::pick_naive(c.cf) && c.rpb >= 1 && c.rpb <= 32 && c.vec == 1 && !c.swizzle && c.sub == 32 && !c.half &&
+    return kernels::pick_naive(c.cf) && c.rpb >= 1 && c.rpb <= 32 && c.vec == 1 && !c.swizzle && c.sub == 32 && !lowp &&
            !c.max && c.pipe == 0;
   if (c.pipe != 0) {  // O2: only the instantiated pipe kernels (kernels::pick_crc_pipe / pick_merge_pipe)
     if (c.pipe < 1 || c.pipe > 3) return false;
-    if (c.sub != 32 || c.tile != 32 || !c.ldg || c.half || c.max || c.split || c.bins) return false;
+    if (c.sub != 32 || c.tile != 32 || !c.ldg || lowp || c.max || c.split || c.bins) return false;
     if (!(c.cf == 1 || c.cf == 2 || c.cf == 4) || !(c.rpb == 1 || c.rpb == 2 || c.rpb == 4 || c.rpb == 8)) return false;
     if (!(c.vec == 1 || c.vec == 2 || c.vec == 4) || N % c.vec != 0) return false;
     if (c.merge) return c.merge >= 1 && !c.matomic && !c.mfix && !c.swizzle;
@@ -642,7 +699,7 @@ inline bool config_valid(const KernelConfig& c, int N) {
   if (c.matomic && c.mfix) return false;
   if ((c.matomic || c.mfix) && !((c.cf == 1 || c.cf == 2) && (c.rpb == 2 || c.rpb == 4))) return false;
   if (c.bins) {  // BinPlan: full-warp cfg plus sub-warp twins (sub 16 / 8, LDG) at N <= 32
-    if (c.sub != 32 || c.tile != 32 || !c.ldg || c.half || c.max || c.split || c.swizzle || c.merge) return false;
+    if (c.sub != 32 || c.tile != 32 || !c.ldg || lowp || c.max || c.split || c.swizzle || c.merge) return false;
     if (!kernels::pick_crc(c.cf, c.rpb, c.vec, c.ldg, 32) || N % c.vec != 0) return false;
     if (N <= 32)
       for (int sub : {16, 8}) {
@@ -652,17 +709,19 @@ inline bool config_valid(const KernelConfig& c, int N) {
     return true;
   }
   if (c.merge)  // the set instantiated by kernels::pick_merge (gpu/merge_spmm.cuh): SUB 32 with CF 1/2/4/8 and VEC 1/2/4
-                // (not CF 8 with VEC 4), SUB 16/8 with CF/VEC 1-2 (D-161); RPB 1/2/4/8/16
-    return c.merge >= 1 && c.tile == 32 && !c.half && !c.max && !c.split && !c.swizzle && c.ldg &&
+                // (not CF 8 with VEC 4), SUB 16/8 with CF/VEC 1-2 (D-161); RPB 1/2/4/8/16. Low precision (O5): MODE 0
+                // only (no matomic / mfix; pipe is rejected above), the same (CF, RPB, VEC, SUB) set
+    return c.merge >= 1 && c.tile == 32 && !(lowp && (c.matomic || c.mfix)) && !c.max && !c.split && !c.swizzle && c.ldg &&
            (c.rpb == 1 || c.rpb == 2 || c.rpb == 4 || c.rpb == 8 || c.rpb == 16) &&
            (c.sub == 32 ? (c.cf == 1 || c.cf == 2 || c.cf == 4 || c.cf == 8) && (c.vec == 1 || c.vec == 2 || c.vec == 4) &&
                               !(c.cf == 8 && c.vec == 4)
                         : (c.sub == 16 || c.sub == 8) && (c.cf == 1 || c.cf == 2) && (c.vec == 1 || c.vec == 2)) &&
            N % c.vec == 0;
   if (c.tile != 32)
-    return c.tile == 64 && !c.max && !c.half && !c.split && kernels::pick_crc_t64(c.cf, c.rpb, c.vec, c.ldg, c.sub) && N % c.vec == 0;
-  if (c.max) return kernels::pick_crc_max(c.cf, c.rpb, c.vec, c.ldg, c.sub) && !c.half && !c.split && N % c.vec == 0;
-  if (c.half) return kernels::pick_crc_h(c.cf, c.rpb, c.vec, c.ldg, c.sub) && !c.split && N % c.vec == 0;
+    return c.tile == 64 && !c.max && !lowp && !c.split && kernels::pick_crc_t64(c.cf, c.rpb, c.vec, c.ldg, c.sub) && N % c.vec == 0;
+  if (c.max) return kernels::pick_crc_max(c.cf, c.rpb, c.vec, c.ldg, c.sub) && !lowp && !c.split && N % c.vec == 0;
+  if (c.half) return kernels::pick_crc_lp<__half>(c.cf, c.rpb, c.vec, c.ldg, c.sub) && !c.split && N % c.vec == 0;
+  if (c.bf16) return kernels::pick_crc_lp<__nv_bfloat16>(c.cf, c.rpb, c.vec, c.ldg, c.sub) && !c.split && N % c.vec == 0;
   return kernels::pick_crc(c.cf, c.rpb, c.vec, c.ldg, c.sub) && N % c.vec == 0;
 }
 
@@ -677,7 +736,8 @@ inline dim3 grid_of(const KernelConfig& c, int M, int N) {
 // Kernel function pointer for cudaFuncGetAttributes / occupancy queries.
 inline const void* kernel_ptr(const KernelConfig& c) {
   if (c.crc && c.pipe != 0) return reinterpret_cast<const void*>(kernels::pick_crc_pipe(c.cf, c.rpb, c.vec, c.pipe));
-  if (c.crc && c.half) return reinterpret_cast<const void*>(kernels::pick_crc_h(c.cf, c.rpb, c.vec, c.ldg, c.sub));
+  if (c.crc && c.half) return reinterpret_cast<const void*>(kernels::pick_crc_lp<__half>(c.cf, c.rpb, c.vec, c.ldg, c.sub));
+  if (c.crc && c.bf16) return reinterpret_cast<const void*>(kernels::pick_crc_lp<__nv_bfloat16>(c.cf, c.rpb, c.vec, c.ldg, c.sub));
   if (c.crc && c.max) return reinterpret_cast<const void*>(kernels::pick_crc_max(c.cf, c.rpb, c.vec, c.ldg, c.sub));
   if (c.crc && c.tile == 64) return reinterpret_cast<const void*>(kernels::pick_crc_t64(c.cf, c.rpb, c.vec, c.ldg, c.sub));
   return c.crc ? reinterpret_cast<const void*>(kernels::pick_crc(c.cf, c.rpb, c.vec, c.ldg, c.sub))
@@ -689,7 +749,7 @@ inline const void* kernel_ptr(const KernelConfig& c) {
 inline cudaError_t launch_gespmm(const KernelConfig& cfg, int M, int N, const int* rowptr, const int* colind,
                                  const float* val, const float* B, float* C, const int* perm = nullptr,
                                  cudaStream_t stream = 0) {
-  if (!config_valid(cfg, N) || (cfg.swizzle && !perm) || cfg.split || cfg.bins || cfg.half || cfg.merge)  // own launchers
+  if (!config_valid(cfg, N) || (cfg.swizzle && !perm) || cfg.split || cfg.bins || cfg.half || cfg.bf16 || cfg.merge)  // own launchers
     return cudaErrorInvalidValue;
   if (M == 0 || N == 0) return cudaSuccess;
   const dim3 grid = grid_of(cfg, M, N), block = block_of(cfg);
@@ -716,15 +776,25 @@ inline cudaError_t launch_max_backward(int M, int N, const int* rowptr, const in
   return cudaGetLastError();
 }
 
-// fp16 features (I-18): same kernel, B and C as __half.
+// Low-precision features (I-18 fp16, O5 bf16): same kernel, B and C as T = __half / __nv_bfloat16 (cfg.half /
+// cfg.bf16 must match T). A's values and every sum stay fp32; C is rounded to T once per element.
+template <typename T>
+inline cudaError_t launch_gespmm_lp(const KernelConfig& cfg, int M, int N, const int* rowptr, const int* colind,
+                                    const float* val, const T* B, T* C, const int* perm = nullptr,
+                                    cudaStream_t stream = 0) {
+  static_assert(std::is_same_v<T, __half> || std::is_same_v<T, __nv_bfloat16>, "T must be __half or __nv_bfloat16");
+  constexpr bool kHalf = std::is_same_v<T, __half>;
+  if ((kHalf ? !cfg.half || cfg.bf16 : !cfg.bf16 || cfg.half) || !config_valid(cfg, N) || (cfg.swizzle && !perm))
+    return cudaErrorInvalidValue;
+  if (M == 0 || N == 0) return cudaSuccess;
+  kernels::pick_crc_lp<T>(cfg.cf, cfg.rpb, cfg.vec, cfg.ldg, cfg.sub)<<<grid_of(cfg, M, N), block_of(cfg), 0, stream>>>(
+      M, N, rowptr, colind, val, B, C, cfg.swizzle ? perm : nullptr);
+  return cudaGetLastError();
+}
 inline cudaError_t launch_gespmm_h(const KernelConfig& cfg, int M, int N, const int* rowptr, const int* colind,
                                    const float* val, const __half* B, __half* C, const int* perm = nullptr,
                                    cudaStream_t stream = 0) {
-  if (!cfg.half || !config_valid(cfg, N) || (cfg.swizzle && !perm)) return cudaErrorInvalidValue;
-  if (M == 0 || N == 0) return cudaSuccess;
-  kernels::pick_crc_h(cfg.cf, cfg.rpb, cfg.vec, cfg.ldg, cfg.sub)<<<grid_of(cfg, M, N), block_of(cfg), 0, stream>>>(
-      M, N, rowptr, colind, val, B, C, cfg.swizzle ? perm : nullptr);
-  return cudaGetLastError();
+  return launch_gespmm_lp<__half>(cfg, M, N, rowptr, colind, val, B, C, perm, stream);
 }
 
 // ---------------------------------------------------------------- long-row split (I-20)

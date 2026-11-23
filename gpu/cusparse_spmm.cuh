@@ -1,5 +1,5 @@
 // Vendor baseline: cuSPARSE generic SpMM (cusparseSpMM), row-major B and C, fp32 (or fp16 data with
-// fp32 compute for the half-precision comparison, I-18: A's values, B and C all in CUDA_R_16F).
+// fp32 compute for the half-precision comparison, I-18: A's values, B and C all in CUDA_R_16F, or CUDA_R_16BF for bf16, O5).
 // The paper's csrmm2 was removed in CUDA 12. Row-major output also removes the transpose the
 // paper had to discount. Each algorithm is set up separately; ALG3's preprocessing is timed apart
 // from the multiply. Algorithms that reject the problem report CUSPARSE_STATUS_NOT_SUPPORTED.

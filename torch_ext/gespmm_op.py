@@ -18,6 +18,8 @@ rebuilt when N outgrows it; do not use one Graph on two streams at once. reduce=
 
 The default config is "auto": the merge path with the rulebook's merge parameters when R1 fires (fp32 sum),
 else the kNN selector's choice; reduce="max" uses the selector's row split.
+B may be float32, float16 or bfloat16 (sum only): the output has B's dtype, A's values and every sum stay fp32.
+A lowp row split runs at SUB 32 / CF <= 4 (clamp_lowp); a lowp merge plan is built with lowp=True and cached apart.
 The extension is built just-in-time on first use (cached under ~/.cache/torch_extensions).
 """
 from __future__ import annotations
@@ -88,6 +90,12 @@ def clamp(cf: int, rpb: int, vec: int, sub: int, n: int) -> tuple[int, int, int,
     return cf, rpb, vec, sub
 
 
+def clamp_lowp(cf: int, rpb: int, vec: int, sub: int, n: int) -> tuple[int, int, int, int]:
+    """Row split in fp16 / bf16 only has SUB 32 and CF <= 4 kernels (as in the bench): a choice with SUB 16 / 8 or
+    CF 8 runs with SUB 32 / CF 4."""
+    return clamp(min(cf, 4), rpb, vec, 32, n)
+
+
 @dataclass
 class _Csr:
     rowptr: torch.Tensor
@@ -96,7 +104,7 @@ class _Csr:
     M: int
     K: int
     feats: tuple  # (mean_deg, cov, frac_lt32, M, K) for the selector and the rulebook
-    _plans: dict = field(default_factory=dict, repr=False)  # requested items -> MergePlan
+    _plans: dict = field(default_factory=dict, repr=False)  # (requested items, lowp) -> MergePlan
 
     @staticmethod
     def build(rowptr: np.ndarray, colind: np.ndarray, val: np.ndarray, K: int, device) -> "_Csr":
@@ -108,8 +116,15 @@ class _Csr:
         t = lambda a, dt: torch.as_tensor(np.ascontiguousarray(a), dtype=dt, device=device)  # noqa: E731
         return _Csr(t(rowptr, torch.int32), t(colind, torch.int32), t(val, torch.float32), M, K, feats)
 
-    def config(self, n: int, config) -> tuple[int, int, int, int, int]:
-        """(cf, rpb, vec, sub, items) for width n; items 0 = row split, >= 1 = merge path."""
+    def config(self, n: int, config, lowp: bool = False) -> tuple[int, int, int, int, int]:
+        """(cf, rpb, vec, sub, items) for width n; items 0 = row split, >= 1 = merge path. lowp (fp16 / bf16 B):
+        a row split is clamped to SUB 32 / CF <= 4; merge parameters are unchanged."""
+        cfg = self._config(n, config)
+        if lowp and cfg[4] == 0:
+            cfg = (*clamp_lowp(*cfg[:4], n), 0)
+        return cfg
+
+    def _config(self, n: int, config) -> tuple[int, int, int, int, int]:
         if config == "selector":
             return (*ext().select(*self.feats[:3], self.feats[3], n), 0)
         if config == "rulebook":
@@ -117,7 +132,7 @@ class _Csr:
             return (*r[6:10], r[1]) if r[0] == 2 else (*r[2:6], 0)
         if config == "auto":  # R1's merge path when it fires, else the kNN selector
             r = self.rule(n)
-            return (*r[6:10], r[1]) if r[0] == 2 else self.config(n, "selector")
+            return (*r[6:10], r[1]) if r[0] == 2 else self._config(n, "selector")
         if config == "paper":
             return (*clamp(*PAPER, 32, n), 0)
         cfg = merge_config(n) if config == "merge" else tuple(config)
@@ -134,28 +149,33 @@ class _Csr:
         mean, cov, _, M, K = self.feats
         return ext().explain_rule(mean, cov, M, K, n)
 
-    def _plan(self, items: int, n: int):
-        """The merge plan for this matrix and `items`, built on first use and rebuilt wider when n > its max_n."""
-        plan = self._plans.get(items)
+    def _plan(self, items: int, n: int, lowp: bool = False):
+        """The merge plan for this matrix, `items` and precision class (fp32 or lowp), built on first use and
+        rebuilt wider when n > its max_n."""
+        key = (items, lowp)
+        plan = self._plans.get(key)
         if plan is None or plan.max_n < n:
             max_n = max(plan.max_n if plan is not None else 0, 1 << (n - 1).bit_length())
-            self._plans.pop(items, None)  # free the narrower plan before allocating the wider one
+            self._plans.pop(key, None)  # free the narrower plan before allocating the wider one
             plan = None
-            plan = self._plans[items] = ext().merge_plan(self.rowptr, int(self.colind.numel()), items, max_n)
+            plan = self._plans[key] = ext().merge_plan(self.rowptr, int(self.colind.numel()), items, max_n, lowp)
         return plan
 
     def mm(self, B: torch.Tensor, config, reduce: str = "sum") -> torch.Tensor:
+        lowp = B.dtype in (torch.float16, torch.bfloat16)
+        if lowp and reduce == "max":
+            raise ValueError("reduce='max' supports float32 only")
         if reduce == "max" and config == "rulebook":  # merge path has no max kernel: use the rulebook's row split
             r = self.rule(B.shape[1])
             cf, rpb, vec, sub, items = *r[2:6], 0
         elif reduce == "max" and config == "auto":  # merge path has no max kernel: use the selector's row split
             cf, rpb, vec, sub, items = self.config(B.shape[1], "selector")
         else:
-            cf, rpb, vec, sub, items = self.config(B.shape[1], config)
+            cf, rpb, vec, sub, items = self.config(B.shape[1], config, lowp)
         if items > 0:
             if reduce == "max":
                 raise ValueError("merge path supports reduce='sum' only")
-            return ext().spmm_merge(self.rowptr, self.colind, self.val, B.contiguous(), self._plan(items, B.shape[1]),
+            return ext().spmm_merge(self.rowptr, self.colind, self.val, B.contiguous(), self._plan(items, B.shape[1], lowp),
                                     cf, rpb, vec, sub)
         if reduce == "max":  # max kernels: full warps, CF <= 4 (gespmm.cuh, pick_crc_max)
             cf, sub = min(cf, 4), 32

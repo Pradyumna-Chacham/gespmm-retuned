@@ -1,12 +1,13 @@
 // PyTorch binding for our GE-SpMM kernel (gpu/gespmm.cuh) and the learned selector
 // (include/selector_generated.hpp). Built just-in-time by torch_ext/gespmm_op.py.
 //
-//   spmm(rowptr int32[M+1], colind int32[nnz], val float32[nnz], B float32[K, N], cf, rpb, vec) -> C [M, N]
+//   spmm(rowptr int32[M+1], colind int32[nnz], val float32[nnz], B float32|float16|bfloat16[K, N], cf, rpb, vec, sub, max)
+//       -> C [M, N] in B's dtype (lowp: fp32 accumulation, A's values fp32, sum only, SUB 32 and CF <= 4)
 //   spmm_max_backward(rowptr, colind, val, B, C, dC) -> dB [K, N]   (gradient of max aggregation)
-//   merge_plan(rowptr int32[M+1], nnz, items, max_n) -> MergePlan   (merge-path partition of one matrix; the
+//   merge_plan(rowptr int32[M+1], nnz, items, max_n, lowp=false) -> MergePlan   (merge-path partition of one matrix; the
 //       object owns its device buffers and frees them when Python drops it)
 //   spmm_merge(rowptr, colind, val, B, plan, cf, rpb, vec, sub) -> C [M, N]   (merge-path SpMM, sum only,
-//       deterministic; N <= plan.max_n)
+//       deterministic; N <= plan.max_n; a float16 / bfloat16 B needs a plan built with lowp=true)
 //   select(mean_deg, cov, frac_lt32, M, N) -> [cf, rpb, vec, sub]
 //   rule(mean_deg, cov, M, K, N) -> [decomp, items, row cf, rpb, vec, sub, merge cf, rpb, vec, sub]   (rulebook,
 //       include/rulebook_generated.hpp; decomp 2 = merge path)
@@ -18,6 +19,9 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
 #include "gespmm.cuh"
 #include "merge_spmm.cuh"
@@ -33,12 +37,27 @@ void check(const torch::Tensor& t, const char* name, torch::ScalarType type) {
   TORCH_CHECK(t.scalar_type() == type, name, " has the wrong dtype");
 }
 
+// B's dtype -> lowp flags; float32 -> neither.
+bool is_lowp(const torch::Tensor& B) {
+  const auto t = B.scalar_type();
+  TORCH_CHECK(t == torch::kFloat32 || t == torch::kFloat16 || t == torch::kBFloat16,
+              "B must be float32, float16 or bfloat16");
+  return t != torch::kFloat32;
+}
+
+void set_precision(gespmm::KernelConfig& cfg, const torch::Tensor& B) {
+  cfg.half = B.scalar_type() == torch::kFloat16;
+  cfg.bf16 = B.scalar_type() == torch::kBFloat16;
+}
+
 torch::Tensor spmm(torch::Tensor rowptr, torch::Tensor colind, torch::Tensor val, torch::Tensor B, int64_t cf,
                    int64_t rpb, int64_t vec, int64_t sub, bool max) {
   check(rowptr, "rowptr", torch::kInt32);
   check(colind, "colind", torch::kInt32);
   check(val, "val", torch::kFloat32);
-  check(B, "B", torch::kFloat32);
+  TORCH_CHECK(B.is_cuda() && B.is_contiguous(), "B must be a contiguous CUDA tensor");
+  const bool lowp = is_lowp(B);
+  TORCH_CHECK(!(lowp && max), "max aggregation supports float32 only (B is ", B.scalar_type(), ")");
   TORCH_CHECK(B.dim() == 2, "B must be 2-D [K, N]");
   TORCH_CHECK(colind.numel() == val.numel(), "colind and val differ in length");
   const c10::cuda::CUDAGuard guard(B.device());
@@ -47,10 +66,24 @@ torch::Tensor spmm(torch::Tensor rowptr, torch::Tensor colind, torch::Tensor val
   gespmm::KernelConfig cfg{true, int(cf), int(rpb), int(vec), true, false};
   cfg.sub = int(sub);  // lanes per row (sub-warp mapping at small N)
   cfg.max = max;       // max aggregation instead of sum (backward: spmm_max_backward)
-  TORCH_CHECK(gespmm::config_valid(cfg, N), "invalid config cf=", cf, " rpb=", rpb, " vec=", vec, " sub=", sub, " for N=", N);
-  const cudaError_t e = gespmm::launch_gespmm(cfg, M, N, rowptr.data_ptr<int>(), colind.data_ptr<int>(),
-                                              val.data_ptr<float>(), B.data_ptr<float>(), C.data_ptr<float>(),
-                                              nullptr, at::cuda::getCurrentCUDAStream());
+  set_precision(cfg, B);
+  TORCH_CHECK(gespmm::config_valid(cfg, N), "invalid config cf=", cf, " rpb=", rpb, " vec=", vec, " sub=", sub, " for N=", N,
+              " (", B.scalar_type(), ")");
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  cudaError_t e;
+  if (B.scalar_type() == torch::kFloat16) {
+    e = gespmm::launch_gespmm_lp<__half>(cfg, M, N, rowptr.data_ptr<int>(), colind.data_ptr<int>(), val.data_ptr<float>(),
+                                         reinterpret_cast<const __half*>(B.data_ptr<at::Half>()),
+                                         reinterpret_cast<__half*>(C.data_ptr<at::Half>()), nullptr, stream);
+  } else if (B.scalar_type() == torch::kBFloat16) {
+    e = gespmm::launch_gespmm_lp<__nv_bfloat16>(cfg, M, N, rowptr.data_ptr<int>(), colind.data_ptr<int>(),
+                                                val.data_ptr<float>(),
+                                                reinterpret_cast<const __nv_bfloat16*>(B.data_ptr<at::BFloat16>()),
+                                                reinterpret_cast<__nv_bfloat16*>(C.data_ptr<at::BFloat16>()), nullptr, stream);
+  } else {
+    e = gespmm::launch_gespmm(cfg, M, N, rowptr.data_ptr<int>(), colind.data_ptr<int>(), val.data_ptr<float>(),
+                              B.data_ptr<float>(), C.data_ptr<float>(), nullptr, stream);
+  }
   TORCH_CHECK(e == cudaSuccess, "gespmm launch failed: ", cudaGetErrorString(e));
   return C;
 }
@@ -76,7 +109,8 @@ torch::Tensor spmm_max_backward(torch::Tensor rowptr, torch::Tensor colind, torc
   return dB;
 }
 
-std::unique_ptr<gespmm::MergePlan> merge_plan(torch::Tensor rowptr, int64_t nnz, int64_t items, int64_t max_n) {
+std::unique_ptr<gespmm::MergePlan> merge_plan(torch::Tensor rowptr, int64_t nnz, int64_t items, int64_t max_n,
+                                                 bool lowp) {
   check(rowptr, "rowptr", torch::kInt32);
   TORCH_CHECK(rowptr.dim() == 1 && rowptr.numel() >= 1, "rowptr must be 1-D with M + 1 entries");
   TORCH_CHECK(nnz >= 0, "nnz must be >= 0");
@@ -88,13 +122,13 @@ std::unique_ptr<gespmm::MergePlan> merge_plan(torch::Tensor rowptr, int64_t nnz,
   const auto stream = at::cuda::getCurrentCUDAStream();
   // The plan allocates with cudaMalloc, outside PyTorch's caching allocator, so memory the cache holds
   // can make it fail: on a failed allocation, empty the cache and try once more.
-  if (plan->build(M, int(nnz), rowptr.data_ptr<int>(), int(items), int(max_n), stream) < 0.0f) {
+  if (plan->build(M, int(nnz), rowptr.data_ptr<int>(), int(items), int(max_n), stream, gespmm::kMergeCarryBudget, lowp) < 0.0f) {
     (void)cudaGetLastError();
     c10::cuda::CUDACachingAllocator::emptyCache();
-    if (plan->build(M, int(nnz), rowptr.data_ptr<int>(), int(items), int(max_n), stream) < 0.0f) {
+    if (plan->build(M, int(nnz), rowptr.data_ptr<int>(), int(items), int(max_n), stream, gespmm::kMergeCarryBudget, lowp) < 0.0f) {
       const cudaError_t e = cudaGetLastError();
       TORCH_CHECK_WITH(OutOfMemoryError, false, "merge plan: cannot allocate M ", M, " + nnz ", nnz, " at items ", items,
-                       ", max_n ", max_n, " even after emptying the cache: ", cudaGetErrorString(e));
+                       ", max_n ", max_n, ", lowp ", lowp, " even after emptying the cache: ", cudaGetErrorString(e));
     }
   }
   const cudaError_t e = cudaGetLastError();
@@ -107,7 +141,9 @@ torch::Tensor spmm_merge(torch::Tensor rowptr, torch::Tensor colind, torch::Tens
   check(rowptr, "rowptr", torch::kInt32);
   check(colind, "colind", torch::kInt32);
   check(val, "val", torch::kFloat32);
-  check(B, "B", torch::kFloat32);
+  TORCH_CHECK(B.is_cuda() && B.is_contiguous(), "B must be a contiguous CUDA tensor");
+  const bool lowp = is_lowp(B);
+  TORCH_CHECK(plan.lowp() == lowp, "merge plan was built with lowp=", plan.lowp(), " but B is ", B.scalar_type());
   TORCH_CHECK(B.dim() == 2, "B must be 2-D [K, N]");
   TORCH_CHECK(colind.numel() == val.numel(), "colind and val differ in length");
   const c10::cuda::CUDAGuard guard(B.device());
@@ -117,12 +153,25 @@ torch::Tensor spmm_merge(torch::Tensor rowptr, torch::Tensor colind, torch::Tens
   gespmm::KernelConfig cfg{true, int(cf), int(rpb), int(vec), true, false};
   cfg.sub = int(sub);
   cfg.merge = plan.items();  // effective items (after the carry budget)
+  set_precision(cfg, B);
   TORCH_CHECK(gespmm::config_valid(cfg, N), "invalid merge config cf=", cf, " rpb=", rpb, " vec=", vec, " sub=", sub,
-              " for N=", N);
+              " for N=", N, " (", B.scalar_type(), ")");
   auto C = torch::empty({M, N}, B.options());  // merge writes every row (empty rows as zeros)
-  plan.launch(cfg, N, rowptr.data_ptr<int>(), colind.data_ptr<int>(), val.data_ptr<float>(), B.data_ptr<float>(),
-              C.data_ptr<float>(), at::cuda::getCurrentCUDAStream());
-  const cudaError_t e = cudaGetLastError();
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  cudaError_t e = cudaSuccess;
+  if (B.scalar_type() == torch::kFloat16) {
+    e = plan.launch_lp<__half>(cfg, N, rowptr.data_ptr<int>(), colind.data_ptr<int>(), val.data_ptr<float>(),
+                               reinterpret_cast<const __half*>(B.data_ptr<at::Half>()),
+                               reinterpret_cast<__half*>(C.data_ptr<at::Half>()), stream);
+  } else if (B.scalar_type() == torch::kBFloat16) {
+    e = plan.launch_lp<__nv_bfloat16>(cfg, N, rowptr.data_ptr<int>(), colind.data_ptr<int>(), val.data_ptr<float>(),
+                                      reinterpret_cast<const __nv_bfloat16*>(B.data_ptr<at::BFloat16>()),
+                                      reinterpret_cast<__nv_bfloat16*>(C.data_ptr<at::BFloat16>()), stream);
+  } else {
+    plan.launch(cfg, N, rowptr.data_ptr<int>(), colind.data_ptr<int>(), val.data_ptr<float>(), B.data_ptr<float>(),
+                C.data_ptr<float>(), stream);
+    e = cudaGetLastError();
+  }
   TORCH_CHECK(e == cudaSuccess, "merge spmm launch failed: ", cudaGetErrorString(e));
   return C;
 }
@@ -165,8 +214,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def_property_readonly("items", &gespmm::MergePlan::items)
       .def_property_readonly("requested_items", &gespmm::MergePlan::requested_items)
       .def_property_readonly("max_n", &gespmm::MergePlan::max_n)
-      .def_property_readonly("rows", &gespmm::MergePlan::rows);
-  m.def("merge_plan", &merge_plan, "merge-path partition of a CSR matrix (rows + nonzeros per segment = items)");
+      .def_property_readonly("rows", &gespmm::MergePlan::rows)
+      .def_property_readonly("lowp", &gespmm::MergePlan::lowp);
+  m.def("merge_plan", &merge_plan, "merge-path partition of a CSR matrix (rows + nonzeros per segment = items)",
+        py::arg("rowptr"), py::arg("nnz"), py::arg("items"), py::arg("max_n"), py::arg("lowp") = false);
   m.def("spmm_merge", &spmm_merge, "C = A (CSR) @ B by merge path with a prebuilt plan (sum, deterministic)");
   m.def("spmm_max_backward", &spmm_max_backward, "dB for max aggregation (gradient to each maximum's edge)");
   m.def("select", &select_py, "learned selector: (cf, rpb, vec, sub) for these features and N");
