@@ -111,6 +111,15 @@ static std::vector<KernelConfig> all_configs() {
             c.sub = sub;
             v.push_back(c);
           }
+  for (int cf : {1, 2, 4})  // O2 software-pipelined row split: every instantiated config, with and without swizzle
+    for (int rpb : {1, 2, 4, 8})
+      for (int vec : {1, 2, 4})
+        for (int pipe : {1, 2, 3})
+          for (bool sw : {false, true}) {
+            KernelConfig c{true, cf, rpb, vec, true, sw};
+            c.pipe = pipe;
+            v.push_back(c);
+          }
   return v;
 }
 
@@ -122,6 +131,40 @@ int main() {
   }
   const std::vector<int> Ns = {1, 4, 7, 16, 32, 33, 64, 100, 128, 129, 512};
   const auto configs = all_configs();
+  {  // O2: config_valid refuses every pipe config outside the instantiated set (no N or GPU needed)
+    KernelConfig b{true, 2, 4, 1, true, false};
+    b.pipe = 1;
+    CHECK(config_valid(b, 128));
+    b.merge = 32;
+    CHECK(config_valid(b, 128));
+    auto bad = [&](const char* what, auto mutate) {
+      KernelConfig c{true, 2, 4, 1, true, false};
+      c.pipe = 1;
+      mutate(c);
+      CHECK(!config_valid(c, 128));
+      if (config_valid(c, 128)) std::fprintf(stderr, "  config_valid accepted a pipe config with %s\n", what);
+    };
+    bad("sub 16", [](KernelConfig& c) { c.sub = 16; });
+    bad("tile 64", [](KernelConfig& c) { c.tile = 64; });
+    bad("half", [](KernelConfig& c) { c.half = true; });
+    bad("max", [](KernelConfig& c) { c.max = true; });
+    bad("split", [](KernelConfig& c) { c.split = true; });
+    bad("bins", [](KernelConfig& c) { c.bins = true; });
+    bad("matomic", [](KernelConfig& c) { c.merge = 32; c.matomic = true; });
+    bad("mfix", [](KernelConfig& c) { c.merge = 32; c.mfix = true; });
+    bad("merge + swizzle", [](KernelConfig& c) { c.merge = 32; c.swizzle = true; });
+    bad("ldg off", [](KernelConfig& c) { c.ldg = false; });
+    bad("CF 8", [](KernelConfig& c) { c.cf = 8; });
+    bad("RPB 16", [](KernelConfig& c) { c.rpb = 16; });
+    bad("pipe 4", [](KernelConfig& c) { c.pipe = 4; });
+    bad("pipe -1", [](KernelConfig& c) { c.pipe = -1; });
+    bad("naive", [](KernelConfig& c) { c.crc = false; c.rpb = 8; });
+    {
+      KernelConfig c{true, 2, 4, 2, true, false};
+      c.pipe = 3;
+      CHECK(!config_valid(c, 33));  // VEC 2 does not divide N
+    }
+  }
   int64_t launches = 0, rejected = 0;
   bool traced_done = false;  // the traced merge kernel is checked once (first matrix with segments, smallest N)
 
@@ -203,6 +246,16 @@ int main() {
         ++launches;
       };
 
+      // O2: the output now in d_C must equal `ref` bit for bit (a pipe kernel against its pipe-0 twin)
+      auto bitwise_equal = [&](const std::vector<float>& ref, const std::string& label, const char* what) {
+        CUDA_REQUIRE(cudaDeviceSynchronize());
+        CUDA_REQUIRE(cudaMemcpy(C.data(), d_C, C.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        const bool same = C.empty() || std::memcmp(ref.data(), C.data(), C.size() * sizeof(float)) == 0;
+        CHECK(same);
+        if (!same) std::fprintf(stderr, "  %s N=%d %s: %s\n", cs.name.c_str(), N, label.c_str(), what);
+        return same;
+      };
+
       for (const KernelConfig& cfg : configs) {
         if (!config_valid(cfg, N)) {
           // Invalid combinations (VEC not dividing N) must be refused, not run.
@@ -215,7 +268,16 @@ int main() {
         cudaError_t e = launch_gespmm(cfg, A.M, N, d_rowptr, d_colind, d_val, d_B, d_C, perm.perm());
         CHECK(e == cudaSuccess);
         check_output(cfg.name());
-        if (cfg.crc && cfg.tile == 32) {  // the same config with long rows split across warps
+        if (cfg.pipe != 0) {  // O2: bit-identical to the pipe-0 twin (same FMA order per row)
+          const std::vector<float> piped = C;
+          KernelConfig tw = cfg;
+          tw.pipe = 0;
+          CHECK(config_valid(tw, N));
+          CUDA_REQUIRE(cudaMemset(d_C, 0xFF, size_t(A.M) * N * sizeof(float)));
+          CHECK(launch_gespmm(tw, A.M, N, d_rowptr, d_colind, d_val, d_B, d_C, perm.perm()) == cudaSuccess);
+          bitwise_equal(piped, cfg.name(), "differs bitwise from its pipe-0 twin");
+        }
+        if (cfg.crc && cfg.tile == 32 && cfg.pipe == 0) {  // the same config with long rows split across warps
           KernelConfig sc = cfg;
           sc.split = true;
           CHECK(launch_gespmm(sc, A.M, N, d_rowptr, d_colind, d_val, d_B, d_C, perm.perm()) == cudaErrorInvalidValue);
@@ -225,7 +287,7 @@ int main() {
           CUDA_REQUIRE(cudaGetLastError());
           check_output(sc.name());
         }
-        if (cfg.crc && cfg.tile == 32 && cfg.sub == 32) {  // row binning (A1): sub-warps for short rows at N <= 32
+        if (cfg.crc && cfg.tile == 32 && cfg.sub == 32 && cfg.pipe == 0) {  // row binning (A1): sub-warps for short rows at N <= 32
           KernelConfig bc = cfg;
           bc.bins = true;
           CHECK(launch_gespmm(bc, A.M, N, d_rowptr, d_colind, d_val, d_B, d_C, perm.perm()) == cudaErrorInvalidValue);
@@ -364,6 +426,19 @@ int main() {
                   CUDA_REQUIRE(cudaGetLastError());
                   check_output(ac.name());
                 }
+              }
+              for (int pipe : {1, 2, 3}) {  // O2: pipe twins, bit-identical to the pipe-0 fused output (first_run)
+                KernelConfig pc = mc;
+                pc.pipe = pipe;
+                if (!config_valid(pc, N)) continue;
+                CHECK(kernels::pick_merge_pipe(pc.cf, pc.rpb, pc.vec, pc.pipe) != nullptr);
+                CHECK(launch_gespmm(pc, A.M, N, d_rowptr, d_colind, d_val, d_B, d_C) == cudaErrorInvalidValue);
+                cudaGetLastError();
+                CUDA_REQUIRE(cudaMemset(d_C, 0xFF, size_t(A.M) * N * sizeof(float)));
+                mplans[k].launch(pc, N, d_rowptr, d_colind, d_val, d_B, d_C);
+                CUDA_REQUIRE(cudaGetLastError());
+                check_output(pc.name());
+                bitwise_equal(first_run, pc.name(), "differs bitwise from its pipe-0 twin");
               }
             }
       if (!traced_done && N == Ns[0] && mplans[0].segments() > 0) {  // traced fused kernel: same output, sane records

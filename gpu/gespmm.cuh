@@ -51,6 +51,7 @@ struct KernelConfig {
   bool matomic = false;  // merge only: atomicAdd ablation (non-deterministic; CF 1/2, RPB 2/4), label _mpa
   bool mfix = false;     // merge only: two-kernel deterministic fix-up (merge_fixup_runs), label _mpf; excludes matomic
   bool bins = false;     // row binning by length (A1, BinPlan): sub-warps for short rows at N <= 32; sub must be 32, label _bin1
+  int pipe = 0;  // O2: bit 0 = prefetch the next tile's colind/val, bit 1 = batched B loads; 0 = off
 
   // Columns covered by one block column.
   int cols_per_block() const { return sub * cf * vec; }
@@ -61,7 +62,8 @@ struct KernelConfig {
     return "crc_cf" + std::to_string(cf) + "_rpb" + std::to_string(rpb) + "_v" + std::to_string(vec) +
            "_ldg" + std::to_string(int(ldg)) + "_sw" + std::to_string(int(swizzle)) + (split ? "_sp1" : "") + (bins ? "_bin1" : "") +
            (sub != 32 ? "_sub" + std::to_string(sub) : "") + (half ? "_f16" : "") + (max ? "_max" : "") + (tile != 32 ? "_t" + std::to_string(tile) : "") +
-           (merge ? (matomic ? "_mpa" : mfix ? "_mpf" : "_mp") + std::to_string(merge) : "");
+           (merge ? (matomic ? "_mpa" : mfix ? "_mpf" : "_mp") + std::to_string(merge) : "") +
+           (pipe != 0 ? "_pp" + std::to_string(pipe) : "");
   }
 };
 
@@ -193,13 +195,15 @@ __device__ __forceinline__ int sm_id() {
 // TILE: nonzeros staged per row per round (I-17): 32 (one per lane, GE-SpMM) or 64 (two per lane:
 // half the warp syncs on long rows, twice the shared memory). Full warps only.
 template <int CF, int RPB, int VEC, bool LDG, bool TRACE = false, int SUB = 32, typename T = float, bool MAX = false,
-          int TILE = 32>
+          int TILE = 32, int PIPE = 0>
 __global__ void __launch_bounds__(32 * RPB)
 crc(int M, int N, const int* __restrict__ rowptr, const int* __restrict__ colind,
     const float* __restrict__ val, const T* __restrict__ B, T* __restrict__ C,
     const int* __restrict__ perm) {
   static_assert(SUB == 32 || SUB == 16 || SUB == 8, "SUB must be 32, 16 or 8");
   static_assert(TILE == 32 || (TILE == 64 && SUB == 32), "TILE 64 needs full warps");
+  static_assert(PIPE >= 0 && PIPE <= 3, "PIPE must be 0..3");
+  static_assert(PIPE == 0 || (TILE == 32 && SUB == 32 && !MAX && !TRACE), "PIPE needs the plain full-warp tile-32 sum kernel");
   constexpr int kPerRow = TILE == 32 ? SUB : TILE;  // tile slots per row
   using V = typename VecTT<T, VEC>::type;
   __shared__ int tile_col[RPB * (TILE == 32 ? 32 : TILE)];
@@ -226,7 +230,43 @@ crc(int M, int N, const int* __restrict__ rowptr, const int* __restrict__ colind
   for (int i = 0; i < CF * VEC; ++i) acc[i] = MAX ? -INFINITY : 0.0f;
 
   const int lo = load<LDG>(rowptr + row), hi = load<LDG>(rowptr + row + 1);
+  // O2 batch size: B vector loads issued per step (PIPE bit 1).
+  [[maybe_unused]] constexpr int kBatch = (32 / (CF * VEC)) < 2 ? 2 : (32 / (CF * VEC)) > 8 ? 8 : 32 / (CF * VEC);
+  // O2 bit 0: the next tile's colind / val, held in registers while Phase 2 runs.
+  [[maybe_unused]] int ncol[(PIPE & 1) ? kPerRow / SUB : 1];
+  [[maybe_unused]] float nval[(PIPE & 1) ? kPerRow / SUB : 1];
+  if constexpr (PIPE & 1) {
+#pragma unroll
+    for (int q = 0; q < kPerRow / SUB; ++q) {
+      const int p = lo + q * SUB + lane;
+      ncol[q] = 0;
+      nval[q] = 0.0f;
+      if (p < hi) {
+        ncol[q] = load<LDG>(colind + p);
+        nval[q] = load<LDG>(val + p);
+      }
+    }
+  }
   for (int base = lo; base < hi; base += kPerRow) {
+    if constexpr (PIPE & 1) {
+      // Phase 1 (prefetched): store this tile from registers, then start the next tile's loads.
+#pragma unroll
+      for (int q = 0; q < kPerRow / SUB; ++q) {
+        if (base + q * SUB + lane < hi) {
+          tcol[q * SUB + lane] = ncol[q];
+          tval[q * SUB + lane] = nval[q];
+        }
+      }
+      __syncwarp(mask);
+#pragma unroll
+      for (int q = 0; q < kPerRow / SUB; ++q) {
+        const int p = base + kPerRow + q * SUB + lane;
+        if (p < hi) {
+          ncol[q] = load<LDG>(colind + p);
+          nval[q] = load<LDG>(val + p);
+        }
+      }
+    } else {
     // Phase 1: coalesced load of up to kPerRow nonzeros (one or two per lane).
 #pragma unroll
     for (int q = 0; q < kPerRow / SUB; ++q) {
@@ -237,8 +277,34 @@ crc(int M, int N, const int* __restrict__ rowptr, const int* __restrict__ colind
       }
     }
     __syncwarp(mask);
+    }
     // Phase 2: every lane walks the tile; each nonzero feeds CF*VEC output columns.
     const int count = min(kPerRow, hi - base);
+    if constexpr (PIPE & 2) {
+      for (int kk = 0; kk < count; kk += kBatch) {
+        float av[kBatch];
+        V bq[kBatch][CF];
+#pragma unroll
+        for (int u = 0; u < kBatch; ++u) {
+          av[u] = 0.0f;
+          if (kk + u < count) {
+            av[u] = tval[kk + u];
+            const T* b = B + size_t(tcol[kk + u]) * N + col0;
+#pragma unroll
+            for (int c = 0; c < CF; ++c)
+              if (full || col0 + SUB * VEC * c < N) bq[u][c] = load<LDG>(reinterpret_cast<const V*>(b + SUB * VEC * c));
+          }
+        }
+#pragma unroll
+        for (int u = 0; u < kBatch; ++u) {
+          if (kk + u < count) {
+#pragma unroll
+            for (int c = 0; c < CF; ++c)
+              if (full || col0 + SUB * VEC * c < N) fma_vec(acc + c * VEC, av[u], bq[u][c]);
+          }
+        }
+      }
+    } else
     for (int kk = 0; kk < count; ++kk) {
       const float a = tval[kk];
       const T* b = B + size_t(tcol[kk]) * N + col0;
@@ -431,6 +497,45 @@ inline CrcFn pick_crc_t64(int cf, int rpb, int vec, bool ldg, int sub) {
   return nullptr;
 }
 
+// O2 software-pipelined instantiations: fp32 sum, LDG on, full warps, tile 32, CF 1/2/4, RPB 1/2/4/8, VEC 1/2/4,
+// PIPE 1/2/3 (108 kernels). Everything else returns nullptr.
+template <int CF, int RPB, int VEC>
+CrcFn pick_pipe_p(int pipe) {
+  switch (pipe) {
+    case 1: return &crc<CF, RPB, VEC, true, false, 32, float, false, 32, 1>;
+    case 2: return &crc<CF, RPB, VEC, true, false, 32, float, false, 32, 2>;
+    case 3: return &crc<CF, RPB, VEC, true, false, 32, float, false, 32, 3>;
+  }
+  return nullptr;
+}
+template <int CF, int RPB>
+CrcFn pick_pipe_vec(int vec, int pipe) {
+  switch (vec) {
+    case 1: return pick_pipe_p<CF, RPB, 1>(pipe);
+    case 2: return pick_pipe_p<CF, RPB, 2>(pipe);
+    case 4: return pick_pipe_p<CF, RPB, 4>(pipe);
+  }
+  return nullptr;
+}
+template <int CF>
+CrcFn pick_pipe_rpb(int rpb, int vec, int pipe) {
+  switch (rpb) {
+    case 1: return pick_pipe_vec<CF, 1>(vec, pipe);
+    case 2: return pick_pipe_vec<CF, 2>(vec, pipe);
+    case 4: return pick_pipe_vec<CF, 4>(vec, pipe);
+    case 8: return pick_pipe_vec<CF, 8>(vec, pipe);
+  }
+  return nullptr;
+}
+inline CrcFn pick_crc_pipe(int cf, int rpb, int vec, int pipe) {
+  switch (cf) {
+    case 1: return pick_pipe_rpb<1>(rpb, vec, pipe);
+    case 2: return pick_pipe_rpb<2>(rpb, vec, pipe);
+    case 4: return pick_pipe_rpb<4>(rpb, vec, pipe);
+  }
+  return nullptr;
+}
+
 // max-aggregation instantiations (I-16): fp32, LDG on, full warps, CF 1-4, every RPB and VEC.
 template <int CF, int RPB>
 CrcFn pick_max_vec(int vec) {
@@ -523,7 +628,15 @@ inline KernelConfig bin_sub_config(KernelConfig c, int sub, int N) {
 inline bool config_valid(const KernelConfig& c, int N) {
   if (!c.crc)
     return kernels::pick_naive(c.cf) && c.rpb >= 1 && c.rpb <= 32 && c.vec == 1 && !c.swizzle && c.sub == 32 && !c.half &&
-           !c.max;
+           !c.max && c.pipe == 0;
+  if (c.pipe != 0) {  // O2: only the instantiated pipe kernels (kernels::pick_crc_pipe / pick_merge_pipe)
+    if (c.pipe < 1 || c.pipe > 3) return false;
+    if (c.sub != 32 || c.tile != 32 || !c.ldg || c.half || c.max || c.split || c.bins) return false;
+    if (!(c.cf == 1 || c.cf == 2 || c.cf == 4) || !(c.rpb == 1 || c.rpb == 2 || c.rpb == 4 || c.rpb == 8)) return false;
+    if (!(c.vec == 1 || c.vec == 2 || c.vec == 4) || N % c.vec != 0) return false;
+    if (c.merge) return c.merge >= 1 && !c.matomic && !c.mfix && !c.swizzle;
+    return !c.matomic && !c.mfix;
+  }
   if (c.matomic && !c.merge) return false;
   if (c.mfix && !c.merge) return false;
   if (c.matomic && c.mfix) return false;
@@ -563,6 +676,7 @@ inline dim3 grid_of(const KernelConfig& c, int M, int N) {
 
 // Kernel function pointer for cudaFuncGetAttributes / occupancy queries.
 inline const void* kernel_ptr(const KernelConfig& c) {
+  if (c.crc && c.pipe != 0) return reinterpret_cast<const void*>(kernels::pick_crc_pipe(c.cf, c.rpb, c.vec, c.pipe));
   if (c.crc && c.half) return reinterpret_cast<const void*>(kernels::pick_crc_h(c.cf, c.rpb, c.vec, c.ldg, c.sub));
   if (c.crc && c.max) return reinterpret_cast<const void*>(kernels::pick_crc_max(c.cf, c.rpb, c.vec, c.ldg, c.sub));
   if (c.crc && c.tile == 64) return reinterpret_cast<const void*>(kernels::pick_crc_t64(c.cf, c.rpb, c.vec, c.ldg, c.sub));
@@ -580,7 +694,8 @@ inline cudaError_t launch_gespmm(const KernelConfig& cfg, int M, int N, const in
   if (M == 0 || N == 0) return cudaSuccess;
   const dim3 grid = grid_of(cfg, M, N), block = block_of(cfg);
   if (cfg.crc)
-    (cfg.max ? kernels::pick_crc_max(cfg.cf, cfg.rpb, cfg.vec, cfg.ldg, cfg.sub)
+    (cfg.pipe != 0 ? kernels::pick_crc_pipe(cfg.cf, cfg.rpb, cfg.vec, cfg.pipe)
+     : cfg.max ? kernels::pick_crc_max(cfg.cf, cfg.rpb, cfg.vec, cfg.ldg, cfg.sub)
      : cfg.tile == 64 ? kernels::pick_crc_t64(cfg.cf, cfg.rpb, cfg.vec, cfg.ldg, cfg.sub)
                       : kernels::pick_crc(cfg.cf, cfg.rpb, cfg.vec, cfg.ldg, cfg.sub))<<<grid, block, 0, stream>>>(
         M, N, rowptr, colind, val, B, C, cfg.swizzle ? perm : nullptr);

@@ -50,7 +50,9 @@ __global__ void merge_meta(int S, int M, int nnz, const int* __restrict__ rowptr
 // fix-up: stops after the carry flush, merge_fixup_runs adds the carries (bit-identical to MODE 0).
 // TRACE (MODE 0 only): lane 0 of every segment group in column block 0 records a TraceRec in g_trace[s]
 // (t0, t1, first row, items, SM, ns spent from the first arrive to the end).
-template <int CF, int RPB, int VEC, bool LDG, int SUB = 32, int MODE = 0, bool TRACE = false>
+// PIPE (O2, MODE 0 / SUB 32 only; 0 = off): bit 0 prefetches the next chunk's colind / val, bit 1 issues B loads in
+// batches ahead of the row-boundary loop. Bit-identical to PIPE 0.
+template <int CF, int RPB, int VEC, bool LDG, int SUB = 32, int MODE = 0, bool TRACE = false, int PIPE = 0>
 __global__ void __launch_bounds__(32 * RPB)
 merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __restrict__ colind,
            const float* __restrict__ val, const float* __restrict__ B, float* __restrict__ C,
@@ -59,6 +61,8 @@ merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __res
   static_assert(SUB == 32 || SUB == 16 || SUB == 8, "SUB must be 32, 16 or 8");
   static_assert(MODE >= 0 && MODE <= 2, "MODE must be 0, 1 or 2");
   static_assert(!TRACE || MODE == 0, "TRACE is for the fused kernel only");
+  static_assert(PIPE >= 0 && PIPE <= 3, "PIPE must be 0..3");
+  static_assert(PIPE == 0 || (MODE == 0 && SUB == 32 && !TRACE), "PIPE needs the fused full-warp kernel");
   using V = typename VecT<VEC>::type;
   constexpr int kGroups = 32 / SUB;
   constexpr int kCols = SUB * CF * VEC;
@@ -110,14 +114,68 @@ merge_spmm(int S, int M, int N, const int* __restrict__ rowptr, const int* __res
 
   int r = c0.x;  // current row (uniform across the group)
   int row_end = r < M ? load<LDG>(rowptr + r + 1) : INT_MAX;
+  [[maybe_unused]] constexpr int kBatch = (32 / (CF * VEC)) < 2 ? 2 : (32 / (CF * VEC)) > 8 ? 8 : 32 / (CF * VEC);
+  // O2 bit 0: the next chunk's nonzeros, loaded while the current chunk is consumed.
+  [[maybe_unused]] int nxt_col = 0;
+  [[maybe_unused]] float nxt_val = 0.0f;
+  if constexpr (PIPE & 1) {
+    if (lane < min(SUB, c1.y - c0.y)) {
+      nxt_col = load<LDG>(colind + c0.y + lane);
+      nxt_val = load<LDG>(val + c0.y + lane);
+    }
+  }
   for (int base = c0.y; base < c1.y; base += SUB) {
     const int cnt = min(SUB, c1.y - base);
     int my_col = 0;
     float my_val = 0.0f;
+    if constexpr (PIPE & 1) {
+      my_col = nxt_col;  // this chunk, loaded one iteration ago
+      my_val = nxt_val;
+      nxt_col = 0;
+      nxt_val = 0.0f;
+      if (lane < min(SUB, c1.y - (base + SUB))) {  // the next chunk (bounds-checked against the segment end)
+        nxt_col = load<LDG>(colind + base + SUB + lane);
+        nxt_val = load<LDG>(val + base + SUB + lane);
+      }
+    } else {
     if (lane < cnt) {  // one coalesced load of up to SUB nonzeros
       my_col = load<LDG>(colind + base + lane);
       my_val = load<LDG>(val + base + lane);
     }
+    }
+    if constexpr (PIPE & 2) {
+      for (int k = 0; k < cnt; k += kBatch) {
+        int jj[kBatch];
+        float av[kBatch];
+        V bq[kBatch][CF];
+#pragma unroll
+        for (int u = 0; u < kBatch; ++u) {  // every lane of the group takes part in every shuffle
+          const int ks = min(k + u, cnt - 1);
+          jj[u] = __shfl_sync(mask, my_col, ks, SUB);
+          av[u] = __shfl_sync(mask, my_val, ks, SUB);
+          if (k + u < cnt) {
+            const float* b = B + size_t(jj[u]) * N + col0;
+#pragma unroll
+            for (int c = 0; c < CF; ++c)
+              if (full || col0 + SUB * VEC * c < N) bq[u][c] = load<LDG>(reinterpret_cast<const V*>(b + SUB * VEC * c));
+          }
+        }
+#pragma unroll
+        for (int u = 0; u < kBatch; ++u) {
+          if (k + u < cnt) {
+            const int p = base + k + u;
+            while (r < c1.x && row_end <= p) {  // rows that end before nonzero p, empty rows included
+              flush_row(r);
+              ++r;
+              row_end = r < M ? load<LDG>(rowptr + r + 1) : INT_MAX;
+            }
+#pragma unroll
+            for (int c = 0; c < CF; ++c)
+              if (full || col0 + SUB * VEC * c < N) fma_vec(acc + c * VEC, av[u], bq[u][c]);
+          }
+        }
+      }
+    } else
     for (int k = 0; k < cnt; ++k) {
       const int p = base + k;
       while (r < c1.x && row_end <= p) {  // rows that end before nonzero p, empty rows included
@@ -336,10 +394,49 @@ inline MergeFn pick_merge_traced(int cf, int rpb, int vec, int sub = 32) {
   }
 }
 
+// O2 software-pipelined instantiations: fused MODE 0, SUB 32, CF 1/2/4, RPB 1/2/4/8, VEC 1/2/4, PIPE 1/2/3 (108 kernels).
+template <int CF, int RPB, int VEC>
+MergeFn pick_merge_pipe_p(int pipe) {
+  switch (pipe) {
+    case 1: return &merge_spmm<CF, RPB, VEC, true, 32, 0, false, 1>;
+    case 2: return &merge_spmm<CF, RPB, VEC, true, 32, 0, false, 2>;
+    case 3: return &merge_spmm<CF, RPB, VEC, true, 32, 0, false, 3>;
+  }
+  return nullptr;
+}
+template <int CF, int RPB>
+MergeFn pick_merge_pipe_vec(int vec, int pipe) {
+  switch (vec) {
+    case 1: return pick_merge_pipe_p<CF, RPB, 1>(pipe);
+    case 2: return pick_merge_pipe_p<CF, RPB, 2>(pipe);
+    case 4: return pick_merge_pipe_p<CF, RPB, 4>(pipe);
+  }
+  return nullptr;
+}
+template <int CF>
+MergeFn pick_merge_pipe_rpb(int rpb, int vec, int pipe) {
+  switch (rpb) {
+    case 1: return pick_merge_pipe_vec<CF, 1>(vec, pipe);
+    case 2: return pick_merge_pipe_vec<CF, 2>(vec, pipe);
+    case 4: return pick_merge_pipe_vec<CF, 4>(vec, pipe);
+    case 8: return pick_merge_pipe_vec<CF, 8>(vec, pipe);
+  }
+  return nullptr;
+}
+inline MergeFn pick_merge_pipe(int cf, int rpb, int vec, int pipe) {
+  switch (cf) {
+    case 1: return pick_merge_pipe_rpb<1>(rpb, vec, pipe);
+    case 2: return pick_merge_pipe_rpb<2>(rpb, vec, pipe);
+    case 4: return pick_merge_pipe_rpb<4>(rpb, vec, pipe);
+  }
+  return nullptr;
+}
+
 }  // namespace kernels
 
 // The SpMM kernel a merge config launches, for cudaFuncGetAttributes / occupancy queries (bench_gpu).
 inline const void* merge_kernel_ptr(const KernelConfig& c) {
+  if (c.pipe != 0) return reinterpret_cast<const void*>(kernels::pick_merge_pipe(c.cf, c.rpb, c.vec, c.pipe));
   return reinterpret_cast<const void*>(c.matomic ? kernels::pick_merge_atomic(c.cf, c.rpb, c.vec, c.sub)
                                         : c.mfix ? kernels::pick_merge_fix(c.cf, c.rpb, c.vec, c.sub)
                                                  : kernels::pick_merge(c.cf, c.rpb, c.vec, c.sub));
@@ -411,6 +508,7 @@ class MergePlan {
               float* C, cudaStream_t stream = 0, bool traced = false) const {
     if (S_ == 0 || N == 0) return;
     kernels::MergeFn fn = traced       ? kernels::pick_merge_traced(cfg.cf, cfg.rpb, cfg.vec, cfg.sub)
+                          : cfg.pipe != 0 ? kernels::pick_merge_pipe(cfg.cf, cfg.rpb, cfg.vec, cfg.pipe)
                           : cfg.matomic ? kernels::pick_merge_atomic(cfg.cf, cfg.rpb, cfg.vec, cfg.sub)
                           : cfg.mfix    ? kernels::pick_merge_fix(cfg.cf, cfg.rpb, cfg.vec, cfg.sub)
                                         : kernels::pick_merge(cfg.cf, cfg.rpb, cfg.vec, cfg.sub);

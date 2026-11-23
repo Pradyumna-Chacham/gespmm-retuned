@@ -71,6 +71,12 @@
 //                                          carry fix-up (MergePlan in merge_spmm.cuh; SUB 32: CF 1/2/4/8, VEC 1/2/4, not CF 8 + VEC 4;
 //                                          SUB 16/8: CF 1/2, VEC 1/2; RPB 1/2/4/8/16)
 //   crc_cfX_rpbY_vV_ldg1_sw0_mpaI          the atomic twin of _mpI (CF 1/2, RPB 2/4, VEC 1/2/4 at SUB 32, VEC 1/2 at SUB 16/8)
+//   crc_cfX_rpbY_vV_ldg1_swS[_mpI]_ppP    (O2) software-pipelined twin, P = 1 (prefetch next tile / chunk), 2 (batched B
+//                                          loads), 3 (both); fp32 sum, SUB 32, tile 32, CF 1/2/4, RPB 1/2/4/8, VEC 1/2/4;
+//                                          merge: fused only, no swizzle. Bit-identical to the _pp0 (unlabelled) kernel
+//   auto_pp1 | auto_pp2 | auto_pp3         (O2) auto's choice with the pipe knob P; skipped (one stderr line, no row) at an
+//                                          N where the choice has no pipe kernel (e.g. sub-warp at N <= 32); not with
+//                                          --op max / --precision f16. --autotune does not add pipe configs
 //   cusparse | cusparse_default | cusparse_csr_alg{1,2,3}
 //   cusparse_col | cusparse_col_default | cusparse_col_csr_alg{1,2,3}   (G10) the same on column-major B and C, fp32 only:
 //                                          preprocess_ms = the B transpose (+ ALG3 preprocessing), the timed launch is the bare
@@ -213,6 +219,7 @@ bool parse_crc(const std::string& t, KernelConfig& c) {
     else if (std::sscanf(rest.c_str(), "_mpf%d%n", &v, &m) == 1) { c.merge = v; c.mfix = true; }
     else if (std::sscanf(rest.c_str(), "_mpa%d%n", &v, &m) == 1) { c.merge = v; c.matomic = true; }
     else if (std::sscanf(rest.c_str(), "_mp%d%n", &v, &m) == 1) c.merge = v;
+    else if (std::sscanf(rest.c_str(), "_pp%d%n", &v, &m) == 1) c.pipe = v;
     else return false;
     rest = rest.substr(size_t(m));
   }
@@ -241,6 +248,10 @@ std::vector<Variant> parse_variants(const std::string& spec) {
       out.push_back({Kind::Rulebook, 0, {}, 0, "rulebook"});
     } else if (t == "auto") {
       out.push_back({Kind::Auto, 0, {}, 0, "auto"});
+    } else if (t == "auto_pp1" || t == "auto_pp2" || t == "auto_pp3") {  // O2: auto's choice with the pipe knob set
+      Variant pv{Kind::Auto, 0, {}, 0, t};
+      pv.cfg.pipe = t.back() - '0';
+      out.push_back(pv);
     } else if (t == "sputnik") {
 #if GESPMM_HAVE_SPUTNIK
       Variant sv{Kind::External, 0, {}, 0, "sputnik"};
@@ -1009,11 +1020,11 @@ struct Bench {
     }
 
     if (!o.trace.empty()) {  // per-warp timelines (I-10); no timing rows
-      if (v.kind == Kind::Ours && v.cfg.crc && !v.cfg.split && !v.cfg.bins && !v.cfg.merge && v.cfg.sub == 32) {
+      if (v.kind == Kind::Ours && v.cfg.crc && !v.cfg.split && !v.cfg.bins && !v.cfg.merge && v.cfg.sub == 32 && v.cfg.pipe == 0) {
         for (int sw = 0; sw < 2; ++sw) write_trace(v, N, d_B, d_C, sw);
         r.timing_mode = "trace";
         csv->write(r);
-      } else if (v.kind == Kind::Ours && v.cfg.merge && !v.cfg.matomic && !v.cfg.mfix && !v.cfg.swizzle &&
+      } else if (v.kind == Kind::Ours && v.cfg.merge && !v.cfg.matomic && !v.cfg.mfix && !v.cfg.swizzle && v.cfg.pipe == 0 &&
                  kernels::pick_merge_traced(v.cfg.cf, v.cfg.rpb, v.cfg.vec, v.cfg.sub)) {
         write_merge_trace(v, N, d_B, d_C);  // merge path, fused, SUB 32 (sw0 only)
         r.timing_mode = "trace";
@@ -1249,7 +1260,12 @@ int main(int argc, char** argv) {
         KernelConfig acfg{true, merge ? rc.merge.cf : sc.cf, merge ? rc.merge.rpb : sc.rpb, merge ? rc.merge.vec : sc.vec, true, false};
         acfg.sub = merge ? rc.merge.sub : sc.sub;
         if (merge) acfg.merge = rc.items;  // the plan is built on demand (merge_plan)
-        add(Variant{Kind::Ours, 0, acfg, 0, "auto", b.feat_ms + auto_ms});
+        acfg.pipe = v.cfg.pipe;  // O2: auto_ppP
+        if (acfg.pipe != 0 && !config_valid(acfg, N)) {
+          std::fprintf(stderr, "auto_pp%d: %s has no pipe kernel at N=%d, skipped\n", acfg.pipe, acfg.name().c_str(), N);
+          continue;
+        }
+        add(Variant{Kind::Ours, 0, acfg, 0, v.label, b.feat_ms + auto_ms});
         continue;
       }
       if (v.kind != Kind::Selector) {
@@ -1277,7 +1293,7 @@ int main(int argc, char** argv) {
           std::fprintf(stderr, "note: %s has no max aggregation, skipped under --op max\n", v.label.c_str());
           continue;
         }
-        if (v.kind != Kind::Ours || !v.cfg.crc) continue;
+        if (v.kind != Kind::Ours || !v.cfg.crc || v.cfg.pipe != 0) continue;  // no pipe kernels under max
         v.cfg.max = true;
         v.cfg.sub = 32;
         v.cfg.split = false;
@@ -1302,7 +1318,7 @@ int main(int argc, char** argv) {
           continue;
         }
         if (v.kind == Kind::Ours) {
-          if (!v.cfg.crc) continue;
+          if (!v.cfg.crc || v.cfg.pipe != 0) continue;  // no pipe kernels in fp16
           v.cfg.half = true;
           v.cfg.sub = 32;
           v.cfg.split = false;
