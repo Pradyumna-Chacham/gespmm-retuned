@@ -29,6 +29,7 @@ REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 RAW = os.path.join(REPO, "results", "raw")
 OUT = os.path.join(REPO, "results", "analysis_o5")
 TYPES = (("f16", "O5h"), ("bf16", "O5b"))
+RULES = ["auto", "auto_vx2"]
 REAL = ("gnn", "snap")
 TARGET = 1.3
 
@@ -73,12 +74,13 @@ def best_of(df: pd.DataFrame, prefix: str) -> pd.DataFrame:
     return s.loc[i].set_index(["matrix", "N"])[["time_ms_med", "time_ms_cv"]]
 
 
-def cells_for(tname: str, df: pd.DataFrame, base: pd.DataFrame) -> pd.DataFrame:
-    a = df[df.variant == f"auto_{tname}"].groupby(["matrix", "N"]).agg(
+def cells_for(tname: str, df: pd.DataFrame, base: pd.DataFrame, rule: str = "auto") -> pd.DataFrame:
+    a = df[df.variant == f"{rule}_{tname}"].groupby(["matrix", "N"]).agg(
         auto=("time_ms_med", "min"), auto_cv=("time_ms_cv", "min"), kernel=("kernel", "first")).reset_index()
     cus = best_of(df, f"cusparse_{tname}").rename(columns={"time_ms_med": "cus", "time_ms_cv": "cus_cv"})
     a = a.join(cus, on=["matrix", "N"]).join(base, on=["matrix", "N"])
     a["type"] = tname
+    a["rule"] = rule  # auto: fp32 auto's config as is; auto_vx2: VEC doubled (O5, bench header)
     a["family"] = a.matrix.map(load.family)
     a["merge"] = a.kernel.astype(str).eq("merge")
     a["gain_cus"] = a.cus / a.auto
@@ -187,7 +189,10 @@ def main() -> None:
         if df.empty:
             print(f"no CSVs in {os.path.join(RAW, exp)}")
             continue
-        cs.append(cells_for(tname, df, base))
+        for rule in RULES:
+            x = cells_for(tname, df, base, rule)
+            if len(x):
+                cs.append(x)
     gcn = gcn_section()
     if not cs and not gcn:
         return
@@ -200,19 +205,29 @@ def main() -> None:
               "(> 1: the 2-byte run is faster), tie floor 2 % (R0). W / T / L: auto_T better / tie / worse. "
               "`merge path` = cells where auto_T ran the merge kernel (`kernel` column).", ""]
         for tname, _ in TYPES:
-            g = c[c.type == tname]
-            if g.empty:
-                continue
-            L += [f"## {tname}: {g.matrix.nunique()} matrices, {len(g)} cells", ""]
-            L += sections(g, tname, "gain_cus", "wtl_cus", f"auto_{tname} vs best cusparse_{tname} (same run)")
-            L += sections(g, tname, "gain_f32", "wtl_f32", f"auto_{tname} vs fp32 auto (cross run)")
+            for rule in RULES:
+                g = c[(c.type == tname) & (c.rule == rule)]
+                if g.empty:
+                    continue
+                L += [f"## {rule}_{tname}: {g.matrix.nunique()} matrices, {len(g)} cells", ""]
+                L += sections(g, tname, "gain_cus", "wtl_cus", f"{rule}_{tname} vs best cusparse_{tname} (same run)")
+                L += sections(g, tname, "gain_f32", "wtl_f32", f"{rule}_{tname} vs fp32 auto (cross run)")
+            # same-run head-to-head of the two lowp rules: auto_T time / auto_vx2_T time (> 1: vx2 faster)
+            a = c[(c.type == tname) & (c.rule == "auto")].set_index(["matrix", "N"])
+            v = c[(c.type == tname) & (c.rule == "auto_vx2")].set_index(["matrix", "N"])
+            if len(a) and len(v):
+                r = (a.auto / v.auto).dropna()
+                L += [f"### auto_{tname} time / auto_vx2_{tname} time (same run, > 1: VEC doubling faster)", "",
+                      f"all {gmean(r):.3f} over {len(r)} cells; N >= 128 {gmean(r[r.index.get_level_values('N') >= 128]):.3f}; "
+                      f"cells faster by > 2 %: {(r > 1.02).sum()}, slower by > 2 %: {(r < 1 / 1.02).sum()}", ""]
         L += [f"## Acceptance (GPU.md O5: 2-byte `auto` >= {TARGET}x fp32 `auto` at N >= 128, geomean)", ""]
         for tname, _ in TYPES:
-            g = c[(c.type == tname) & (c.N >= 128)]
-            if g.empty:
-                continue
-            x = gmean(g.gain_f32)
-            L += [f"- {tname}: geomean {x:.3f} over {g.gain_f32.notna().sum()} cells (>= {TARGET}? {'yes' if x >= TARGET else 'no'})"]
+            for rule in RULES:
+                g = c[(c.type == tname) & (c.rule == rule) & (c.N >= 128)]
+                if g.empty:
+                    continue
+                x = gmean(g.gain_f32)
+                L += [f"- {rule}_{tname}: geomean {x:.3f} over {g.gain_f32.notna().sum()} cells (>= {TARGET}? {'yes' if x >= TARGET else 'no'})"]
         L += [""]
     L += gcn
     with open(os.path.join(OUT, "SUMMARY.md"), "w") as f:

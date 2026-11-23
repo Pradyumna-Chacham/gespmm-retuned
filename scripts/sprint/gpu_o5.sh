@@ -12,7 +12,7 @@ mkdir -p logs
 MAN="$HOME/gespmm-data/manifests/nov2026/all.txt"  # the O2 manifest (118 matrices)
 # A fixed merge config (MODE 0, CF 2 / RPB 4 / VEC 1 / SUB 32, 32 items), so the merge kernel runs on every smoke matrix.
 M=crc_cf2_rpb4_v1_ldg1_sw0_mp32
-SV="cusparse,auto,crc_cf2_rpb4_v1_ldg1_sw0,$M"
+SV="cusparse,auto,auto_vx2,crc_cf2_rpb4_v1_ldg1_sw0,$M"
 
 # Python block run inside the build job (double quotes only, no backslashes or dollar signs).
 read -r -d '' SMOKEPY <<'EOF' || true
@@ -51,9 +51,9 @@ $SMOKE")
     echo "O5 build ${j%%;*}" ;;
   full)
     n=$(wc -l < "$MAN")
-    a=$(EXP=O5h EXTRA="--precision f16" MANIFEST="$MAN" BUILD=build-arc VARIANTS="cusparse,auto" NS="64,128,512,32" \
+    a=$(EXP=O5h EXTRA="--precision f16" MANIFEST="$MAN" BUILD=build-arc VARIANTS="cusparse,auto,auto_vx2" NS="64,128,512,32" \
         sbatch --parsable --export=ALL --array="0-$((n - 1))%9" -J gespmm-O5h scripts/slurm/gpu_array.sbatch)
-    b=$(EXP=O5b EXTRA="--precision bf16" MANIFEST="$MAN" BUILD=build-arc VARIANTS="cusparse,auto" NS="64,128,512,32" \
+    b=$(EXP=O5b EXTRA="--precision bf16" MANIFEST="$MAN" BUILD=build-arc VARIANTS="cusparse,auto,auto_vx2" NS="64,128,512,32" \
         sbatch --parsable --export=ALL --array="0-$((n - 1))%9" -J gespmm-O5b scripts/slurm/gpu_array.sbatch)
     echo "O5h ${a%%;*}  O5b ${b%%;*}" ;;
   gcn)

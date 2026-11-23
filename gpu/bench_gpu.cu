@@ -80,6 +80,9 @@
 //   auto_pp1 | auto_pp2 | auto_pp3         (O2) auto's choice with the pipe knob P; skipped (one stderr line, no row) at an
 //                                          N where the choice has no pipe kernel (e.g. sub-warp at N <= 32); not with
 //                                          --op max / --precision f16|bf16. --autotune does not add pipe configs
+//   auto_vx2                               (O5) --precision f16|bf16 only: auto's choice with VEC doubled (capped at 4,
+//                                          kept when that kernel doesn't exist), so a lane loads as many bytes as in
+//                                          fp32; labelled auto_vx2_f16 / auto_vx2_bf16; skipped with a note in fp32
 //   cusparse | cusparse_default | cusparse_csr_alg{1,2,3}
 //   cusparse_col | cusparse_col_default | cusparse_col_csr_alg{1,2,3}   (G10) the same on column-major B and C, fp32 only:
 //                                          preprocess_ms = the B transpose (+ ALG3 preprocessing), the timed launch is the bare
@@ -256,6 +259,8 @@ std::vector<Variant> parse_variants(const std::string& spec) {
       out.push_back({Kind::Rulebook, 0, {}, 0, "rulebook"});
     } else if (t == "auto") {
       out.push_back({Kind::Auto, 0, {}, 0, "auto"});
+    } else if (t == "auto_vx2") {  // O5: lowp auto with VEC doubled (resolved in the lowp rewrite)
+      out.push_back({Kind::Auto, 0, {}, 0, "auto_vx2"});
     } else if (t == "auto_pp1" || t == "auto_pp2" || t == "auto_pp3") {  // O2: auto's choice with the pipe knob set
       Variant pv{Kind::Auto, 0, {}, 0, t};
       pv.cfg.pipe = t.back() - '0';
@@ -467,8 +472,10 @@ constexpr int kColdReps = 20;
 // fp16 runs: C is rounded to half (2^-11 of |c| <= sum|a*b|) and cuSPARSE also rounds A's values (another
 // 2^-11 of sum|a*b|), so the tolerance grows by 1.5e-3 * sum|a*b| (> 2^-10).
 constexpr double kHalfRelTol = 1.5e-3;
-// bf16 runs: the same argument with the unit roundoff 2^-9 (3 * 2^-9 = 5.9e-3, 6e-3 with the same small margin).
-constexpr double kBf16RelTol = 6e-3;
+// bf16 runs: the same argument with bf16's unit roundoff 2^-8 (8 significand bits): C rounding and cuSPARSE's A
+// rounding are each <= 2^-8 of sum|a*b|, so 3 * 2^-8 = 1.17e-2 keeps fp16's margin (O5 job 346263: cuSPARSE bf16
+// failed the earlier 6e-3, which assumed 2^-9).
+constexpr double kBf16RelTol = 1.2e-2;
 
 // Evicts L2 by reading a buffer twice its size. Read-only, so it leaves clean lines behind and the
 // timed kernel pays no write-back of flush data; the conditional store keeps the loads alive.
@@ -1314,6 +1321,10 @@ int main(int argc, char** argv) {
         continue;
       }
       if (v.kind == Kind::Auto) {  // R1's merge path (fp32 sum) when it fires, else the kNN selector
+        if (v.label == "auto_vx2" && !o.lowp()) {
+          std::fprintf(stderr, "note: auto_vx2 is for --precision f16 / bf16 only, skipped\n");
+          continue;
+        }
         const auto ta0 = std::chrono::steady_clock::now();
         const rules::RuleChoice rc = rules::select_rule(b.feat, N);
         const SelectedConfig sc = select_config(b.feat, N);
@@ -1396,8 +1407,14 @@ int main(int argc, char** argv) {
           }
           v.cfg.half = o.f16;
           v.cfg.bf16 = o.bf16;
+          if (v.label == "auto_vx2") {  // O5: double VEC (a lane then moves as many bytes as in fp32), if that kernel exists
+            KernelConfig w = v.cfg;
+            w.vec = std::min(2 * w.vec, 4);
+            if (config_valid(w, N)) v.cfg = w;
+          }
           const std::string sel = std::string("_") + prec;
-          v.label = v.label == "selector" ? "selector" + sel : v.label == "rulebook" ? "rulebook" + sel : v.label == "auto" ? "auto" + sel : v.cfg.name();
+          v.label = v.label == "selector" ? "selector" + sel : v.label == "rulebook" ? "rulebook" + sel : v.label == "auto" ? "auto" + sel
+                  : v.label == "auto_vx2" ? "auto_vx2" + sel : v.cfg.name();
         } else if (v.kind == Kind::Cusparse) {
           if (v.col) {
             std::fprintf(stderr, "note: %s is fp32 only, skipped under --precision %s\n", v.label.c_str(), prec);
