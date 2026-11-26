@@ -107,6 +107,18 @@ def build(df: pd.DataFrame, feats: pd.DataFrame) -> Dataset:
     return Dataset(s.dropna(subset=["mean_deg"]), cand, tmap, {(m, int(n)): t for (m, n), t in best.items()})
 
 
+def row_view(ds: Dataset) -> Dataset:
+    """The row-split-only view of a dataset: candidates with items == 0, and the oracle = best row-split time
+    per (matrix, N). The dedicated row model (`row_only` callers) is chosen and fitted on this view."""
+    cand = ds.cand[ds.cand["items"] == 0].drop(columns=["t_oracle", "near"], errors="ignore")
+    best = cand.groupby(["matrix", "N"])["t"].min().rename("t_oracle")
+    cand = cand.join(best, on=["matrix", "N"])
+    cand["near"] = cand["t"] <= cand["t_oracle"] * (1 + NEAR)
+    s = ds.samples.drop(columns=["t_oracle"]).join(best, on=["matrix", "N"]).dropna(subset=["t_oracle"])
+    tmap = {k: t for k, t in ds.tmap.items() if k[6] == 0}
+    return Dataset(s.reset_index(drop=True), cand, tmap, {(m, int(n)): t for (m, n), t in best.items()})
+
+
 def split(samples: pd.DataFrame) -> tuple[set, set]:
     """Held-out split by matrix: test = GNN + R-MAT + every third SNAP graph by mean degree."""
     mats = samples.drop_duplicates("matrix").set_index("matrix")
@@ -431,16 +443,20 @@ def evaluate(ds: Dataset, df: pd.DataFrame, spec: dict | None = None) -> dict:
     if spec is None:
         spec, cv_scores = choose_model(ds, train)
     model = fit_spec(ds, train, spec)
+    rds = row_view(ds)  # dedicated row-split model: own selection, own portfolio, row-split oracle
+    row_spec, row_cv = choose_model(rds, train)
+    row_model = fit_spec(rds, train, row_spec)
     fixed = best_fixed(ds, train)
     port = portfolio(ds, train)  # the 4-config portfolio of the fixed 5-NN baseline
     gt = derive.gpu_table(df).set_index(["matrix", "N"])
     csb = gt["t_cusparse_best"] if "t_cusparse_best" in gt else pd.Series(dtype=float)  # absent without X1/X4 rows
     pl = derive.pooled(df, "gpu", "warm")
     auto_old = pl[pl["variant"] == "auto"].groupby(["matrix", "N"])["t"].median()  # the deployed `auto` of the sweep's build
+    sel_old = pl[pl["variant"] == "selector"].groupby(["matrix", "N"])["t"].median()  # the sweep's own `selector` rows
     rows = []
     te = ds.samples[ds.samples["matrix"].isin(test)]
     knn = knn_choose(ds, set(train), port or [PAPER_DEFAULT], te)
-    row_cfgs = model.predict(te, row_only=True) if isinstance(model, KnnModel) else model.predict(te)
+    row_cfgs = row_model.predict(te)
     for (_, r), cfg, kc, rc in zip(te.iterrows(), model.predict(te), knn, row_cfgs):
         m, n, to = r["matrix"], int(r["N"]), r["t_oracle"]
         mr = model_rule(int(r["K"]), n) if "K" in r and np.isfinite(r["K"]) else clamp(*PAPER_DEFAULT, n)
@@ -449,13 +465,16 @@ def evaluate(ds: Dataset, df: pd.DataFrame, spec: dict | None = None) -> dict:
                "t_fixed": time_of(ds, m, n, clamp(*fixed, n)) if fixed else np.nan,
                "t_knn": time_of(ds, m, n, kc), "t_model": time_of(ds, m, n, mr), "model_cfg": cfg_name(mr),
                "t_cusparse_best": csb.get((m, n), np.nan), "t_selector_row": time_of(ds, m, n, rc),
-               "t_auto_old": auto_old.get((m, n), np.nan), "chosen_row": cfg_name(rc)}
+               "t_auto_old": auto_old.get((m, n), np.nan), "chosen_row": cfg_name(rc),
+               "t_oracle_row": rds.oracle.get((m, n), np.nan), "t_selector_old": sel_old.get((m, n), np.nan)}
         rows.append(rec)
     held = pd.DataFrame(rows)
     held["speedup_cusparse"] = held["t_cusparse_best"] / held["t_selector"]          # deployable `auto` vs best cuSPARSE
     held["speedup_cusparse_auto_old"] = held["t_cusparse_best"] / held["t_auto_old"]  # the old `auto` rows, same cells
-    for k in ("selector", "selector_row", "auto_old", "paper", "fixed", "knn", "model", "cusparse_best"):
+    for k in ("selector", "selector_row", "selector_old", "auto_old", "paper", "fixed", "knn", "model", "cusparse_best"):
         held[f"q_{k}"] = held["t_oracle"] / held[f"t_{k}"]
+    for k in ("selector_row", "selector_old"):  # the same cells against the row-split oracle
+        held[f"qr_{k}"] = held["t_oracle_row"] / held[f"t_{k}"]
     # leave-one-matrix-out cross-validation over every matrix, with the chosen spec
     global _POOL_DS
     _POOL_DS = ds
@@ -469,6 +488,7 @@ def evaluate(ds: Dataset, df: pd.DataFrame, spec: dict | None = None) -> dict:
     is_tree = isinstance(model, TreeModel)
     return {"model": model, "spec": spec, "cv_scores": cv_scores, "clf": model.clf if is_tree else None,
             "train": sorted(train), "test": sorted(test), "held": held, "lomo": lomo, "fixed": fixed,
+            "row_model": row_model, "row_spec": row_spec, "row_cv_scores": row_cv, "row_ds": rds,
             "importance": dict(zip(FEATURES, model.clf.feature_importances_)) if is_tree else {},
             "tree_text": export_text(model.clf, feature_names=FEATURES) if is_tree else "",
             "n_train": int(ds.samples["matrix"].isin(train).sum()), "portfolio": model.port,
@@ -498,7 +518,7 @@ def _tree_body(clf) -> str:
     return "\n".join(lines)
 
 
-def _knn_tables(m: KnnModel) -> str:
+def _knn_tables(m: KnnModel, ns: str = "knn") -> str:
     """The kNN's data as constexpr tables. Doubles are written with repr, which round-trips exactly,
     so C++ computes the same standardized features and distances as KnnModel.predict."""
     f = lambda v: repr(float(v))  # noqa: E731
@@ -506,7 +526,7 @@ def _knn_tables(m: KnnModel) -> str:
     avail = ", ".join(str(sum(1 << b for b in range(N_BUCKETS) if m.avail[j, b])) for j in range(len(m.port)))
     X = ",\n".join(f"    {{{', '.join(f(v) for v in row)}}}" for row in m.X)
     Q = "\n".join(f"    {{{', '.join(f(v) if np.isfinite(v) else '-1.0' for v in row)}}},  // {nm}" for row, nm in zip(m.Q, m.names))
-    return f"""namespace knn {{
+    return f"""namespace {ns} {{
 inline constexpr int kK = {m.k};          // neighbours
 inline constexpr int kP = {len(m.port)};          // portfolio members
 inline constexpr int kN = {len(m.X)};        // training samples (matrix, N)
@@ -524,7 +544,7 @@ inline constexpr double kX[kN][{len(FEATURES)}] = {{
 inline constexpr double kQ[kN][kP] = {{
 {Q}
 }};
-{_KNN_VOTE}}}  // namespace knn
+{_KNN_VOTE}}}  // namespace {ns}
 """
 
 
@@ -590,7 +610,7 @@ inline int vote(const int* idx, int n, int bucket, bool use_mask, bool row_only)
 """
 
 
-def to_cpp(mdl, meta: dict, trained_on: list | None = None, model: str = "all") -> str:
+def to_cpp(mdl, meta: dict, trained_on: list | None = None, model: str = "all", row_mdl=None) -> str:
     is_tree = isinstance(mdl, TreeModel)
     decl = "\n".join(f"  const double {k} = {v};" for k, v in FEATURE_EXPR.items())
     info = "\n".join(f"//   {k}: {v}" for k, v in meta.items())
@@ -603,6 +623,10 @@ def to_cpp(mdl, meta: dict, trained_on: list | None = None, model: str = "all") 
                 "// (CF, RPB, VEC, SUB, ITEMS) from cheap matrix features (decision log D-150, SEL2): ITEMS > 0 runs the merge path with\n"
                 "// that segment size, 0 is a row split.")
         tables, body = _knn_tables(mdl), _KNN_BODY
+        if row_mdl is not None:  # dedicated row-split model (items == 0 members only), used when row_only
+            tables += "\n// dedicated row-split model: its own training samples, quality table (against the row-split oracle) and portfolio\n"
+            tables += _knn_tables(row_mdl, "knn_row")
+            body = ("  if (row_only) {\n" + _KNN_BODY.replace("knn::", "knn_row::") + "\n  }\n" + _KNN_BODY)
     return f"""// GENERATED by scripts/analysis/train_selector.py. Do not edit by hand; re-run the script.
 //
 // {what} LDG is on and swizzle off, like the autotune grid it
@@ -646,7 +670,7 @@ inline SelectedConfig clamp_config(SelectedConfig c, int N) {{
 }}
 
 {tables}
-// row_only: vote among the row-split members only (the `selector` variant, max aggregation, callers without merge path).
+// row_only: vote with the dedicated row-split model (the `selector` variant, max aggregation, callers without merge path).
 inline SelectedConfig select_config(const Features& f, int N, bool row_only = false) {{
 {decl}
 {body}
@@ -656,15 +680,18 @@ inline SelectedConfig select_config(const Features& f, int N, bool row_only = fa
 """
 
 
-def test_cases_cpp(mdl, rows: pd.DataFrame) -> str:
+def test_cases_cpp(mdl, rows: pd.DataFrame, row_mdl=None) -> str:
     """C++ initializer list of (features, N, row_only, expected cfg) for tests/test_selector.cpp: every
     sample with both row_only values, plus a few off-grid widths (they hit every N bucket edge case)."""
     extra = rows.drop_duplicates("matrix").head(4)
-    probes = pd.concat([extra.assign(N=n) for n in (24, 100, 300)])
+    probes = pd.concat([extra.assign(N=n) for n in (8, 24, 48, 100, 200, 300)])  # one per N bucket, off the grid
     lines = []
     for r_only in (False, True):
         for part in (rows, probes):
-            preds = mdl.predict(part, row_only=r_only) if isinstance(mdl, KnnModel) else mdl.predict(part)
+            if r_only and row_mdl is not None:
+                preds = row_mdl.predict(part)
+            else:
+                preds = mdl.predict(part, row_only=r_only) if isinstance(mdl, KnnModel) else mdl.predict(part)
             for (_, r), cfg in zip(part.iterrows(), preds):
                 lines.append(f"    {{{float(r['mean_deg'])!r}, {float(r['cov'])!r}, {float(r['frac_lt32'])!r}, {int(r['M'])}, {int(r['N'])}, "
                              f"{'true' if r_only else 'false'}, {{{cfg[0]}, {cfg[1]}, {cfg[2]}, {cfg[3]}, {cfg[4]}}}}},  // {r['matrix']}")

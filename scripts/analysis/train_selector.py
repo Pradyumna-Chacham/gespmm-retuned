@@ -60,18 +60,23 @@ def main() -> int:
     all_mats = set(ds.samples["matrix"])
     seen = all_mats if a.model == "all" else set(ev["train"])
     final = selector.fit_spec(ds, seen, ev["spec"])
+    final_row = selector.fit_spec(ev["row_ds"], seen, ev["row_spec"])  # the dedicated row-split model (row_only)
     cv = sorted(ev["cv_scores"], key=lambda x: -x[1])
     meta = selector.meta_dict(ev, df)
     meta["deployed model"] = (f"{selector.spec_name(ev['spec'])}, chosen by leave-one-matrix-out CV on the training matrices "
                               f"({cv[0][1]:.3f}; next best: {selector.spec_name(cv[1][0])} {cv[1][1]:.3f}), "
                               f"trained on {'all ' + str(len(all_mats)) + ' matrices' if a.model == 'all' else 'the ' + str(len(seen)) + ' training-split matrices'}")
     meta["portfolio"] = ", ".join(selector.cfg_name(c) for c in final.port)
+    rcv = sorted(ev["row_cv_scores"], key=lambda x: -x[1])
+    meta["row-only model"] = (f"{selector.spec_name(ev['row_spec'])} over row-split configs against the row-split oracle, chosen by "
+                              f"leave-one-matrix-out CV on the training matrices ({rcv[0][1]:.3f}); portfolio: "
+                              + ", ".join(selector.cfg_name(c) for c in final_row.port))
 
     os.makedirs(os.path.dirname(os.path.abspath(a.header)), exist_ok=True)
     with open(a.header, "w") as f:
-        f.write(selector.to_cpp(final, meta, sorted(seen), a.model))
+        f.write(selector.to_cpp(final, meta, sorted(seen), a.model, final_row))
     with open(a.cases, "w") as f:
-        f.write(selector.test_cases_cpp(final, ds.samples))
+        f.write(selector.test_cases_cpp(final, ds.samples, final_row))
 
     os.makedirs(a.out, exist_ok=True)
     import json
@@ -91,7 +96,8 @@ def main() -> int:
     lines = ["# Selector report", ""] + [f"- **{k}:** {v}" for k, v in meta.items()] + ["", "## Held-out matrices", "",
              f"Test matrices: {', '.join(ev['test'])}", "", "| policy | geomean t_oracle / t_chosen [95% CI] | worst |", "|---|---|---|"]
     for k, label in (("selector", f"learned model, merge members allowed = `auto` ({selector.spec_name(ev['spec'])})"),
-                     ("selector_row", "the same model, row-split members only = `selector`"),
+                     ("selector_row", f"dedicated row-split model = `selector` ({selector.spec_name(ev['row_spec'])})"),
+                     ("selector_old", "old `selector` (the sweep's own `selector` rows, same cells)"),
                      ("auto_old", "old `auto` (R1 merge config, else 3-NN over row splits; the sweep's own `auto` rows)"), ("fixed", f"best single config on train {ev['fixed']}"),
                      ("paper", "paper default (CF 2, RPB 8, VEC 1)"), ("knn", f"k-nearest neighbours (k = {selector.KNN_K}) over the portfolio"),
                      ("model", "traffic-model rule (widest slice that fits half the L2)"), ("cusparse_best", "best cuSPARSE algorithm")):
@@ -109,6 +115,10 @@ def main() -> int:
         f"held-out `auto` speedup over best cuSPARSE (geomean t_cusparse_best / t_auto; the deployable estimate), all: {sp(h['speedup_cusparse']):.3f}, real graphs: {sp(h[real]['speedup_cusparse']):.3f}",
         f"same cells, old `auto` rows: all {sp(h['speedup_cusparse_auto_old']):.3f}, real graphs {sp(h[real]['speedup_cusparse_auto_old']):.3f}"
         f" (cells with an old `auto` row: {int(h['t_auto_old'].notna().sum())} of {len(h)})",
+        f"held-out row model (`selector`) vs the all-config oracle: all {stats.geomean(h['q_selector_row']):.3f}, real {stats.geomean(h[real]['q_selector_row']):.3f}; "
+        f"vs the row-split oracle: all {stats.geomean(h['qr_selector_row']):.3f}, real {stats.geomean(h[real]['qr_selector_row']):.3f}",
+        f"old `selector` rows (same cells; {int(h['t_selector_old'].notna().sum())} of {len(h)} have one) vs the all-config oracle: all {stats.geomean(h['q_selector_old'].dropna()):.3f}, "
+        f"real {stats.geomean(h[real]['q_selector_old'].dropna()):.3f}; vs the row-split oracle: all {stats.geomean(h['qr_selector_old'].dropna()):.3f}, real {stats.geomean(h[real]['qr_selector_old'].dropna()):.3f}",
         f"held-out geomean t_oracle/t_chosen, row-only model (`selector`): all {stats.geomean(h['q_selector_row']):.3f}, real {stats.geomean(h[real]['q_selector_row']):.3f}; "
         f"old `auto`: all {stats.geomean(h['q_auto_old']):.3f}, real {stats.geomean(h[real]['q_auto_old']):.3f}",
     ]
@@ -119,7 +129,7 @@ def main() -> int:
               "", "## Deployed model", "", "```", deployed_text, "```"]
     with open(os.path.join(a.out, "report.md"), "w") as f:
         f.write("\n".join(lines) + "\n")
-    print("\n".join(lines[:26] + [""] + summary))
+    print("\n".join(lines[:28] + [""] + summary))
     print(f"portfolio: {meta['portfolio']}")
     return 0
 

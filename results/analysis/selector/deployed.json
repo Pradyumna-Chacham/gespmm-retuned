@@ -2,8 +2,8 @@
  "model": "all",
  "spec": {
   "kind": "knn",
-  "P": 6,
-  "k": 3
+  "P": 10,
+  "k": 5
  },
  "trained_on": [
   "CollegeMsg",

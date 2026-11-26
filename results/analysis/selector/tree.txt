@@ -1,1 +1,1 @@
-3-NN over 6 configs (crc_cf2_rpb8_v1_ldg1_sw0, crc_cf1_rpb4_v1_ldg1_sw0_sub16, crc_cf1_rpb1_v2_ldg1_sw0, crc_cf2_rpb4_v2_ldg1_sw0_sub8, crc_cf1_rpb1_v1_ldg1_sw0_sub16, crc_cf2_rpb2_v1_ldg1_sw0_sub16); 705 training samples
+5-NN over 9 configs (crc_cf2_rpb8_v1_ldg1_sw0, crc_cf2_rpb4_v2_ldg1_sw0_sub8_mp32, crc_cf1_rpb2_v1_ldg1_sw0, crc_cf2_rpb4_v4_ldg1_sw0_mp32, crc_cf2_rpb2_v1_ldg1_sw0_sub16_mp128, crc_cf2_rpb2_v1_ldg1_sw0_sub8, crc_cf2_rpb1_v4_ldg1_sw0, crc_cf2_rpb4_v2_ldg1_sw0_mp128, crc_cf2_rpb4_v1_ldg1_sw0_sub16); 705 training samples

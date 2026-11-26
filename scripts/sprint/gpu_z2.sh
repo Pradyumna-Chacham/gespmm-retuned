@@ -3,8 +3,11 @@
 #   bash scripts/sprint/gpu_z2.sh sweep     Z2: a fixed list of row-split and merge-path candidates, timed on every
 #                                           (matrix, N) with cusparse / auto / selector / rulebook in the same process,
 #                                           so the new portfolio selector trains on complete measurements
-#   bash scripts/sprint/gpu_z2.sh confirm   Z3: after retraining and rebuilding, the deployed auto / selector /
-#                                           rulebook against cuSPARSE, same run, on all 118
+#   bash scripts/sprint/gpu_z2.sh build     rebuild build-arc in a Slurm job (+ ctest kernels / smoke / selector)
+#   [DEP=<jobid>] bash scripts/sprint/gpu_z2.sh confirm
+#                                           Z3: after retraining and rebuilding, the deployed auto / selector /
+#                                           rulebook against cuSPARSE, same run, on all 118; Z3b: bf16 auto and
+#                                           auto_vx2 on the new selector. DEP adds --dependency=afterok:DEP
 # (ARC login node, after scripts/sync_arc.sh; submits only)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -39,10 +42,22 @@ case "${1:-}" in
     a=$(EXP=Z2 MANIFEST="$MAN" BUILD=build-arc VARIANTS="cusparse,auto,selector,rulebook$C" NS="$NS" \
         sbatch --parsable --export=ALL --array="0-$((n - 1))%9" -J gespmm-Z2 scripts/slurm/gpu_array.sbatch)
     echo "Z2 ${a%%;*}" ;;
+  build)
+    j=$(sbatch --parsable -J gespmm-Z2build -p rtx5060ti16g -N 1 --exclusive -t 01:00:00 -o logs/z2build_%j.out --wrap "
+set -euo pipefail
+source scripts/env_arc.sh >/dev/null 2>&1
+bash scripts/arc/build.sh
+ctest --test-dir build-arc --output-on-failure -R \"kernels|smoke|selector\"")
+    echo "Z2 build ${j%%;*}" ;;
   confirm)
     n=$(wc -l < "$MAN")
+    dep=()
+    [ -n "${DEP:-}" ] && dep=(--dependency="afterok:$DEP")
     a=$(EXP=Z3 MANIFEST="$MAN" BUILD=build-arc VARIANTS="cusparse,auto,selector,rulebook" NS="$NS" \
-        sbatch --parsable --export=ALL --array="0-$((n - 1))%9" -J gespmm-Z3 scripts/slurm/gpu_array.sbatch)
-    echo "Z3 ${a%%;*}" ;;
-  *) sed -n '2,8p' "$0"; exit 2 ;;
+        sbatch --parsable --export=ALL "${dep[@]}" --array="0-$((n - 1))%9" -J gespmm-Z3 scripts/slurm/gpu_array.sbatch)
+    b=$(EXP=Z3b EXTRA="--precision bf16" MANIFEST="$MAN" BUILD=build-arc VARIANTS="cusparse,auto,auto_vx2" \
+        NS="64,128,512,32" sbatch --parsable --export=ALL "${dep[@]}" --array="0-$((n - 1))%9" -J gespmm-Z3b \
+        scripts/slurm/gpu_array.sbatch)
+    echo "Z3 ${a%%;*}  Z3b ${b%%;*}" ;;
+  *) sed -n '2,11p' "$0"; exit 2 ;;
 esac

@@ -1,25 +1,17 @@
 model,cv_train
-3-NN over a portfolio of up to 6 configs,0.9412901278764638
-5-NN over a portfolio of up to 6 configs,0.9405621219215863
-9-NN over a portfolio of up to 6 configs,0.9317778757871662
-3-NN over a portfolio of up to 4 configs,0.9232266233908544
-5-NN over a portfolio of up to 4 configs,0.9207839990017176
-9-NN over a portfolio of up to 4 configs,0.9191051407088636
-1-NN over a portfolio of up to 6 configs,0.9167387399803277
-tree depth 5 (cost-weighted) over a portfolio of up to 6 configs,0.9090908638407841
-tree depth 4 over a portfolio of up to 6 configs,0.9081807105523363
-tree depth 5 over a portfolio of up to 6 configs,0.9065653704081041
-1-NN over a portfolio of up to 4 configs,0.9064966712850295
-tree depth 4 (cost-weighted) over a portfolio of up to 4 configs,0.9012890609497077
-tree depth 3 over a portfolio of up to 6 configs,0.8966377284863524
-tree depth 5 (cost-weighted) over a portfolio of up to 4 configs,0.8956397321275616
-tree depth 5 over a portfolio of up to 4 configs,0.893374422542024
-tree depth 3 over a portfolio of up to 4 configs,0.8858528180858144
-tree depth 2 (cost-weighted) over a portfolio of up to 4 configs,0.8841273219061984
-tree depth 4 over a portfolio of up to 4 configs,0.878198979828048
-tree depth 3 (cost-weighted) over a portfolio of up to 4 configs,0.8712415152516523
-tree depth 4 (cost-weighted) over a portfolio of up to 6 configs,0.8709376818107648
-tree depth 3 (cost-weighted) over a portfolio of up to 6 configs,0.8671251537538273
-tree depth 2 over a portfolio of up to 6 configs,0.842486992914939
-tree depth 2 over a portfolio of up to 4 configs,0.8341083663717531
-tree depth 2 (cost-weighted) over a portfolio of up to 6 configs,0.8120236392359603
+5-NN over a portfolio of up to 10 configs,0.922626053774805
+5-NN over a portfolio of up to 8 configs,0.9221865869512205
+3-NN over a portfolio of up to 10 configs,0.9219704031553901
+3-NN over a portfolio of up to 8 configs,0.9217968840342878
+9-NN over a portfolio of up to 10 configs,0.9184777589163913
+3-NN over a portfolio of up to 6 configs,0.9181389272423057
+9-NN over a portfolio of up to 8 configs,0.918077934425021
+5-NN over a portfolio of up to 6 configs,0.9175928810520356
+9-NN over a portfolio of up to 6 configs,0.9145927094600442
+3-NN over a portfolio of up to 4 configs,0.904111503765842
+5-NN over a portfolio of up to 4 configs,0.9030301780677077
+9-NN over a portfolio of up to 4 configs,0.9019586407245047
+1-NN over a portfolio of up to 6 configs,0.8986357395237496
+1-NN over a portfolio of up to 10 configs,0.8961649676848534
+1-NN over a portfolio of up to 8 configs,0.8953184235449256
+1-NN over a portfolio of up to 4 configs,0.8862240722556196
