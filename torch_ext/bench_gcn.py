@@ -328,7 +328,7 @@ def main():
                             inp = None
                             with open(a.loss_curve, "a") as f:
                                 f.writelines(f"{name},{hidden},{backend},{bprec},{i + 1},{v!r},{sd}\n" for i, v in enumerate(curve))
-                    cfg = (g.A.config(hidden, resolve(backend, hidden), bprec != "f32")
+                    cfg = (g.A.config(hidden, resolve(backend, hidden), bprec != "f32", bprec == "bf16")
                            if backend != "torch_sparse" and backend not in EXTERNAL else ("", "", "", "", ""))
                     rows.append({"ts": f"{dt.datetime.now():%Y-%m-%dT%H:%M:%S}", "host": socket.gethostname(), "device": dev,
                                  "exp_id": a.exp, "git_commit": commit, "torch": torch.__version__, "graph": name, "nodes": n,

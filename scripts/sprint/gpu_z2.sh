@@ -4,6 +4,7 @@
 #                                           (matrix, N) with cusparse / auto / selector / rulebook in the same process,
 #                                           so the new portfolio selector trains on complete measurements
 #   bash scripts/sprint/gpu_z2.sh build     rebuild build-arc in a Slurm job (+ ctest kernels / smoke / selector)
+#   bash scripts/sprint/gpu_z2.sh lpbuild   rebuild + bf16 smoke (auto vs auto_vx2 / auto_v1) + PyTorch op test (D-197)
 #   [DEP=<jobid>] bash scripts/sprint/gpu_z2.sh confirm
 #                                           Z3: after retraining and rebuilding, the deployed auto / selector /
 #                                           rulebook against cuSPARSE, same run, on all 118; Z3b: bf16 auto and
@@ -49,6 +50,22 @@ source scripts/env_arc.sh >/dev/null 2>&1
 bash scripts/arc/build.sh
 ctest --test-dir build-arc --output-on-failure -R \"kernels|smoke|selector\"")
     echo "Z2 build ${j%%;*}" ;;
+  lpbuild)  # D-197: rebuild with doubled VEC as the lowp auto default; bf16 smoke (auto_bf16 must equal auto_vx2_bf16)
+            # and the PyTorch op test (builds the extension against this tree)
+    j=$(sbatch --parsable -J gespmm-lpbuild -p rtx5060ti16g -N 1 --exclusive -t 01:30:00 -o logs/lpbuild_%j.out --wrap "
+set -euo pipefail
+source scripts/env_arc.sh >/dev/null 2>&1
+bash scripts/arc/build.sh
+ctest --test-dir build-arc --output-on-failure -R \"kernels|smoke|selector\"
+rm -rf results/raw/LP_smoke
+mkdir -p results/raw/LP_smoke
+for m in cora web-Google roadNet-CA wiki-Talk; do
+  p=\$(grep -m1 \"/\$m\\.csrbin\$\" $MAN)
+  ./build-arc/bench_gpu --matrix \"\$p\" --N 32,128,512 --variants cusparse,auto,auto_vx2,auto_v1 --timing warm \
+    --exp LP_smoke --precision bf16 --device-name 5060 --out results/raw/LP_smoke/gpu_\$m.csv
+done
+python torch_ext/test_op.py")
+    echo "lpbuild ${j%%;*}" ;;
   confirm)
     n=$(wc -l < "$MAN")
     dep=()
@@ -59,5 +76,5 @@ ctest --test-dir build-arc --output-on-failure -R \"kernels|smoke|selector\"")
         NS="64,128,512,32" sbatch --parsable --export=ALL "${dep[@]}" --array="0-$((n - 1))%9" -J gespmm-Z3b \
         scripts/slurm/gpu_array.sbatch)
     echo "Z3 ${a%%;*}  Z3b ${b%%;*}" ;;
-  *) sed -n '2,11p' "$0"; exit 2 ;;
+  *) sed -n '2,12p' "$0"; exit 2 ;;
 esac

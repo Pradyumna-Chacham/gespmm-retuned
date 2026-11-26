@@ -80,9 +80,11 @@
 //   auto_pp1 | auto_pp2 | auto_pp3         (O2) auto's choice with the pipe knob P; skipped (one stderr line, no row) at an
 //                                          N where the choice has no pipe kernel (e.g. sub-warp at N <= 32); not with
 //                                          --op max / --precision f16|bf16. --autotune does not add pipe configs
-//   auto_vx2                               (O5) --precision f16|bf16 only: auto's choice with VEC doubled (capped at 4,
-//                                          kept when that kernel doesn't exist), so a lane loads as many bytes as in
-//                                          fp32; labelled auto_vx2_f16 / auto_vx2_bf16; skipped with a note in fp32
+//   auto_vx2 | auto_v1                     (O5, D-197) --precision f16|bf16 only. Under f16 / bf16, `auto` itself takes the
+//                                          selector's choice with VEC doubled (capped at 4, kept when that kernel doesn't
+//                                          exist), so a lane loads as many bytes as in fp32; auto_vx2 is the same choice
+//                                          under its O5 label; auto_v1 keeps fp32's VEC (the ablation). Labelled
+//                                          <label>_f16 / <label>_bf16; both skipped with a note in fp32
 //   cusparse | cusparse_default | cusparse_csr_alg{1,2,3}
 //   cusparse_col | cusparse_col_default | cusparse_col_csr_alg{1,2,3}   (G10) the same on column-major B and C, fp32 only:
 //                                          preprocess_ms = the B transpose (+ ALG3 preprocessing), the timed launch is the bare
@@ -260,8 +262,8 @@ std::vector<Variant> parse_variants(const std::string& spec) {
       out.push_back({Kind::Rulebook, 0, {}, 0, "rulebook"});
     } else if (t == "auto") {
       out.push_back({Kind::Auto, 0, {}, 0, "auto"});
-    } else if (t == "auto_vx2") {  // O5: lowp auto with VEC doubled (resolved in the lowp rewrite)
-      out.push_back({Kind::Auto, 0, {}, 0, "auto_vx2"});
+    } else if (t == "auto_vx2" || t == "auto_v1") {  // O5: lowp auto with VEC doubled / kept (resolved in the lowp rewrite)
+      out.push_back({Kind::Auto, 0, {}, 0, t});
     } else if (t == "auto_pp1" || t == "auto_pp2" || t == "auto_pp3") {  // O2: auto's choice with the pipe knob set
       Variant pv{Kind::Auto, 0, {}, 0, t};
       pv.cfg.pipe = t.back() - '0';
@@ -1352,8 +1354,8 @@ int main(int argc, char** argv) {
         continue;
       }
       if (v.kind == Kind::Auto) {  // one kNN over a portfolio that may hold merge-path members (SEL2)
-        if (v.label == "auto_vx2" && !o.lowp()) {
-          std::fprintf(stderr, "note: auto_vx2 is for --precision f16 / bf16 only, skipped\n");
+        if ((v.label == "auto_vx2" || v.label == "auto_v1") && !o.lowp()) {
+          std::fprintf(stderr, "note: %s is for --precision f16 / bf16 only, skipped\n", v.label.c_str());
           continue;
         }
         const auto ta0 = std::chrono::steady_clock::now();
@@ -1441,14 +1443,15 @@ int main(int argc, char** argv) {
           }
           v.cfg.half = o.f16;
           v.cfg.bf16 = o.bf16;
-          if (v.label == "auto_vx2") {  // O5: double VEC (a lane then moves as many bytes as in fp32), if that kernel exists
+          if (v.label == "auto" || v.label == "auto_vx2") {  // O5 / D-197: double VEC (a lane then moves as many bytes as
+                                                             // in fp32), if that kernel exists; auto_v1 keeps it
             KernelConfig w = v.cfg;
             w.vec = std::min(2 * w.vec, 4);
             if (config_valid(w, N)) v.cfg = w;
           }
           const std::string sel = std::string("_") + prec;
           v.label = v.label == "selector" ? "selector" + sel : v.label == "rulebook" ? "rulebook" + sel : v.label == "auto" ? "auto" + sel
-                  : v.label == "auto_vx2" ? "auto_vx2" + sel : v.cfg.name();
+                  : v.label == "auto_vx2" ? "auto_vx2" + sel : v.label == "auto_v1" ? "auto_v1" + sel : v.cfg.name();
         } else if (v.kind == Kind::Cusparse) {
           if (v.col) {
             std::fprintf(stderr, "note: %s is fp32 only, skipped under --precision %s\n", v.label.c_str(), prec);

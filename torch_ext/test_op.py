@@ -17,7 +17,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from csrbin import gcn_normalize, read_csrbin  # noqa: E402
-from gespmm_op import Graph, spmm  # noqa: E402
+from gespmm_op import Graph, clamp_lowp, ext, spmm  # noqa: E402
 
 failures = 0
 
@@ -67,10 +67,17 @@ def check(name, A: sp.csr_matrix, Ns, configs):
         ok = len(r) == 10 and r[0] in (0, 2) and why.startswith("R1 merge" if r[0] == 2 else "R1 row split")
         print(f"  {'ok  ' if ok else 'FAIL'} N={N} rule {r}: {why}")
         failures += not ok
-        want_auto = g.A.config(N, "rulebook") if r[0] == 2 else g.A.config(N, "selector")  # auto = R1's merge, else the kNN
-        ok = g.A.config(N, "auto") == want_auto
-        print(f"  {'ok  ' if ok else 'FAIL'} N={N} auto binding {g.A.config(N, 'auto')}")
+        f = g.A.feats  # auto = the portfolio kNN's pick (SEL2, D-196), selector = the row-split kNN's (clamped)
+        a_cfg, s_cfg = tuple(ext().select(*f[:3], f[3], N, False)), g.A.config(N, "selector")
+        ok = g.A.config(N, "auto") == a_cfg and s_cfg[4] == 0 and ext().valid(*s_cfg, N, 0)
+        print(f"  {'ok  ' if ok else 'FAIL'} N={N} auto binding {g.A.config(N, 'auto')}, selector {s_cfg}")
         failures += not ok
+        for prec, bf in ((1, False), (2, True)):  # lowp auto doubles VEC when that kernel exists (D-197)
+            lp = g.A.config(N, "auto", True, bf)
+            v0 = clamp_lowp(*a_cfg[:4], N)[2] if a_cfg[4] == 0 else a_cfg[2]  # VEC before doubling
+            ok = ext().valid(*lp, N, prec) and lp[2] in (v0, min(2 * v0, 4))
+            print(f"  {'ok  ' if ok else 'FAIL'} N={N} lowp auto ({'bf16' if bf else 'f16'}) {lp}")
+            failures += not ok
         try:
             spmm(g, X, "merge", reduce="max")
             print(f"  FAIL N={N} merge + max did not raise")

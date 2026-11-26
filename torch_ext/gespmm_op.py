@@ -19,7 +19,8 @@ rebuilt when N outgrows it; do not use one Graph on two streams at once. reduce=
 The default config is "auto": one kNN over a portfolio of configs that may include merge-path members
 (include/selector_generated.hpp, trained on sweep Z2); reduce="max" uses the row-split-only selector.
 B may be float32, float16 or bfloat16 (sum only): the output has B's dtype, A's values and every sum stay fp32.
-A lowp row split runs at SUB 32 / CF <= 4 (clamp_lowp); a lowp merge plan is built with lowp=True and cached apart.
+A lowp row split runs at SUB 32 / CF <= 4 (clamp_lowp); a lowp merge plan is built with lowp=True and cached apart;
+under fp16 / bf16 "auto" doubles the chosen VEC (capped at 4) when that kernel exists (D-197).
 The extension is built just-in-time on first use (cached under ~/.cache/torch_extensions).
 """
 from __future__ import annotations
@@ -116,12 +117,17 @@ class _Csr:
         t = lambda a, dt: torch.as_tensor(np.ascontiguousarray(a), dtype=dt, device=device)  # noqa: E731
         return _Csr(t(rowptr, torch.int32), t(colind, torch.int32), t(val, torch.float32), M, K, feats)
 
-    def config(self, n: int, config, lowp: bool = False) -> tuple[int, int, int, int, int]:
+    def config(self, n: int, config, lowp: bool = False, bf16: bool = False) -> tuple[int, int, int, int, int]:
         """(cf, rpb, vec, sub, items) for width n; items 0 = row split, >= 1 = merge path. lowp (fp16 / bf16 B):
-        a row split is clamped to SUB 32 / CF <= 4; merge parameters are unchanged."""
+        a row split is clamped to SUB 32 / CF <= 4; merge parameters are unchanged; "auto" doubles VEC (capped at 4)
+        when that kernel exists (D-197), so a lane moves as many bytes as in fp32."""
         cfg = self._config(n, config)
         if lowp and cfg[4] == 0:
             cfg = (*clamp_lowp(*cfg[:4], n), 0)
+        if lowp and config == "auto":
+            w = (cfg[0], cfg[1], min(2 * cfg[2], 4), cfg[3], cfg[4])
+            if ext().valid(*w, n, 2 if bf16 else 1):
+                cfg = w
         return cfg
 
     def _config(self, n: int, config) -> tuple[int, int, int, int, int]:
@@ -170,7 +176,7 @@ class _Csr:
         elif reduce == "max" and config == "auto":  # merge path has no max kernel: use the selector's row split
             cf, rpb, vec, sub, items = self.config(B.shape[1], "selector")
         else:
-            cf, rpb, vec, sub, items = self.config(B.shape[1], config, lowp)
+            cf, rpb, vec, sub, items = self.config(B.shape[1], config, lowp, B.dtype == torch.bfloat16)
         if items > 0:
             if reduce == "max":
                 raise ValueError("merge path supports reduce='sum' only")

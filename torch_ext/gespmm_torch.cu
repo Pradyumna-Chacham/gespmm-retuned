@@ -205,6 +205,17 @@ std::string explain_rule_py(double mean_deg, double cov, int64_t M, int64_t K, i
   return gespmm::rules::explain_rule(rule_features(mean_deg, cov, M, K), int(N), buf, sizeof buf);
 }
 
+// O5 / D-197: is (cf, rpb, vec, sub, items) a kernel that exists at width N in this precision (0 fp32, 1 f16, 2 bf16)?
+// items > 0 = merge path. The same check spmm / spmm_merge make before launching.
+bool valid_py(int64_t cf, int64_t rpb, int64_t vec, int64_t sub, int64_t items, int64_t N, int64_t prec) {
+  gespmm::KernelConfig cfg{true, int(cf), int(rpb), int(vec), true, false};
+  cfg.sub = int(sub);
+  cfg.merge = int(items);
+  cfg.half = prec == 1;
+  cfg.bf16 = prec == 2;
+  return gespmm::config_valid(cfg, int(N));
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -223,6 +234,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("select", &select_py, "learned selector: [cf, rpb, vec, sub, items] for these features and N (items > 0: merge path; row_only restricts to row split)",
         py::arg("mean_deg"), py::arg("cov"), py::arg("frac_lt32"), py::arg("M"), py::arg("N"),
         py::arg("row_only") = false);
+  m.def("valid", &valid_py, "does this (cf, rpb, vec, sub, items) kernel exist at width N (prec 0 fp32, 1 f16, 2 bf16)?");
   m.def("rule", &rule_py, "rulebook selector: [decomp, items, row cf, rpb, vec, sub, merge cf, rpb, vec, sub]");
   m.def("explain_rule", &explain_rule_py, "rulebook selector: the rules that fired, with their numbers");
 }
