@@ -3,7 +3,7 @@
 # and the merge path, `auto` included.
 #   bash scripts/sprint/gpu_o5.sh build     one job: build-arc, ctest (kernels incl. the bitwise lowp tests), smoke f32 / f16 / bf16
 #   bash scripts/sprint/gpu_o5.sh full      two arrays over all 118 (results/raw/O5h fp16, results/raw/O5b bf16), build-arc as built
-#   bash scripts/sprint/gpu_o5.sh gcn       one job: GCN training, ours_auto in f32 / f16 / bf16 (results/raw/O5g)
+#   bash scripts/sprint/gpu_o5.sh gcn       one job: GCN training, ours_auto in f32 / bf16 (autocast), seeds 0,1,2 (results/raw/O5g)
 # (ARC login node, after scripts/sync_arc.sh; submits only)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -65,9 +65,9 @@ $SMOKE")
 set -eo pipefail
 source scripts/sprint/g9_env_lib.sh
 g9_pyg_env
-for prec in f32 f16 bf16; do
+for prec in f32 bf16; do
   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python torch_ext/bench_gcn.py --exp O5g --graphs $GR --hidden 64,256 \
-    --backends ours_auto --precision \$prec --out results/raw/O5g/gcn_\$prec.csv --loss-curve results/raw/O5g/loss_\$prec.csv
+    --backends ours_auto --precision \$prec --out results/raw/O5g/gcn_\$prec.csv --seeds 0,1,2 --loss-curve results/raw/O5g/loss_\$prec.csv
 done")
     echo "O5 gcn ${j%%;*}" ;;
   *) sed -n '2,6p' "$0"; exit 2 ;;

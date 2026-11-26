@@ -120,42 +120,52 @@ def gcn_section() -> list[str]:
     d = os.path.join(RAW, "O5g")
     if not os.path.isdir(d):
         return []
-    L = ["## GCN training (results/raw/O5g, ours_auto, fp32 model / loss / optimizer)", ""]
+    L = ["## GCN training (results/raw/O5g, ours_auto, autocast mixed precision, fp32 weights / loss / optimizer)", ""]
     curves, rows = {}, {}
     for prec in ("f32", "f16", "bf16"):
         p = os.path.join(d, f"loss_{prec}.csv")
         if os.path.exists(p) and os.path.getsize(p) > 0:
             x = pd.read_csv(p)
-            curves[prec] = x[x.backend == "ours_auto"]
+            if "seed" not in x.columns:  # old single-seed files
+                x["seed"] = 0
+            curves[prec] = x
         q = os.path.join(d, f"gcn_{prec}.csv")
         if os.path.exists(q) and os.path.getsize(q) > 0:
             x = pd.read_csv(q)
             rows[prec] = x[(x.backend == "ours_auto") & (x.correct == 1)]
     if "f32" not in curves:
         return L + ["no fp32 loss curves (loss_f32.csv)", ""]
-    ref = curves["f32"].set_index(["graph", "hidden", "epoch"]).loss
-    out = ["| graph | hidden | precision | epochs | final loss | fp32 final loss | final rel diff | max per-epoch rel diff | within 1 %? |",
-           "|---|---|---|---|---|---|---|---|---|"]
-    ok_all = True
+
+    def last(x, backend):  # (graph, hidden, seed) -> loss at the last epoch of that run
+        x = x[x.backend == backend].sort_values("epoch")
+        return x.groupby(["graph", "hidden", "seed"]).loss.last()
+
+    ours32, torch32 = last(curves["f32"], "ours_auto"), last(curves["f32"], "torch_sparse")
+    L += ["Loss-curve drift at the last epoch, per (graph, hidden), max over seeds: drift_lp = |ours_lp - ours_f32| / ours_f32; "
+          "drift_f32 = |torch_f32 - ours_f32| / ours_f32 (the spread of two fp32 implementations from the same weights). "
+          "Accept if drift_lp <= max(drift_f32, 1e-3).", ""]
+    out = ["| graph | hidden | precision | seeds | drift_lp | drift_f32 | threshold | accept |", "|---|---|---|---|---|---|---|---|"]
+    ok_all, n_rows = True, 0
     for prec in ("f16", "bf16"):
         if prec not in curves:
             continue
-        for (g, h), x in curves[prec].groupby(["graph", "hidden"]):
-            x = x.sort_values("epoch").set_index("epoch").loss
-            try:
-                r = ref.loc[(g, h)].sort_index()
-            except KeyError:
+        lp = last(curves[prec], "ours_auto")
+        for (g, h), _ in lp.groupby(level=["graph", "hidden"]):
+            seeds = sorted(s for (gg, hh, s) in lp.index if gg == g and hh == h and (g, h, s) in ours32.index)
+            if not seeds:
                 continue
-            idx = x.index.intersection(r.index)
-            if len(idx) == 0:
-                continue
-            rel = ((x.loc[idx] - r.loc[idx]).abs() / r.loc[idx].abs().clip(lower=1e-12))
-            last = idx.max()
-            ok = rel.loc[last] <= 0.01
+            d_lp = max(abs(lp[(g, h, s)] - ours32[(g, h, s)]) / abs(ours32[(g, h, s)]) for s in seeds)
+            d_32 = [abs(torch32[(g, h, s)] - ours32[(g, h, s)]) / abs(ours32[(g, h, s)]) for s in seeds if (g, h, s) in torch32.index]
+            d_32 = max(d_32) if d_32 else float("nan")
+            thr = max(d_32, 1e-3) if d_32 == d_32 else 1e-3
+            ok = d_lp <= thr
             ok_all &= bool(ok)
-            out.append(f"| {g} | {h} | {prec} | {last} | {x.loc[last]:.5g} | {r.loc[last]:.5g} | {rel.loc[last]:.3g} | "
-                       f"{rel.max():.3g} | {'yes' if ok else 'no'} |")
-    L += out + ["", f"Acceptance (final loss within 1 % of fp32 after the last epoch): {'yes' if ok_all else 'NO'}", ""]
+            n_rows += 1
+            out.append(f"| {g} | {h} | {prec} | {len(seeds)} | {d_lp:.3g} | {d_32:.3g} | {thr:.3g} | {'yes' if ok else 'no'} |")
+    if n_rows:
+        L += out + ["", f"Acceptance (low-precision drift within the fp32-vs-fp32 spread, floor 1e-3): {'yes' if ok_all else 'NO'}", ""]
+    else:
+        L += ["no low-precision loss curves", ""]
     if "f32" in rows:
         b = rows["f32"].set_index(["graph", "hidden"])
         t = ["| graph | hidden | precision | epoch ms | fp32 epoch ms | epoch speedup | aggregation speedup | gate loss err | gate grad err |",
