@@ -1,6 +1,8 @@
 """Learned kernel-configuration selector (experiment X10, decision log D-093..).
 
-Given cheap matrix features and N, predict the (CF, RPB, VEC) of our crc kernel. Trained on the
+Given cheap matrix features and N, predict the (CF, RPB, VEC) of our crc kernel (SEL2: and, from the
+Z2 sweep, whether to run it as merge path: a config is (cf, rpb, vec, sub, items), items > 0 = merge path
+with that requested segment size, 0 = row split). Trained on the
 autotune sweep (X2), exported as plain C++ (include/selector_generated.hpp) and scored by how close
 the chosen configuration's measured time is to the best measured one (the oracle).
 """
@@ -27,7 +29,24 @@ FEATURE_EXPR = {  # C++ expressions over (const Features& f, int N); must match 
 NEAR = 0.02          # configs within 2% of the best count as near-optimal (about the noise band)
 PAPER_DEFAULT = (2, 8, 1, 32)
 # (CF, RPB, VEC, SUB): SUB = lanes per row, 32 or (sub-warp mapping, I-13, N <= 32 only) 16 / 8
-CFG_RE = re.compile(r"crc_cf(\d+)_rpb(\d+)_v(\d+)_ldg1_sw0(?:_sub(\d+))?$")
+# `_mpI` = merge path with requested segment size I (not `_mpf` / `_mpa`: fix-up / atomic merge variants)
+CFG_RE = re.compile(r"crc_cf(\d+)_rpb(\d+)_v(\d+)_ldg1_sw0(?:_sub(\d+))?(?:_mp(\d+))?$")
+N_EDGES = (16, 32, 64, 128, 256)  # availability buckets: N <= 16, 32, 64, 128, 256, > 256
+N_BUCKETS = len(N_EDGES) + 1
+
+
+def n_bucket(n: int) -> int:
+    return sum(int(n) > e for e in N_EDGES)
+
+
+def clampc(c, n: int) -> tuple:
+    """clamp() for a config tuple (cf, rpb, vec, sub[, items]), returning (cf, rpb, vec, sub, items).
+    Merge members (items > 0) are not clamped: their SUB is valid at every N where they were measured."""
+    items = int(c[4]) if len(c) > 4 else 0
+    sub = int(c[3]) if len(c) > 3 else 32
+    if items > 0:
+        return (int(c[0]), int(c[1]), int(c[2]), sub, items)
+    return (*clamp(int(c[0]), int(c[1]), int(c[2]), sub, n), 0)
 
 
 def clamp(cf: int, rpb: int, vec: int, sub: int, n: int) -> tuple[int, int, int, int]:
@@ -48,17 +67,19 @@ def clamp(cf: int, rpb: int, vec: int, sub: int, n: int) -> tuple[int, int, int,
 
 
 def cfg_name(c) -> str:
-    return f"crc_cf{c[0]}_rpb{c[1]}_v{c[2]}_ldg1_sw0" + (f"_sub{c[3]}" if len(c) > 3 and c[3] != 32 else "")
+    return (f"crc_cf{c[0]}_rpb{c[1]}_v{c[2]}_ldg1_sw0" + (f"_sub{c[3]}" if len(c) > 3 and c[3] != 32 else "")
+            + (f"_mp{c[4]}" if len(c) > 4 and c[4] > 0 else ""))
 
 
 def candidates(df: pd.DataFrame) -> pd.DataFrame:
-    """Measured time of every autotune candidate: one row per (matrix, N, cf, rpb, vec)."""
+    """Measured time of every autotune candidate: one row per (matrix, N, cf, rpb, vec, sub, items)."""
     g = derive.pooled(df, "gpu", "warm")
     g = g[g["variant"].str.match(CFG_RE)].copy()
     m = g["variant"].str.extract(CFG_RE)
     g["cf"], g["rpb"], g["vec"] = m[0].astype(int), m[1].astype(int), m[2].astype(int)
     g["sub"] = m[3].fillna(32).astype(int)
-    return g[["matrix", "N", "cf", "rpb", "vec", "sub", "t"]]
+    g["items"] = m[4].fillna(0).astype(int)  # from the label, never the `chunk` column (the carry budget raises it)
+    return g[["matrix", "N", "cf", "rpb", "vec", "sub", "items", "t"]]
 
 
 def make_X(rows: pd.DataFrame) -> np.ndarray:
@@ -71,7 +92,7 @@ def make_X(rows: pd.DataFrame) -> np.ndarray:
 class Dataset:
     samples: pd.DataFrame      # one row per (matrix, N): features, oracle time, label
     cand: pd.DataFrame         # all candidate timings
-    tmap: dict                 # (matrix, N, cf, rpb, vec, sub) -> time, for O(1) lookups
+    tmap: dict                 # (matrix, N, cf, rpb, vec, sub, items) -> time, for O(1) lookups
     oracle: dict               # (matrix, N) -> best candidate time
 
 
@@ -81,8 +102,8 @@ def build(df: pd.DataFrame, feats: pd.DataFrame) -> Dataset:
     cand = cand.join(best, on=["matrix", "N"])
     cand["near"] = cand["t"] <= cand["t_oracle"] * (1 + NEAR)
     s = best.reset_index().join(feats[["mean_deg", "cov", "frac_lt32", "M", "K", "family"]], on="matrix")
-    tmap = {(m, int(n), int(a), int(b), int(c), int(d)): t for m, n, a, b, c, d, t in
-            cand[["matrix", "N", "cf", "rpb", "vec", "sub", "t"]].itertuples(index=False)}
+    tmap = {(m, int(n), int(a), int(b), int(c), int(d), int(e)): t for m, n, a, b, c, d, e, t in
+            cand[["matrix", "N", "cf", "rpb", "vec", "sub", "items", "t"]].itertuples(index=False)}
     return Dataset(s.dropna(subset=["mean_deg"]), cand, tmap, {(m, int(n)): t for (m, n), t in best.items()})
 
 
@@ -94,36 +115,57 @@ def split(samples: pd.DataFrame) -> tuple[set, set]:
     return set(mats.index) - test, test
 
 
+def _tm(ds: Dataset):
+    """(configs, sample index, T): T[i, j] = measured time of config j (clamped to the sample's N) on sample i,
+    NaN if unmeasured. Built once per dataset; the portfolio greedy and the Q matrices read it."""
+    if getattr(ds, "_tm_cache", None) is None:
+        configs = [tuple(int(v) for v in x) for x in ds.cand[["cf", "rpb", "vec", "sub", "items"]].drop_duplicates().values]
+        keys = list(ds.oracle)
+        T = np.full((len(keys), len(configs)), np.nan)
+        for i, (m, n) in enumerate(keys):
+            for j, c in enumerate(configs):
+                T[i, j] = time_of(ds, m, n, clampc(c, n))
+        ds._tm_cache = (configs, {k: i for i, k in enumerate(keys)}, T)
+    return ds._tm_cache
+
+
 def portfolio(ds: Dataset, train_mats: set, k: int = 4, min_gain: float = 0.005, seed: tuple | None = PAPER_DEFAULT) -> list:
     """Greedy algorithm portfolio: the k configs whose per-sample best comes closest to the oracle
-    on the training matrices (geomean of t_oracle / t_best_in_portfolio)."""
-    c = ds.cand[ds.cand["matrix"].isin(train_mats)]
-    samples = [(m, int(n)) for m, n in c.groupby(["matrix", "N"]).size().index]
-    configs = [tuple(int(v) for v in x) for x in c[["cf", "rpb", "vec", "sub"]].drop_duplicates().values]
-    chosen, cur = [], {s: np.inf for s in samples}
-    if seed is not None:  # start from the paper's configuration so the tree can always fall back to it
-        chosen = [seed]
-        cur = {s: time_of(ds, s[0], s[1], clamp(*seed, s[1])) for s in samples}
-        cur = {s: (v if np.isfinite(v) else np.inf) for s, v in cur.items()}
+    on the training matrices (geomean of t_oracle / t_best_in_portfolio). Configs are
+    (cf, rpb, vec, sub, items); merge configs compete with the row splits on equal terms. The greedy
+    sequence does not depend on k (k only stops it), so a smaller portfolio is a prefix of a larger one."""
+    configs, index, T = _tm(ds)
+    keys = [key for key in ds.oracle if key[0] in train_mats]
+    rows = np.array([index[key] for key in keys], dtype=int)
+    orc = np.array([ds.oracle[key] for key in keys])
+    Tm = np.where(np.isfinite(T[rows]), T[rows], np.inf)
+    chosen, cur = [], np.full(len(rows), np.inf)
+    if seed is not None:  # start from the paper's configuration so the model can always fall back to it
+        chosen = [(*seed[:4], 0)]  # (not clamped: the clamp to each sample's N happens at lookup)
+        cur = np.array([time_of(ds, m, n, clampc(seed, n)) for m, n in keys], dtype=float)
+        cur = np.where(np.isfinite(cur), cur, np.inf)
 
     def score(best):
-        return stats.geomean([ds.oracle[s] / best[s] for s in samples if np.isfinite(best[s])])
+        # a sample no member measures counts as q = 0.05 (identical on a complete grid; on a sparse one it stops a
+        # config measured on a few cells from winning on those cells alone)
+        return float(np.exp(np.log(np.where(np.isfinite(best), orc / best, 0.05)).mean())) if len(best) else -np.inf
 
     base = score(cur) if chosen else 0.0
     for _ in range(k - len(chosen)):
-        cand_scores = []
-        for cfg in configs:
+        best_sc, best_j, best_nb = -np.inf, None, None
+        for j, cfg in enumerate(configs):
             if cfg in chosen:
                 continue
-            nb = {s: min(cur[s], time_of(ds, s[0], s[1], clamp(*cfg, s[1])) if np.isfinite(time_of(ds, s[0], s[1], clamp(*cfg, s[1]))) else np.inf) for s in samples}
-            cand_scores.append((score(nb), cfg, nb))
-        if not cand_scores:
+            nb = np.minimum(cur, Tm[:, j])
+            sc = score(nb)
+            if sc > best_sc:
+                best_sc, best_j, best_nb = sc, j, nb
+        if best_j is None:
             break
-        sc, cfg, nb = max(cand_scores, key=lambda x: x[0])
-        if chosen and sc - base < min_gain:
+        if chosen and best_sc - base < min_gain:
             break
-        chosen.append(cfg)
-        cur, base = nb, sc
+        chosen.append(configs[best_j])
+        cur, base = best_nb, best_sc
     return chosen
 
 
@@ -131,7 +173,7 @@ def labels_portfolio(ds: Dataset, train_mats: set, port: list) -> pd.Series:
     """Label = the portfolio member that is fastest for this sample."""
     out = {}
     for (m, n) in ds.cand[ds.cand["matrix"].isin(train_mats)].groupby(["matrix", "N"]).size().index:
-        times = [(time_of(ds, m, int(n), clamp(*c, int(n))), c) for c in port]
+        times = [(time_of(ds, m, int(n), clampc(c, int(n))), c) for c in port]
         times = [x for x in times if np.isfinite(x[0])]
         if times:
             out[(m, n)] = cfg_name(min(times)[1])
@@ -142,17 +184,18 @@ def labels(ds: Dataset, train_mats: set) -> pd.Series:
     """Canonical label per training sample: among its near-optimal configs, the one that is
     near-optimal most often across the training set (reduces label noise from ties)."""
     c = ds.cand[ds.cand["matrix"].isin(train_mats)]
-    popularity = c[c["near"]].groupby(["cf", "rpb", "vec", "sub"]).size()
+    popularity = c[c["near"]].groupby(["cf", "rpb", "vec", "sub", "items"]).size()
     out = {}
     for key, g in c[c["near"]].groupby(["matrix", "N"]):
-        opts = [tuple(x) for x in g[["cf", "rpb", "vec", "sub"]].values]
+        opts = [tuple(x) for x in g[["cf", "rpb", "vec", "sub", "items"]].values]
         out[key] = cfg_name(max(opts, key=lambda o: (popularity.get(o, 0), -o[0], -o[2])))
     return pd.Series(out)
 
 
 def time_of(ds: Dataset, matrix: str, n: int, cfg) -> float:
     sub = int(cfg[3]) if len(cfg) > 3 else 32
-    return ds.tmap.get((matrix, int(n), int(cfg[0]), int(cfg[1]), int(cfg[2]), sub), np.nan)
+    items = int(cfg[4]) if len(cfg) > 4 else 0
+    return ds.tmap.get((matrix, int(n), int(cfg[0]), int(cfg[1]), int(cfg[2]), sub, items), np.nan)
 
 
 def fit(ds: Dataset, train_mats: set, depth: int = 3, method: str = "portfolio", weighted: bool = False,
@@ -167,7 +210,7 @@ def fit(ds: Dataset, train_mats: set, depth: int = 3, method: str = "portfolio",
     if weighted and port:  # cost-sensitive: weight = log(worst / best time among portfolio members)
         w = []
         for m, n in zip(tr["matrix"], tr["N"]):
-            ts = [time_of(ds, m, int(n), clamp(*c, int(n))) for c in port]
+            ts = [time_of(ds, m, int(n), clampc(c, int(n))) for c in port]
             ts = [t for t in ts if np.isfinite(t)]
             w.append(np.log(max(ts) / min(ts)) + 1e-3 if ts else 1e-3)
         w = np.asarray(w)
@@ -180,13 +223,13 @@ def predict(clf, rows: pd.DataFrame) -> list[tuple[int, int, int]]:
     out = []
     for lab, n in zip(clf.predict(make_X(rows)), rows["N"].values):
         m = CFG_RE.match(lab)
-        out.append(clamp(int(m[1]), int(m[2]), int(m[3]), int(m[4] or 32), int(n)))
+        out.append(clampc((int(m[1]), int(m[2]), int(m[3]), int(m[4] or 32), int(m[5] or 0)), int(n)))
     return out
 
 
 def best_fixed(ds: Dataset, train_mats: set):
-    """The single configuration with the best geomean regret on the training matrices."""
-    c = ds.cand[ds.cand["matrix"].isin(train_mats)]
+    """The single row-split configuration with the best geomean regret on the training matrices."""
+    c = ds.cand[ds.cand["matrix"].isin(train_mats) & (ds.cand["items"] == 0)]
     samples = c.groupby(["matrix", "N"]).size().index
     best, best_score = None, np.inf
     for cfg, g in c.groupby(["cf", "rpb", "vec", "sub"]):
@@ -223,7 +266,7 @@ def ceiling(ds: Dataset, mats: set, port: list) -> float:
     q = []
     for m, n in zip(ds.samples["matrix"], ds.samples["N"]):
         if m in mats:
-            ts = [time_of(ds, m, int(n), clamp(*c, int(n))) for c in port]
+            ts = [time_of(ds, m, int(n), clampc(c, int(n))) for c in port]
             ts = [t for t in ts if np.isfinite(t)]
             if ts:
                 q.append(ds.oracle[(m, int(n))] / min(ts))
@@ -236,44 +279,62 @@ KNN_K = 5
 
 @dataclass
 class KnnModel:
-    """k nearest neighbours over a config portfolio (decision log D-150). The k training samples
-    closest in standardized feature space vote with their measured quality q = t_oracle / t of each
-    portfolio member; the member with the best geomean q wins (the first, on a tie). Everything
-    predict() needs is stored here, so the C++ export (to_cpp) can reproduce it exactly."""
-    port: list
+    """k nearest neighbours over a config portfolio (decision log D-150; SEL2: members may be merge-path
+    configs). The k training samples closest in standardized feature space vote with their measured
+    quality q = t_oracle / t of each portfolio member; the member with the best geomean q wins (the first,
+    on a tie). Only members available at the query's N bucket vote (avail), and row_only restricts the vote
+    to row-split members. Everything predict() needs is stored here, so the C++ export (to_cpp) can
+    reproduce it exactly."""
+    port: list           # (cf, rpb, vec, sub, items) members
     k: int
     mu: np.ndarray
     sd: np.ndarray
     X: np.ndarray        # standardized training features, one row per training sample
     Q: np.ndarray        # Q[i, j] = q of portfolio member j on training sample i (nan if unmeasured)
     names: list          # training sample labels "matrix@N", for the header's comments
+    avail: np.ndarray = None  # avail[j, b]: member j was measured ok at an N of bucket b on some training matrix
 
-    def predict(self, rows: pd.DataFrame) -> list:
-        out = []
-        for x, n in zip((make_X(rows) - self.mu) / self.sd, rows["N"].values):
-            idx = np.argsort(((self.X - x) ** 2).sum(axis=1), kind="stable")[: self.k]  # stable: ties by training order
+    def vote(self, x: np.ndarray, n: int, row_only: bool = False) -> tuple:
+        idx = np.argsort(((self.X - x) ** 2).sum(axis=1), kind="stable")[: self.k]  # stable: ties by training order
+        b = n_bucket(n)
+
+        def best_of(allowed):
             best, best_q = None, -np.inf
             for j, c in enumerate(self.port):
+                if not allowed(j):
+                    continue
                 q = self.Q[idx, j]
                 q = q[np.isfinite(q) & (q > 0)]
                 if len(q):
                     g = float(np.exp(np.log(q).sum() / len(q)))
                     if g > best_q:
                         best, best_q = c, g
-            out.append(clamp(*(best or PAPER_DEFAULT), int(n)))
-        return out
+            return best
+
+        best = best_of(lambda j: self.avail[j, b] and not (row_only and self.port[j][4] > 0))
+        if best is None:  # nothing available at this N: the best-voted row-split member, availability aside
+            best = best_of(lambda j: self.port[j][4] == 0)
+        return clampc(best or PAPER_DEFAULT, n)
+
+    def predict(self, rows: pd.DataFrame, row_only: bool = False) -> list:
+        return [self.vote(x, int(n), row_only) for x, n in zip((make_X(rows) - self.mu) / self.sd, rows["N"].values)]
 
 
 def fit_knn(ds: Dataset, train_mats: set, port: list, k: int = KNN_K) -> KnnModel:
     tr = ds.samples[ds.samples["matrix"].isin(train_mats)]
     X = make_X(tr)
     mu, sd = X.mean(axis=0), X.std(axis=0) + 1e-9
+    port = [tuple(c) if len(c) > 4 else (*c, 0) for c in port]
     Q = np.full((len(tr), len(port)), np.nan)
     for i, (m, n, to) in enumerate(zip(tr["matrix"].values, tr["N"].values, tr["t_oracle"].values)):
         for j, c in enumerate(port):
-            t = time_of(ds, m, int(n), clamp(*c, int(n)))
+            t = time_of(ds, m, int(n), clampc(c, int(n)))
             Q[i, j] = to / t if np.isfinite(t) else np.nan
-    return KnnModel(list(port), int(k), mu, sd, (X - mu) / sd, Q, [f"{m}@{int(n)}" for m, n in zip(tr["matrix"], tr["N"])])
+    bucket = np.array([n_bucket(int(n)) for n in tr["N"].values])
+    avail = np.zeros((len(port), N_BUCKETS), dtype=bool)
+    for b in range(N_BUCKETS):
+        avail[:, b] = np.isfinite(Q[bucket == b]).any(axis=0) if (bucket == b).any() else False
+    return KnnModel(list(port), int(k), mu, sd, (X - mu) / sd, Q, [f"{m}@{int(n)}" for m, n in zip(tr["matrix"], tr["N"])], avail)
 
 
 def knn_choose(ds: Dataset, train_mats: set, port: list, rows: pd.DataFrame, k: int = KNN_K) -> list:
@@ -291,8 +352,8 @@ class TreeModel:
 
 
 # Candidate selector models, compared by leave-one-matrix-out CV on the training matrices (D-150).
-MODEL_SPECS = ([{"kind": "tree", "P": P, "depth": d, "weighted": w} for P in (4, 6) for d in (2, 3, 4, 5) for w in (False, True)]
-               + [{"kind": "knn", "P": P, "k": k} for P in (4, 6) for k in (1, 3, 5, 9)])
+# SEL2: kNN only (the trees' C++ export has no merge members or row_only; TreeModel / fit(...) remain for old callers).
+MODEL_SPECS = [{"kind": "knn", "P": P, "k": k} for P in (4, 6, 8, 10) for k in (1, 3, 5, 9)]
 
 
 def spec_name(spec: dict) -> str:
@@ -301,8 +362,10 @@ def spec_name(spec: dict) -> str:
     return f"tree depth {spec['depth']}{' (cost-weighted)' if spec.get('weighted') else ''} over a portfolio of up to {spec['P']} configs"
 
 
-def fit_spec(ds: Dataset, train_mats: set, spec: dict):
-    port = portfolio(ds, train_mats, k=spec["P"])
+def fit_spec(ds: Dataset, train_mats: set, spec: dict, full_port: list | None = None):
+    """full_port: the greedy portfolio of the largest P over these same train_mats (a prefix of it is the
+    portfolio of a smaller P), so a CV fold computes the greedy once for all its specs."""
+    port = full_port[: spec["P"]] if full_port is not None else portfolio(ds, train_mats, k=spec["P"])
     if spec["kind"] == "knn":
         return fit_knn(ds, train_mats, port, spec["k"])
     clf, _ = fit(ds, train_mats, spec["depth"], "portfolio", spec.get("weighted", False), port=port)
@@ -313,10 +376,16 @@ _POOL_DS = None
 
 
 def _fold(args):
-    spec, train_mats, m = args
+    """One leave-one-matrix-out fold: [q per sample of matrix m] for each spec."""
+    specs, train_mats, m = args
     rows = _POOL_DS.samples[_POOL_DS.samples["matrix"] == m]
-    model = fit_spec(_POOL_DS, set(train_mats) - {m}, spec)
-    return [r["t_oracle"] / time_of(_POOL_DS, m, int(r["N"]), c) for (_, r), c in zip(rows.iterrows(), model.predict(rows))]
+    tm = set(train_mats) - {m}
+    full = portfolio(_POOL_DS, tm, k=max(sp["P"] for sp in specs))
+    out = []
+    for spec in specs:
+        model = fit_spec(_POOL_DS, tm, spec, full)
+        out.append([r["t_oracle"] / time_of(_POOL_DS, m, int(r["N"]), c) for (_, r), c in zip(rows.iterrows(), model.predict(rows))])
+    return out
 
 
 def lomo_scores(ds: Dataset, train_mats: set, specs: list) -> list:
@@ -325,19 +394,15 @@ def lomo_scores(ds: Dataset, train_mats: set, specs: list) -> list:
     import os
     global _POOL_DS
     _POOL_DS = ds
-    jobs = [(spec, sorted(train_mats), m) for spec in specs for m in sorted(train_mats)]
+    _tm(ds)  # build the time matrix before forking
+    jobs = [(specs, sorted(train_mats), m) for m in sorted(train_mats)]
     try:
         ctx = mp.get_context("fork")
         with ctx.Pool(min(len(jobs), os.cpu_count() or 1)) as pool:
-            res = pool.map(_fold, jobs, chunksize=4)
+            res = pool.map(_fold, jobs, chunksize=2)
     except (ValueError, OSError):  # no fork on this platform: run serially
         res = [_fold(j) for j in jobs]
-    out, i, nm = [], 0, len(train_mats)
-    for _ in specs:
-        q = [x for r in res[i:i + nm] for x in r if np.isfinite(x)]
-        out.append(stats.geomean(q))
-        i += nm
-    return out
+    return [stats.geomean([x for r in res for x in r[i] if np.isfinite(x)]) for i in range(len(specs))]
 
 
 def choose_model(ds: Dataset, train_mats: set, specs: list | None = None) -> tuple[dict, list]:
@@ -370,20 +435,26 @@ def evaluate(ds: Dataset, df: pd.DataFrame, spec: dict | None = None) -> dict:
     port = portfolio(ds, train)  # the 4-config portfolio of the fixed 5-NN baseline
     gt = derive.gpu_table(df).set_index(["matrix", "N"])
     csb = gt["t_cusparse_best"] if "t_cusparse_best" in gt else pd.Series(dtype=float)  # absent without X1/X4 rows
+    pl = derive.pooled(df, "gpu", "warm")
+    auto_old = pl[pl["variant"] == "auto"].groupby(["matrix", "N"])["t"].median()  # the deployed `auto` of the sweep's build
     rows = []
     te = ds.samples[ds.samples["matrix"].isin(test)]
     knn = knn_choose(ds, set(train), port or [PAPER_DEFAULT], te)
-    for (_, r), cfg, kc in zip(te.iterrows(), model.predict(te), knn):
+    row_cfgs = model.predict(te, row_only=True) if isinstance(model, KnnModel) else model.predict(te)
+    for (_, r), cfg, kc, rc in zip(te.iterrows(), model.predict(te), knn, row_cfgs):
         m, n, to = r["matrix"], int(r["N"]), r["t_oracle"]
         mr = model_rule(int(r["K"]), n) if "K" in r and np.isfinite(r["K"]) else clamp(*PAPER_DEFAULT, n)
         rec = {"matrix": m, "N": n, "family": r["family"], "chosen": cfg_name(cfg), "t_oracle": to,
                "t_selector": time_of(ds, m, n, cfg), "t_paper": time_of(ds, m, n, clamp(*PAPER_DEFAULT, n)),
                "t_fixed": time_of(ds, m, n, clamp(*fixed, n)) if fixed else np.nan,
                "t_knn": time_of(ds, m, n, kc), "t_model": time_of(ds, m, n, mr), "model_cfg": cfg_name(mr),
-               "t_cusparse_best": csb.get((m, n), np.nan)}
+               "t_cusparse_best": csb.get((m, n), np.nan), "t_selector_row": time_of(ds, m, n, rc),
+               "t_auto_old": auto_old.get((m, n), np.nan), "chosen_row": cfg_name(rc)}
         rows.append(rec)
     held = pd.DataFrame(rows)
-    for k in ("selector", "paper", "fixed", "knn", "model", "cusparse_best"):
+    held["speedup_cusparse"] = held["t_cusparse_best"] / held["t_selector"]          # deployable `auto` vs best cuSPARSE
+    held["speedup_cusparse_auto_old"] = held["t_cusparse_best"] / held["t_auto_old"]  # the old `auto` rows, same cells
+    for k in ("selector", "selector_row", "auto_old", "paper", "fixed", "knn", "model", "cusparse_best"):
         held[f"q_{k}"] = held["t_oracle"] / held[f"t_{k}"]
     # leave-one-matrix-out cross-validation over every matrix, with the chosen spec
     global _POOL_DS
@@ -392,8 +463,8 @@ def evaluate(ds: Dataset, df: pd.DataFrame, spec: dict | None = None) -> dict:
     lomo = []
     for m in mats:
         rows_m = ds.samples[ds.samples["matrix"] == m]
-        for (_, r), q in zip(rows_m.iterrows(), _fold((spec, mats, m))):
-            lomo.append({"matrix": m, "N": int(r["N"]), "q_selector": q})
+        for (_, r), q in zip(rows_m.iterrows(), _fold(([spec], mats, m))[0]):
+            lomo.append({"matrix": m, "N": int(r["N"]), "family": r["family"], "q_selector": q})
     lomo = pd.DataFrame(lomo)
     is_tree = isinstance(model, TreeModel)
     return {"model": model, "spec": spec, "cv_scores": cv_scores, "clf": model.clf if is_tree else None,
@@ -414,7 +485,7 @@ def _tree_body(clf) -> str:
         if t.children_left[i] == -1:
             lab = clf.classes_[int(np.argmax(t.value[i][0]))]
             m = CFG_RE.match(lab)
-            lines.append(f"{pad}return clamp_config({{{m[1]}, {m[2]}, {m[3]}, {m[4] or 32}}}, N);  // {lab}, {int(t.n_node_samples[i])} samples")
+            lines.append(f"{pad}return clamp_config({{{m[1]}, {m[2]}, {m[3]}, {m[4] or 32}, {m[5] or 0}}}, N);  // {lab}, {int(t.n_node_samples[i])} samples")
             return
         feat = FEATURES[t.feature[i]]
         lines.append(f"{pad}if ({feat} <= {float(t.threshold[i])!r}) {{")
@@ -431,14 +502,18 @@ def _knn_tables(m: KnnModel) -> str:
     """The kNN's data as constexpr tables. Doubles are written with repr, which round-trips exactly,
     so C++ computes the same standardized features and distances as KnnModel.predict."""
     f = lambda v: repr(float(v))  # noqa: E731
-    port = ", ".join(f"{{{c[0]}, {c[1]}, {c[2]}, {c[3]}}}" for c in m.port)
+    port = ", ".join(f"{{{c[0]}, {c[1]}, {c[2]}, {c[3]}, {c[4]}}}" for c in m.port)
+    avail = ", ".join(str(sum(1 << b for b in range(N_BUCKETS) if m.avail[j, b])) for j in range(len(m.port)))
     X = ",\n".join(f"    {{{', '.join(f(v) for v in row)}}}" for row in m.X)
     Q = "\n".join(f"    {{{', '.join(f(v) if np.isfinite(v) else '-1.0' for v in row)}}},  // {nm}" for row, nm in zip(m.Q, m.names))
     return f"""namespace knn {{
 inline constexpr int kK = {m.k};          // neighbours
 inline constexpr int kP = {len(m.port)};          // portfolio members
 inline constexpr int kN = {len(m.X)};        // training samples (matrix, N)
-inline constexpr SelectedConfig kPort[kP] = {{{port}}};
+inline constexpr SelectedConfig kPort[kP] = {{{port}}};  // (cf, rpb, vec, sub, items); items > 0 = merge path
+// per member, a 6-bit mask over the N buckets <= 16, <= 32, <= 64, <= 128, <= 256, > 256 (bit 0 = first): set when the
+// member was measured ok at such an N on some training matrix. The vote only counts members available at the query's N.
+inline constexpr unsigned kAvail[kP] = {{{avail}}};
 inline constexpr double kMu[{len(FEATURES)}] = {{{', '.join(f(v) for v in m.mu)}}};
 inline constexpr double kSd[{len(FEATURES)}] = {{{', '.join(f(v) for v in m.sd)}}};
 // standardized features ({', '.join(FEATURES)}) of each training sample
@@ -449,7 +524,7 @@ inline constexpr double kX[kN][{len(FEATURES)}] = {{
 inline constexpr double kQ[kN][kP] = {{
 {Q}
 }};
-}}  // namespace knn
+{_KNN_VOTE}}}  // namespace knn
 """
 
 
@@ -477,14 +552,26 @@ _KNN_BODY = """  const double raw[] = {log2_deg, cov, log2_N, frac_lt32, log2_M}
       idx[p] = i;
     }
   }
-  // the portfolio member with the best geomean q over those neighbours (the first, on a tie)
-  SelectedConfig best{2, 8, 1, 32};  // the paper's configuration, if no member was measured on any neighbour
+  // the portfolio member with the best geomean q over those neighbours (the first, on a tie), among the members
+  // available at this N (and, for row_only, without merge path); if none qualifies, the best-voted row-split member
+  const int bucket = (N > 16) + (N > 32) + (N > 64) + (N > 128) + (N > 256);
+  int pick = knn::vote(idx, n, bucket, true, row_only);
+  if (pick < 0) pick = knn::vote(idx, n, bucket, false, true);
+  const SelectedConfig best = pick >= 0 ? knn::kPort[pick] : SelectedConfig{2, 8, 1, 32};  // the paper's configuration
+  return clamp_config(best, N);"""
+
+_KNN_VOTE = """
+// index of the portfolio member with the best geomean q over the neighbours idx[0..n); -1 if none has a measurement
+inline int vote(const int* idx, int n, int bucket, bool use_mask, bool row_only) {
+  int best = -1;
   double best_q = -1.0;
-  for (int c = 0; c < knn::kP; ++c) {
+  for (int c = 0; c < kP; ++c) {
+    if (row_only && kPort[c].items > 0) continue;
+    if (use_mask && !((kAvail[c] >> bucket) & 1u)) continue;
     double s = 0.0;
     int cnt = 0;
     for (int a = 0; a < n; ++a) {
-      const double q = knn::kQ[idx[a]][c];
+      const double q = kQ[idx[a]][c];
       if (q > 0.0) {
         s += std::log(q);
         ++cnt;
@@ -494,11 +581,13 @@ _KNN_BODY = """  const double raw[] = {log2_deg, cov, log2_N, frac_lt32, log2_M}
       const double g = std::exp(s / cnt);
       if (g > best_q) {
         best_q = g;
-        best = knn::kPort[c];
+        best = c;
       }
     }
   }
-  return clamp_config(best, N);"""
+  return best;
+}
+"""
 
 
 def to_cpp(mdl, meta: dict, trained_on: list | None = None, model: str = "all") -> str:
@@ -508,10 +597,11 @@ def to_cpp(mdl, meta: dict, trained_on: list | None = None, model: str = "all") 
     if is_tree:
         what = (f"Decision tree (depth <= {mdl.clf.get_depth()}, {mdl.clf.get_n_leaves()} leaves) that picks our crc kernel's\n"
                 "// (CF, RPB, VEC, SUB) from cheap matrix features.")
-        tables, body = "", "  (void)log2_deg; (void)cov; (void)log2_N; (void)frac_lt32; (void)log2_M;\n" + _tree_body(mdl.clf)
+        tables, body = "", "  (void)log2_deg; (void)cov; (void)log2_N; (void)frac_lt32; (void)log2_M; (void)row_only;\n" + _tree_body(mdl.clf)
     else:
         what = (f"{mdl.k}-nearest-neighbour selector over a {len(mdl.port)}-config portfolio that picks our crc kernel's\n"
-                "// (CF, RPB, VEC, SUB) from cheap matrix features (decision log D-150).")
+                "// (CF, RPB, VEC, SUB, ITEMS) from cheap matrix features (decision log D-150, SEL2): ITEMS > 0 runs the merge path with\n"
+                "// that segment size, 0 is a row split.")
         tables, body = _knn_tables(mdl), _KNN_BODY
     return f"""// GENERATED by scripts/analysis/train_selector.py. Do not edit by hand; re-run the script.
 //
@@ -529,6 +619,7 @@ namespace gespmm {{
 struct SelectedConfig {{
   int cf, rpb, vec;
   int sub = 32;  // lanes per row: 32, or 16 / 8 (sub-warp mapping) for N <= 32
+  int items = 0;  // > 0: merge path with this requested segment size (rows + nonzeros per segment); 0: row split
 }};
 
 // Provenance, stamped into every benchmark run's metadata (bench_gpu), so an analysis can tell
@@ -537,8 +628,10 @@ inline constexpr const char* kSelectorModel = "{model}";
 inline constexpr const char* kSelectorTrainedOn = "{','.join(trained_on or [])}";
 
 // Sub-warp only for N <= 32 (CF, VEC <= 2 there); never wider than N; VEC must divide N
-// (same rule as scripts/analysis/ana/selector.py::clamp).
+// (same rule as scripts/analysis/ana/selector.py::clamp). Merge members (items > 0) pass through unchanged:
+// their SUB is valid at every N where the model may pick them.
 inline SelectedConfig clamp_config(SelectedConfig c, int N) {{
+  if (c.items > 0) return c;
   if (N > 32) c.sub = 32;
   if (c.sub != 32) {{
     c.cf = std::min(c.cf, 2);
@@ -553,7 +646,8 @@ inline SelectedConfig clamp_config(SelectedConfig c, int N) {{
 }}
 
 {tables}
-inline SelectedConfig select_config(const Features& f, int N) {{
+// row_only: vote among the row-split members only (the `selector` variant, max aggregation, callers without merge path).
+inline SelectedConfig select_config(const Features& f, int N, bool row_only = false) {{
 {decl}
 {body}
 }}
@@ -563,13 +657,19 @@ inline SelectedConfig select_config(const Features& f, int N) {{
 
 
 def test_cases_cpp(mdl, rows: pd.DataFrame) -> str:
-    """C++ initializer list of (features, N, expected cfg) for tests/test_selector.cpp."""
+    """C++ initializer list of (features, N, row_only, expected cfg) for tests/test_selector.cpp: every
+    sample with both row_only values, plus a few off-grid widths (they hit every N bucket edge case)."""
+    extra = rows.drop_duplicates("matrix").head(4)
+    probes = pd.concat([extra.assign(N=n) for n in (24, 100, 300)])
     lines = []
-    for (_, r), cfg in zip(rows.iterrows(), mdl.predict(rows)):
-        lines.append(f"    {{{float(r['mean_deg'])!r}, {float(r['cov'])!r}, {float(r['frac_lt32'])!r}, {int(r['M'])}, {int(r['N'])}, "
-                     f"{{{cfg[0]}, {cfg[1]}, {cfg[2]}, {cfg[3]}}}}},  // {r['matrix']}")
+    for r_only in (False, True):
+        for part in (rows, probes):
+            preds = mdl.predict(part, row_only=r_only) if isinstance(mdl, KnnModel) else mdl.predict(part)
+            for (_, r), cfg in zip(part.iterrows(), preds):
+                lines.append(f"    {{{float(r['mean_deg'])!r}, {float(r['cov'])!r}, {float(r['frac_lt32'])!r}, {int(r['M'])}, {int(r['N'])}, "
+                             f"{'true' if r_only else 'false'}, {{{cfg[0]}, {cfg[1]}, {cfg[2]}, {cfg[3]}, {cfg[4]}}}}},  // {r['matrix']}")
     return ("// GENERATED by scripts/analysis/train_selector.py: Python's predictions, which the C++ selector must match.\n"
-            "// {mean_deg, cov, frac_lt32, M, N, {cf, rpb, vec, sub}}\n" + "\n".join(lines) + "\n")
+            "// {mean_deg, cov, frac_lt32, M, N, row_only, {cf, rpb, vec, sub, items}}\n" + "\n".join(lines) + "\n")
 
 
 def meta_dict(ev: dict, df: pd.DataFrame) -> dict:

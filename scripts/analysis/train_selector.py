@@ -11,6 +11,10 @@
      tests/selector_cases.inc         (Python's predictions; test_selector checks the C++ tree matches)
      results/analysis/selector/       (report.md, held_out.csv, lomo.csv, tree.txt)
 Then rebuild (scripts/arc/build.sh) before running X10.
+
+SEL2: with `--exp-prefix Z2` the candidates include merge-path configs (label suffix `_mpI`, items = I); the
+model is one kNN over a portfolio that may contain them, and the header's select_config(f, N, row_only) serves
+both `auto` (row_only = false) and `selector` (row_only = true).
 """
 from __future__ import annotations
 
@@ -86,19 +90,37 @@ def main() -> int:
     h = ev["held"]
     lines = ["# Selector report", ""] + [f"- **{k}:** {v}" for k, v in meta.items()] + ["", "## Held-out matrices", "",
              f"Test matrices: {', '.join(ev['test'])}", "", "| policy | geomean t_oracle / t_chosen [95% CI] | worst |", "|---|---|---|"]
-    for k, label in (("selector", f"learned selector ({selector.spec_name(ev['spec'])})"), ("fixed", f"best single config on train {ev['fixed']}"),
+    for k, label in (("selector", f"learned model, merge members allowed = `auto` ({selector.spec_name(ev['spec'])})"),
+                     ("selector_row", "the same model, row-split members only = `selector`"),
+                     ("auto_old", "old `auto` (R1 merge config, else 3-NN over row splits; the sweep's own `auto` rows)"), ("fixed", f"best single config on train {ev['fixed']}"),
                      ("paper", "paper default (CF 2, RPB 8, VEC 1)"), ("knn", f"k-nearest neighbours (k = {selector.KNN_K}) over the portfolio"),
                      ("model", "traffic-model rule (widest slice that fits half the L2)"), ("cusparse_best", "best cuSPARSE algorithm")):
         g, lo, hi = stats.geomean_ci(h[f"q_{k}"])
         lines.append(f"| {label} | {g:.3f} [{lo:.3f}, {hi:.3f}] | {h[f'q_{k}'].min():.3f} |")
-    lines += [f"| perfect choice within the portfolio (ceiling) | {ev['ceiling_test']:.3f} | |", "",
-              f"Leave-one-matrix-out over all {ds.samples['matrix'].nunique()} matrices: geomean {stats.geomean(ev['lomo']['q_selector']):.3f}, "
+    real = h["family"].isin(["snap", "gnn"])
+    lomo = ev["lomo"]
+    lreal = lomo["family"].isin(["snap", "gnn"])
+    sp = lambda x: stats.geomean(x)  # noqa: E731
+    summary = [
+        f"held-out, all ({len(h)} samples, {h['matrix'].nunique()} matrices): geomean t_oracle/t_chosen {stats.geomean(h['q_selector']):.3f}",
+        f"held-out, real graphs (snap + gnn; {int(real.sum())} samples, {h[real]['matrix'].nunique()} matrices): {stats.geomean(h[real]['q_selector']):.3f}",
+        f"LOMO, all ({len(lomo)} samples): {stats.geomean(lomo['q_selector']):.3f}, worst {lomo['q_selector'].min():.3f}",
+        f"LOMO, real graphs ({int(lreal.sum())} samples): {stats.geomean(lomo[lreal]['q_selector']):.3f}",
+        f"held-out `auto` speedup over best cuSPARSE (geomean t_cusparse_best / t_auto; the deployable estimate), all: {sp(h['speedup_cusparse']):.3f}, real graphs: {sp(h[real]['speedup_cusparse']):.3f}",
+        f"same cells, old `auto` rows: all {sp(h['speedup_cusparse_auto_old']):.3f}, real graphs {sp(h[real]['speedup_cusparse_auto_old']):.3f}"
+        f" (cells with an old `auto` row: {int(h['t_auto_old'].notna().sum())} of {len(h)})",
+        f"held-out geomean t_oracle/t_chosen, row-only model (`selector`): all {stats.geomean(h['q_selector_row']):.3f}, real {stats.geomean(h[real]['q_selector_row']):.3f}; "
+        f"old `auto`: all {stats.geomean(h['q_auto_old']):.3f}, real {stats.geomean(h[real]['q_auto_old']):.3f}",
+    ]
+    lines += [f"| perfect choice within the portfolio (ceiling) | {ev['ceiling_test']:.3f} | |", ""] + [f"- {x}" for x in summary] + [
+              "", f"Leave-one-matrix-out over all {ds.samples['matrix'].nunique()} matrices: geomean {stats.geomean(ev['lomo']['q_selector']):.3f}, "
               f"worst {ev['lomo']['q_selector'].min():.3f}.", "", "## Model selection (leave-one-matrix-out CV on the training matrices)", "",
               "| model | CV geomean t_oracle / t_chosen |", "|---|---|"] + [f"| {selector.spec_name(sp)} | {sc:.3f} |" for sp, sc in cv] + [
               "", "## Deployed model", "", "```", deployed_text, "```"]
     with open(os.path.join(a.out, "report.md"), "w") as f:
         f.write("\n".join(lines) + "\n")
-    print("\n".join(lines[:24]))
+    print("\n".join(lines[:26] + [""] + summary))
+    print(f"portfolio: {meta['portfolio']}")
     return 0
 
 

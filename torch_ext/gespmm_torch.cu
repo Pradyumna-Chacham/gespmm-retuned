@@ -8,7 +8,7 @@
 //       object owns its device buffers and frees them when Python drops it)
 //   spmm_merge(rowptr, colind, val, B, plan, cf, rpb, vec, sub) -> C [M, N]   (merge-path SpMM, sum only,
 //       deterministic; N <= plan.max_n; a float16 / bfloat16 B needs a plan built with lowp=true)
-//   select(mean_deg, cov, frac_lt32, M, N) -> [cf, rpb, vec, sub]
+//   select(mean_deg, cov, frac_lt32, M, N, row_only=False) -> [cf, rpb, vec, sub, items]  (items > 0: merge path)
 //   rule(mean_deg, cov, M, K, N) -> [decomp, items, row cf, rpb, vec, sub, merge cf, rpb, vec, sub]   (rulebook,
 //       include/rulebook_generated.hpp; decomp 2 = merge path)
 //   explain_rule(mean_deg, cov, M, K, N) -> str   (which rules fired, with the numbers)
@@ -176,14 +176,14 @@ torch::Tensor spmm_merge(torch::Tensor rowptr, torch::Tensor colind, torch::Tens
   return C;
 }
 
-std::vector<int64_t> select_py(double mean_deg, double cov, double frac_lt32, int64_t M, int64_t N) {
+std::vector<int64_t> select_py(double mean_deg, double cov, double frac_lt32, int64_t M, int64_t N, bool row_only) {
   gespmm::Features f;
   f.mean_deg = mean_deg;
   f.cov = cov;
   f.frac_lt32 = frac_lt32;
   f.M = int(M);
-  const gespmm::SelectedConfig s = gespmm::select_config(f, int(N));
-  return {s.cf, s.rpb, s.vec, s.sub};
+  const gespmm::SelectedConfig s = gespmm::select_config(f, int(N), row_only);
+  return {s.cf, s.rpb, s.vec, s.sub, s.items};
 }
 
 gespmm::Features rule_features(double mean_deg, double cov, int64_t M, int64_t K) {
@@ -220,7 +220,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("rowptr"), py::arg("nnz"), py::arg("items"), py::arg("max_n"), py::arg("lowp") = false);
   m.def("spmm_merge", &spmm_merge, "C = A (CSR) @ B by merge path with a prebuilt plan (sum, deterministic)");
   m.def("spmm_max_backward", &spmm_max_backward, "dB for max aggregation (gradient to each maximum's edge)");
-  m.def("select", &select_py, "learned selector: (cf, rpb, vec, sub) for these features and N");
+  m.def("select", &select_py, "learned selector: [cf, rpb, vec, sub, items] for these features and N (items > 0: merge path; row_only restricts to row split)",
+        py::arg("mean_deg"), py::arg("cov"), py::arg("frac_lt32"), py::arg("M"), py::arg("N"),
+        py::arg("row_only") = false);
   m.def("rule", &rule_py, "rulebook selector: [decomp, items, row cf, rpb, vec, sub, merge cf, rpb, vec, sub]");
   m.def("explain_rule", &explain_rule_py, "rulebook selector: the rules that fired, with their numbers");
 }

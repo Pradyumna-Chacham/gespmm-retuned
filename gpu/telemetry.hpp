@@ -51,6 +51,13 @@ class Telemetry {
   }
   bool ok() const { return ok_; }
 
+  // The SM clock right now (MHz), NaN without NVML. Read between trials (SEL2 / D-189: per-trial clocks).
+  double sm_clock_now() const {
+    unsigned int clk = 0;
+    if (ok_ && nvmlDeviceGetClockInfo(dev_, NVML_CLOCK_SM, &clk) == NVML_SUCCESS) return double(clk);
+    return std::numeric_limits<double>::quiet_NaN();
+  }
+
   void start() {
     if (!ok_) return;
     clk_ = pow_ = 0;

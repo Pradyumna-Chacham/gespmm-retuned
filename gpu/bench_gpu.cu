@@ -92,15 +92,16 @@
 //                                          (preprocess_ms empty); launched on the default stream, so skipped under --sm-counts
 //   sputnik                                (G11) Sputnik's CudaSpmm (needs a build with GESPMM_SPUTNIK_DIR); preprocess_ms = its row
 //                                          swizzle (host sort of the rows by length + upload, once per matrix); fp32 sum only
-//   selector                               the learned selector's choice for this matrix and N
-//                                          (include/selector_generated.hpp); row variant = "selector"
+//   selector                               the learned selector's choice for this matrix and N, row-split members only
+//                                          (include/selector_generated.hpp, select_config(.., row_only = true)); row variant = "selector"
 //   rulebook                               the rulebook's choice (include/rulebook_generated.hpp, D-172): merge path
 //                                          (`_mp32`) when R1 fires, else its row split; row variant = "rulebook"
 //                                          (--max: row split only, "rulebook_max"; --precision f16|bf16: merge kept,
 //                                          "rulebook_f16" / "rulebook_bf16")
-//   auto                                   the deployed default (S-auto): the rulebook's merge path (`_mp32`) when R1 fires
-//                                          (fp32 sum), else the kNN selector's choice; row variant = "auto"
-//                                          (--max: the selector's choice, "auto_max"; --precision f16|bf16: merge kept,
+//   auto                                   the deployed default (SEL2): one kNN over a portfolio that may hold merge-path
+//                                          configs (include/selector_generated.hpp, trained on Z2); a merge pick runs as
+//                                          `_mpI`, else a row split; row variant = "auto"
+//                                          (--max: row-split members only, "auto_max"; --precision f16|bf16: merge kept,
 //                                          "auto_f16" / "auto_bf16")
 //
 // Protocol per (variant, N): C poisoned with NaN, 1 launch (t_first_ms), validation against the
@@ -433,7 +434,25 @@ Options parse_args(int argc, char** argv) {
 struct Timing {
   Stats st;
   int iters = 0;
+  std::vector<double> trial_ms;   // per-launch ms of each trial
+  std::vector<double> trial_mhz;  // SM clock (NVML) read right after each trial's sync; NaN without NVML
 };
+
+// "a;b;c" with printf format `fmt`; non-finite values are written as empty cells ("a;;c"); all-empty -> "".
+inline std::string join_trials(const std::vector<double>& v, const char* fmt) {
+  std::string out;
+  bool any = false;
+  for (size_t k = 0; k < v.size(); ++k) {
+    if (k) out += ';';
+    if (std::isfinite(v[k])) {
+      char b[32];
+      std::snprintf(b, sizeof b, fmt, v[k]);
+      out += b;
+      any = true;
+    }
+  }
+  return any ? out : std::string();
+}
 
 template <typename F>
 Timing time_launches(F&& launch, const Options& o, Telemetry* tel = nullptr, TelemetryResult* tr_out = nullptr) {
@@ -460,11 +479,13 @@ Timing time_launches(F&& launch, const Options& o, Telemetry* tel = nullptr, Tel
     float ms = 0;
     CUDA_OK(cudaEventElapsedTime(&ms, e0, e1));
     per_launch.push_back(double(ms) / t.iters);
+    if (tel) t.trial_mhz.push_back(tel->sm_clock_now());  // right after the sync, outside the timed span
   }
   if (tel && tr_out) *tr_out = tel->stop();
   cudaEventDestroy(e0);
   cudaEventDestroy(e1);
   t.st = stats_of(per_launch);
+  t.trial_ms = per_launch;
   return t;
 }
 
@@ -828,6 +849,9 @@ struct Bench {
     c.sm_clock_mhz_avg = c.mem_clock_mhz = c.temp_c_max = c.power_w_avg = c.energy_mj_per_launch = kNaN;
     c.gflops = c.gbps_ideal = c.frac_peak_bw = c.gflops_per_w = kNaN;
     c.throttle_reasons = -1;
+    c.sm_clock_mhz_min = c.sm_clock_mhz_max = kNaN;
+    c.trial_ms.clear();
+    c.trial_mhz.clear();
     return c;
   }
 
@@ -1121,6 +1145,13 @@ struct Bench {
     r.temp_c_max = tr.temp_c_max;
     r.power_w_avg = tr.power_w_avg;
     r.throttle_reasons = tr.reasons;
+    for (double mhz : t.trial_mhz) {  // per-trial SM clocks (empty / NaN without NVML)
+      if (!std::isfinite(mhz)) continue;
+      r.sm_clock_mhz_min = std::isfinite(r.sm_clock_mhz_min) ? std::min(r.sm_clock_mhz_min, mhz) : mhz;
+      r.sm_clock_mhz_max = std::isfinite(r.sm_clock_mhz_max) ? std::max(r.sm_clock_mhz_max, mhz) : mhz;
+    }
+    r.trial_ms = join_trials(t.trial_ms, "%.6g");
+    r.trial_mhz = join_trials(t.trial_mhz, "%.0f");
     if (o.energy_ms > 0 && tel.ok()) {  // a window long enough for the coarse energy counter
       const int n = int(std::clamp(std::ceil(o.energy_ms / std::max(t.st.median, 1e-4)), 1.0, 2e6));
       tel.start();
@@ -1320,20 +1351,23 @@ int main(int argc, char** argv) {
         add(Variant{Kind::Ours, 0, rcfg, 0, "rulebook", b.feat_ms + rule_ms});
         continue;
       }
-      if (v.kind == Kind::Auto) {  // R1's merge path (fp32 sum) when it fires, else the kNN selector
+      if (v.kind == Kind::Auto) {  // one kNN over a portfolio that may hold merge-path members (SEL2)
         if (v.label == "auto_vx2" && !o.lowp()) {
           std::fprintf(stderr, "note: auto_vx2 is for --precision f16 / bf16 only, skipped\n");
           continue;
         }
         const auto ta0 = std::chrono::steady_clock::now();
-        const rules::RuleChoice rc = rules::select_rule(b.feat, N);
-        const SelectedConfig sc = select_config(b.feat, N);
+        // merge path has no max kernels: --op max runs are row-split only
+        auto make_cfg = [&](const SelectedConfig& c) {
+          KernelConfig k{true, c.cf, c.rpb, c.vec, true, false};
+          k.sub = c.sub;
+          if (c.items > 0) k.merge = c.items;  // the plan is built on demand (merge_plan)
+          k.pipe = v.cfg.pipe;  // O2: auto_ppP
+          return k;
+        };
+        KernelConfig acfg = make_cfg(select_config(b.feat, N, o.op_max));
+        if (!config_valid(acfg, N)) acfg = make_cfg(select_config(b.feat, N, true));  // no kernel for the pick: row split
         const double auto_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count();
-        const bool merge = rc.decomp == 2 && !o.op_max;
-        KernelConfig acfg{true, merge ? rc.merge.cf : sc.cf, merge ? rc.merge.rpb : sc.rpb, merge ? rc.merge.vec : sc.vec, true, false};
-        acfg.sub = merge ? rc.merge.sub : sc.sub;
-        if (merge) acfg.merge = rc.items;  // the plan is built on demand (merge_plan)
-        acfg.pipe = v.cfg.pipe;  // O2: auto_ppP
         if (acfg.pipe != 0 && !config_valid(acfg, N)) {
           std::fprintf(stderr, "auto_pp%d: %s has no pipe kernel at N=%d, skipped\n", acfg.pipe, acfg.name().c_str(), N);
           continue;
@@ -1346,7 +1380,7 @@ int main(int argc, char** argv) {
         continue;
       }
       const auto ts0 = std::chrono::steady_clock::now();
-      const SelectedConfig sc = select_config(b.feat, N);  // resolved per N from cheap features
+      const SelectedConfig sc = select_config(b.feat, N, true);  // resolved per N from cheap features; row split only
       const double sel_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
       KernelConfig scfg{true, sc.cf, sc.rpb, sc.vec, true, false};
       scfg.sub = sc.sub;

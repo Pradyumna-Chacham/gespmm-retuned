@@ -14,10 +14,10 @@ rebuilt when N outgrows it; do not use one Graph on two streams at once. reduce=
 
     Y = spmm(g, X, config="rulebook")    # the rulebook (include/rulebook_generated.hpp): merge path when R1 says
                                          # so, else its row split; reduce="max" uses the row split
-    Y = spmm(g, X, config="selector")    # the learned kNN selector alone (include/selector_generated.hpp)
+    Y = spmm(g, X, config="selector")    # the row-split-only version of the kNN selector (include/selector_generated.hpp)
 
-The default config is "auto": the merge path with the rulebook's merge parameters when R1 fires (fp32 sum),
-else the kNN selector's choice; reduce="max" uses the selector's row split.
+The default config is "auto": one kNN over a portfolio of configs that may include merge-path members
+(include/selector_generated.hpp, trained on sweep Z2); reduce="max" uses the row-split-only selector.
 B may be float32, float16 or bfloat16 (sum only): the output has B's dtype, A's values and every sum stay fp32.
 A lowp row split runs at SUB 32 / CF <= 4 (clamp_lowp); a lowp merge plan is built with lowp=True and cached apart.
 The extension is built just-in-time on first use (cached under ~/.cache/torch_extensions).
@@ -126,13 +126,12 @@ class _Csr:
 
     def _config(self, n: int, config) -> tuple[int, int, int, int, int]:
         if config == "selector":
-            return (*ext().select(*self.feats[:3], self.feats[3], n), 0)
+            return (*ext().select(*self.feats[:3], self.feats[3], n, True)[:4], 0)
         if config == "rulebook":
             r = self.rule(n)
             return (*r[6:10], r[1]) if r[0] == 2 else (*r[2:6], 0)
-        if config == "auto":  # R1's merge path when it fires, else the kNN selector
-            r = self.rule(n)
-            return (*r[6:10], r[1]) if r[0] == 2 else self._config(n, "selector")
+        if config == "auto":  # one kNN over a portfolio that may hold merge-path members (items > 0)
+            return tuple(ext().select(*self.feats[:3], self.feats[3], n, False))
         if config == "paper":
             return (*clamp(*PAPER, 32, n), 0)
         cfg = merge_config(n) if config == "merge" else tuple(config)
