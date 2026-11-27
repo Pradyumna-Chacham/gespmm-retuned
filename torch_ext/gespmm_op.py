@@ -137,7 +137,10 @@ class _Csr:
             r = self.rule(n)
             return (*r[6:10], r[1]) if r[0] == 2 else (*r[2:6], 0)
         if config == "auto":  # one kNN over a portfolio that may hold merge-path members (items > 0)
-            return tuple(ext().select(*self.feats[:3], self.feats[3], n, False))
+            cfg = tuple(ext().select(*self.feats[:3], self.feats[3], n, False))
+            if not ext().valid(*cfg, n, 0):  # e.g. a VEC 4 merge member at N = 33: the row-split pick, as bench_gpu does
+                return self._config(n, "selector")
+            return cfg
         if config == "paper":
             return (*clamp(*PAPER, 32, n), 0)
         cfg = merge_config(n) if config == "merge" else tuple(config)

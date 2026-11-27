@@ -69,6 +69,8 @@ def check(name, A: sp.csr_matrix, Ns, configs):
         failures += not ok
         f = g.A.feats  # auto = the portfolio kNN's pick (SEL2, D-196), selector = the row-split kNN's (clamped)
         a_cfg, s_cfg = tuple(ext().select(*f[:3], f[3], N, False)), g.A.config(N, "selector")
+        if not ext().valid(*a_cfg, N, 0):  # no kernel for the pick at this N: auto falls back to the row-split pick
+            a_cfg = s_cfg
         ok = g.A.config(N, "auto") == a_cfg and s_cfg[4] == 0 and ext().valid(*s_cfg, N, 0)
         print(f"  {'ok  ' if ok else 'FAIL'} N={N} auto binding {g.A.config(N, 'auto')}, selector {s_cfg}")
         failures += not ok
