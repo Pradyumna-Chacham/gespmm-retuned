@@ -47,7 +47,7 @@ BUILD_DIR=build-arc-seltrain bash scripts/arc/build.sh -DGESPMM_SELECTOR_DIR=\$(
 build-arc-seltrain/test_selector && build-arc-seltrain/test_rulebook
 ctest --test-dir build-arc --output-on-failure -R \"kernels|smoke|selector|rulebook\"
 mkdir -p results/raw/R3
-h() { cuobjdump -sass \"\$1\" | grep -v -E \"^\\s*(Fatbin|code for|arch|identifier|=)\" | md5sum | cut -d\" \" -f1; }
+h() { cuobjdump -sass \"\$1\" | sed -E \"s/_GLOBAL__N__[0-9a-f_]+/_ANON_/g\" | md5sum | cut -d\" \" -f1; }  # anonymous-namespace names embed a per-path hash
 { echo \"tag \$(git rev-parse --short HEAD)\"
   echo \"clean clone build-arc/bench_gpu \$(h build-arc/bench_gpu)\"
   echo \"working tree ~/gespmm-retuned/build-arc/bench_gpu \$(h \$HOME/gespmm-retuned/build-arc/bench_gpu)\"
