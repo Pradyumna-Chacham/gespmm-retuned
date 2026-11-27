@@ -11,6 +11,7 @@
 //                          sched    omp with static:0, static:64, dynamic:16, dynamic:64, dynamic:256, guided:0
 //                          blocked  blk{16,32,64,128}:static:0 and blk{16,32,64,128}:dynamic:64 (only NB < N)
 //                          simd     omp:dynamic:64 at AVX2 (@256) and scalar (@0)
+//                          mklopts  mkl, mkl+col, mkl+mem0, mkl+mem1, mkl+ord, mkl+h0, mkl+h10000, mkl+col+ord (C3)
 //   --threads LIST       OpenMP thread counts (default: all cores); serial always runs once, 1 thread
 //   --warmup W           warm-up runs (default 3; 1 when a single run takes > 1 s)
 //   --reps R             max timed reps (default 10); fewer when slow: clamp(target_s / t_rep, 3, R).
@@ -18,7 +19,7 @@
 //   --target-s S         time budget per variant for choosing the rep count (default 2)
 //   --exp ID  --skip-existing
 //   --perf-iters K       profiling mode (for `perf stat`): one variant, one N, one thread count; load, build B,
-//                        mkl_prepare if mkl, one warm-up call, then exactly K calls. No validation, no CSV
+//                        mkl_prepare / aocl_prepare if mkl / aocl, one warm-up call, then exactly K calls. No validation, no CSV
 //                        (--out not needed). Prints `perf_iters K variant N nnz`.
 //
 // Protocol per (variant, threads, N): C poisoned with NaN, 1 run (t_first_ms) validated against the
@@ -103,6 +104,9 @@ std::vector<CpuConfig> expand(const std::string& spec) {
     } else if (t == "simd") {
       labels.push_back("omp:dynamic:64@256");
       labels.push_back("omp:dynamic:64@0");
+    } else if (t == "mklopts") {
+      for (const char* l : {"mkl", "mkl+col", "mkl+mem0", "mkl+mem1", "mkl+ord", "mkl+h0", "mkl+h10000", "mkl+col+ord"})
+        labels.push_back(l);
     } else {
       labels.push_back(t);
     }
@@ -113,6 +117,10 @@ std::vector<CpuConfig> expand(const std::string& spec) {
     CpuConfig c = cpu::parse_cpu_config(l);
     if (c.algo == Algo::Mkl && !cpu::mkl_available()) {
       std::fprintf(stderr, "bench_cpu: MKL not compiled in, dropping 'mkl'\n");
+      continue;
+    }
+    if (c.algo == Algo::Aocl && !cpu::aocl_available()) {
+      std::fprintf(stderr, "bench_cpu: AOCL-Sparse not compiled in, dropping 'aocl'\n");
       continue;
     }
     if (seen.insert(c.label()).second) out.push_back(c);
@@ -185,11 +193,11 @@ void write_meta(const Options& o, const std::string& matrix, const std::string& 
   std::fprintf(f,
                "{\"ts\":\"%s\",\"run_id\":\"%s\",\"exp_id\":\"%s\",\"git_commit\":\"%s\",\"host\":\"%s\","
                "\"slurm_job\":\"%s\",\"slurm_task\":\"%s\",\"matrix\":\"%s\",\"cpu\":\"%s\",\"procs\":%d,"
-               "\"compiler\":\"%s\",\"march\":\"%s\",\"mkl\":\"%s\",\"reps\":%d,\"target_s\":%g%s}\n",
+               "\"compiler\":\"%s\",\"march\":\"%s\",\"mkl\":\"%s\",\"aocl\":\"%s\",\"reps\":%d,\"target_s\":%g%s}\n",
                now_iso().c_str(), run_id.c_str(), o.exp.c_str(), git_commit(), hostname().c_str(),
                std::getenv("SLURM_ARRAY_JOB_ID") ? std::getenv("SLURM_ARRAY_JOB_ID") : "",
                std::getenv("SLURM_ARRAY_TASK_ID") ? std::getenv("SLURM_ARRAY_TASK_ID") : "", matrix.c_str(),
-               model.c_str(), omp_get_num_procs(), __VERSION__, GESPMM_CPU_MARCH, mkl.c_str(), o.reps, o.target_s,
+               model.c_str(), omp_get_num_procs(), __VERSION__, GESPMM_CPU_MARCH, mkl.c_str(), cpu::aocl_version(), o.reps, o.target_s,
                omp.c_str());
   std::fclose(f);
 }
@@ -226,14 +234,22 @@ int main(int argc, char** argv) {
     std::vector<double> busy(size_t(std::max(o.threads[0], omp_get_num_procs())), 0.0);
     if (c.algo == Algo::Mkl) {
       double pre = 0;
-      if (!cpu::mkl_prepare(A, N, &pre)) {
+      if (!cpu::mkl_prepare(A, N, &pre, c, B.data())) {
         std::fprintf(stderr, "bench_cpu: mkl_prepare failed\n");
+        return 2;
+      }
+    }
+    if (c.algo == Algo::Aocl) {
+      double pre = 0;
+      if (!cpu::aocl_prepare(A, N, &pre)) {
+        std::fprintf(stderr, "bench_cpu: aocl_prepare failed\n");
         return 2;
       }
     }
     cpu::run_config(c, A, B.data(), C.get(), N, busy.data());  // warm-up
     for (int i = 0; i < o.perf_iters; ++i) cpu::run_config(c, A, B.data(), C.get(), N, busy.data());
     if (c.algo == Algo::Mkl) cpu::mkl_release();
+    if (c.algo == Algo::Aocl) cpu::aocl_release();
     std::printf("perf_iters %d %s %d %lld\n", o.perf_iters, c.label().c_str(), N, (long long)A.nnz);
     return 0;
   }
@@ -279,19 +295,28 @@ int main(int argc, char** argv) {
         r.N = N;
         r.variant = c.label();
         r.kernel = c.algo == Algo::Serial ? "serial" : c.algo == Algo::OmpRows ? "omp" : c.algo == Algo::Blocked ? "blocked"
-                 : c.algo == Algo::Merge ? "merge" : "mkl";
+                 : c.algo == Algo::Merge ? "merge" : c.algo == Algo::Aocl ? "aocl" : "mkl";
         if (c.algo == Algo::OmpRows || c.algo == Algo::Blocked) {
           r.sched = c.sched;
           r.chunk = c.chunk;
         }
         if (c.algo == Algo::Blocked) r.nb = c.nb;
         r.threads = threads;
-        r.simd = c.algo == Algo::Mkl ? -1 : c.simd;
+        r.simd = (c.algo == Algo::Mkl || c.algo == Algo::Aocl) ? -1 : c.simd;
         r.timing_mode = "wall";
 
         if (c.algo == Algo::Mkl) {
           double pre = 0;
-          if (!cpu::mkl_prepare(A, N, &pre)) {
+          if (!cpu::mkl_prepare(A, N, &pre, c, B.data())) {
+            r.status = "unsupported";
+            csv.write(r);
+            continue;
+          }
+          r.preprocess_ms = pre;
+        }
+        if (c.algo == Algo::Aocl) {
+          double pre = 0;
+          if (!cpu::aocl_prepare(A, N, &pre)) {
             r.status = "unsupported";
             csv.write(r);
             continue;
@@ -304,6 +329,7 @@ int main(int argc, char** argv) {
         double t0 = omp_get_wtime();
         cpu::run_config(c, A, B.data(), C.get(), N, busy.data());
         const double first = omp_get_wtime() - t0;
+        if (c.algo == Algo::Mkl) cpu::mkl_fetch(C.get(), A.M, N);  // +col: row-major copy for validation only
         r.t_first_ms = first * 1e3;
         const Validation v = cache.ok() ? cache.validate(C.get()) : validate_spmm(A, B.data(), C.get(), N, cr);
         r.correct = v.ok ? 1 : 0;
@@ -339,6 +365,7 @@ int main(int argc, char** argv) {
           }
         }
         if (c.algo == Algo::Mkl) cpu::mkl_release();
+        if (c.algo == Algo::Aocl) cpu::aocl_release();
         const Stats st = stats_of(times);
         apply_stats(r, st);
         r.trials = reps;

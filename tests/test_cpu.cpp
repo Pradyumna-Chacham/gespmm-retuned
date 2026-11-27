@@ -74,6 +74,17 @@ static void test_parse() {
   CHECK(parse_cpu_config("merge:1").label() == "merge");
   CHECK_THROWS(parse_cpu_config("serial+pf8"));
   CHECK_THROWS(parse_cpu_config("mkl+pf8"));
+  for (const char* l : {"mkl", "mkl+col", "mkl+mem0", "mkl+mem1", "mkl+ord", "mkl+h0", "mkl+h10000", "mkl+col+ord",
+                        "mkl+col+mem1+ord+h5", "aocl"})
+    CHECK(parse_cpu_config(l).label() == l);
+  CHECK(parse_cpu_config("mkl+ord+col").label() == "mkl+col+ord");
+  CHECK(parse_cpu_config("mkl+h100").label() == "mkl" && parse_cpu_config("mkl+h0").label() == "mkl+h0");
+  c = parse_cpu_config("mkl+h7+mem0+col");
+  CHECK(c.algo == Algo::Mkl && c.mkl_col == 1 && c.mkl_mem == 0 && c.mkl_hint == 7 && c.mkl_ord == 0);
+  CHECK(parse_cpu_config("mkl").mkl_mem == -1 && parse_cpu_config("mkl").mkl_hint == 100);
+  for (const char* l : {"mkl+col+col", "mkl+mem2", "mkl+mem0+mem1", "mkl+h", "mkl+h-1", "mkl+pk2", "mkl+", "omp:static:0+col",
+                        "merge+ord", "serial+h5", "aocl+pf8", "aocl+col", "blk32:static:0+ord"})
+    CHECK_THROWS(parse_cpu_config(l));
   CHECK_THROWS(parse_cpu_config("omp:static:0+pf0"));
   CHECK_THROWS(parse_cpu_config("merge:0"));
   for (const char* l : {"omp:static:0+pk0", "merge+pk0", "merge+pf8+pk2", "omp:dynamic:64+pk1@256", "merge:4+pk2", "omp:static:0+pf8+pk2@0"})
@@ -107,7 +118,10 @@ static void test_all_variants() {
   for (const char* b : {"omp:static:0", "omp:dynamic:64", "merge"})  // B2b packing
     for (const char* k : {"+pk0", "+pk1", "+pk2", "+pk4"}) labels.push_back(std::string(b) + k);
   for (const char* l : {"omp:static:0+pf8+pk4", "merge+pf8+pk2", "merge:4+pk4"}) labels.push_back(l);
-  if (mkl_available()) labels.push_back("mkl");
+  if (mkl_available())
+    for (const char* l : {"mkl", "mkl+col", "mkl+mem0", "mkl+mem1", "mkl+ord", "mkl+h0", "mkl+h10000", "mkl+col+ord"})
+      labels.push_back(l);
+  if (aocl_available()) labels.push_back("aocl");
 
   std::vector<double> busy(size_t(omp_get_num_procs()) + 8, 0.0);
   int runs = 0;
@@ -118,17 +132,25 @@ static void test_all_variants() {
       for (const auto& l : labels)
         for (int simd : {512, 256, 0}) {
           CpuConfig c = parse_cpu_config(l);
-          if (c.algo == Algo::Mkl && simd != 512) continue;
+          if ((c.algo == Algo::Mkl || c.algo == Algo::Aocl) && simd != 512) continue;
           c.simd = simd;
           for (int threads : {1, 4, 7}) {  // 7: merge-path segment boundaries at odd positions
             omp_set_num_threads(threads);
             if (c.algo == Algo::Mkl) {
               double pre = 0;
-              CHECK(mkl_prepare(A, N, &pre));
+              CHECK(mkl_prepare(A, N, &pre, c, B.data()));
+            }
+            if (c.algo == Algo::Aocl) {
+              double pre = 0;
+              CHECK(aocl_prepare(A, N, &pre));
             }
             std::fill(C.begin(), C.end(), std::numeric_limits<float>::quiet_NaN());
             run_config(c, A, B.data(), C.data(), N, busy.data());
-            if (c.algo == Algo::Mkl) mkl_release();
+            if (c.algo == Algo::Mkl) {
+              mkl_fetch(C.data(), A.M, N);
+              mkl_release();
+            }
+            if (c.algo == Algo::Aocl) aocl_release();
             Validation v = validate_spmm(A, B.data(), C.data(), N);
             CHECK(v.ok);
             if (!v.ok)
@@ -139,7 +161,8 @@ static void test_all_variants() {
         }
     }
   }
-  std::printf("%d validated CPU runs (MKL %s)\n", runs, mkl_available() ? "included" : "not compiled in");
+  std::printf("%d validated CPU runs (MKL %s, AOCL %s)\n", runs, mkl_available() ? "included" : "not compiled in",
+              aocl_available() ? "included" : "not compiled in");
 }
 
 int main() {

@@ -88,6 +88,28 @@ if(GESPMM_ENABLE_MKL)
   endif()
 endif()
 
+# AOCL-Sparse baseline (C2): built from source by scripts/arc/build_aocl.sh into $HOME/aocl/<version>
+set(GESPMM_AOCL_VERSION "6.0.0" CACHE STRING "AOCL-Sparse release tag installed under GESPMM_AOCL_DIR")
+option(GESPMM_ENABLE_AOCL "Build the AOCL-Sparse baseline when found" ON)
+set(GESPMM_AOCL_DIR "$ENV{HOME}/aocl/${GESPMM_AOCL_VERSION}" CACHE PATH "AOCL install prefix (build_aocl.sh)")
+if(GESPMM_ENABLE_AOCL)
+  find_path(AOCL_INCLUDE_DIR aoclsparse.h HINTS ${GESPMM_AOCL_DIR}/include NO_DEFAULT_PATH)
+  find_library(AOCL_SPARSE_LIB aoclsparse HINTS ${GESPMM_AOCL_DIR}/lib ${GESPMM_AOCL_DIR}/lib64 NO_DEFAULT_PATH)
+  if(AOCL_INCLUDE_DIR AND AOCL_SPARSE_LIB)
+    target_include_directories(gespmm_cpu PUBLIC ${AOCL_INCLUDE_DIR})
+    target_link_libraries(gespmm_cpu PUBLIC ${AOCL_SPARSE_LIB})
+    get_filename_component(AOCL_LIB_DIR ${AOCL_SPARSE_LIB} DIRECTORY)
+    set_target_properties(gespmm_cpu PROPERTIES INTERFACE_LINK_DIRECTORIES "${AOCL_LIB_DIR}")
+    target_link_options(gespmm_cpu PUBLIC "-Wl,-rpath,${AOCL_LIB_DIR}"
+      "-Wl,-rpath,${GESPMM_AOCL_DIR}/utils/lib" "-Wl,-rpath,${GESPMM_AOCL_DIR}/utils/lib64"
+      "-Wl,-rpath,${GESPMM_AOCL_DIR}/blis/lib" "-Wl,-rpath,${GESPMM_AOCL_DIR}/libflame/lib")
+    target_compile_definitions(gespmm_cpu PUBLIC GESPMM_HAVE_AOCL GESPMM_AOCL_VERSION="${GESPMM_AOCL_VERSION}")
+    message(STATUS "AOCL-Sparse baseline enabled (${AOCL_SPARSE_LIB}, ${GESPMM_AOCL_VERSION})")
+  else()
+    message(STATUS "AOCL-Sparse not found in ${GESPMM_AOCL_DIR}: CPU AOCL baseline disabled")
+  endif()
+endif()
+
 add_executable(bench_cpu cpu/bench_cpu.cpp)
 target_link_libraries(bench_cpu PRIVATE gespmm_cpu)
 target_compile_options(bench_cpu PRIVATE -march=${GESPMM_CPU_MARCH})

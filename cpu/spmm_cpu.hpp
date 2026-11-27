@@ -19,7 +19,7 @@ GESPMM_DECLARE_FLAVOUR(avx2)
 GESPMM_DECLARE_FLAVOUR(scalar)
 #undef GESPMM_DECLARE_FLAVOUR
 
-enum class Algo { Serial, OmpRows, Blocked, Merge, Mkl };
+enum class Algo { Serial, OmpRows, Blocked, Merge, Mkl, Aocl };
 
 // One CPU configuration. Label grammar (bench_cpu --variants):
 //   serial[@simd]                  single thread
@@ -34,7 +34,13 @@ enum class Algo { Serial, OmpRows, Blocked, Merge, Mkl };
 //   (any other N runs the base code). Rows shorter than 8 use one accumulator set; R > 1 also takes groups
 //   of R short rows together (omp: the schedule chunk then counts groups of R rows). Sums in nonzero
 //   order, so results differ from the base labels in the last bits. Labels write +pf before +pk.
-//   mkl                            Intel MKL mkl_sparse_s_mm (vendor baseline)
+//   mkl[+col][+mem0|+mem1][+ord][+h<n>]   Intel MKL mkl_sparse_s_mm (vendor baseline); suffixes (C3), printed in
+//                                  this order, parsed in any order, each at most once:
+//     +col      B and C column-major (ldb = K, ldc = M); the timed call excludes any transpose
+//     +mem0/+mem1  mkl_sparse_set_memory_hint NONE / AGGRESSIVE before optimize (default: none called)
+//     +ord      mkl_sparse_order after create
+//     +h<n>     expected_calls = n in mkl_sparse_set_mm_hint (default 100, printed as no suffix); +h0 skips the hint
+//   aocl                           AMD AOCL-Sparse aoclsparse_scsrmm (vendor baseline, C2); no suffixes
 // simd = 512 (AVX-512, default) | 256 (AVX2) | 0 (scalar, vectorisation disabled)
 struct CpuConfig {
   Algo algo = Algo::OmpRows;
@@ -45,6 +51,7 @@ struct CpuConfig {
   int pf = 0;  // prefetch distance in nonzeros, 0 = off
   int k = 1;   // merge: segments per thread
   int pk = 4;  // short-row packing group size R (1, 2, 4), 0 = off; 4 default on omp/merge, 0 elsewhere
+  int mkl_col = 0, mkl_mem = -1, mkl_ord = 0, mkl_hint = 100;  // MKL only; mem -1 = no memory hint
 
   std::string label() const;
 };
@@ -59,8 +66,18 @@ void run_config(const CpuConfig& c, const Csr& A, const float* B, float* C, int 
 // MKL: handle creation + mm hint + mkl_sparse_optimize, timed (the preprocessing cost). Returns
 // false when MKL is not compiled in or rejects the matrix.
 bool mkl_available();
-bool mkl_prepare(const Csr& A, int N, double* preprocess_ms);
+bool mkl_prepare(const Csr& A, int N, double* preprocess_ms);  // plain `mkl`
+// With the MKL options of `c`; B is only read for +col (copied to a column-major buffer, outside preprocess_ms).
+bool mkl_prepare(const Csr& A, int N, double* preprocess_ms, const CpuConfig& c, const float* B);
+// +col only: copies the column-major result of the last run_config into row-major C (no-op otherwise).
+void mkl_fetch(float* C, int M, int N);
 void mkl_release();
+
+// AOCL-Sparse: handle + descriptor + optimize, timed. False when not compiled in or on failure.
+bool aocl_available();
+bool aocl_prepare(const Csr& A, int N, double* preprocess_ms);
+void aocl_release();
+const char* aocl_version();  // "none" when not compiled in
 
 }  // namespace cpu
 }  // namespace gespmm
