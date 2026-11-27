@@ -179,6 +179,8 @@ void write_meta(const Options& o, const std::string& matrix, const std::string& 
   char buf[256];
   mkl_get_version_string(buf, sizeof buf);
   mkl = buf;
+  // C1: the code path MKL's dispatcher picked on this CPU (MKL_CBWR_* branch; 10 = AVX2, 12 = AVX512, 14 = AVX512_E1)
+  omp += ",\"mkl_auto_branch\":" + std::to_string(mkl_cbwr_get_auto_branch());
 #endif
   std::fprintf(f,
                "{\"ts\":\"%s\",\"run_id\":\"%s\",\"exp_id\":\"%s\",\"git_commit\":\"%s\",\"host\":\"%s\","

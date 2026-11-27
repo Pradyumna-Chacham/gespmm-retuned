@@ -20,10 +20,13 @@
 #   THREADS    bench_cpu --threads                           (default: 16)
 #   EXTRA      more bench_cpu flags
 #   MANIFEST   matrix list under $HOME                       (default: ~/gespmm-data/manifest.txt)
+#   BIND       OMP_PROC_BIND (default: close, as env_arc.sh; spread for C4)
+#   PERF_FREQ=1  wrap the run in perf stat cycles,task-clock -> <csv>.freq (C11: effective GHz)
 # Re-submitting is safe: finished matrices (<csv>.done) are skipped.
 set -uo pipefail
 cd "${SLURM_SUBMIT_DIR:-$(pwd)}"
 source scripts/env_arc.sh >/dev/null 2>&1
+export OMP_PROC_BIND="${BIND:-close}"  # env_arc.sh sets close; BIND overrides it after sourcing
 
 MANIFEST="${MANIFEST:-$HOME/gespmm-data/manifest.txt}"
 EXP="${EXP:-X7}"
@@ -39,7 +42,9 @@ NAME="$(basename "$MATRIX" .csrbin)"
 OUTDIR="results/raw/$EXP"
 mkdir -p "$OUTDIR"
 
-echo "task $TASK: $EXP $NAME on $(hostname), $(lscpu | sed -n 's/^Model name: *//p')"
+echo "task $TASK: $EXP $NAME on $(hostname), $(lscpu | sed -n 's/^Model name: *//p'), OMP_PROC_BIND=$OMP_PROC_BIND"
+pre=()
+[ "${PERF_FREQ:-0}" = 1 ] && pre=(perf stat -x, -e cycles,task-clock -o "$OUTDIR/cpu_${NAME}.freq")
 # shellcheck disable=SC2086
-"./${BUILD:-build-arc}/bench_cpu" --matrix "$MATRIX" --N "$NS" --variants "$VARIANTS" --threads "$THREADS" \
+"${pre[@]}" "./${BUILD:-build-arc}/bench_cpu" --matrix "$MATRIX" --N "$NS" --variants "$VARIANTS" --threads "$THREADS" \
   --exp "$EXP" --skip-existing $EXTRA --out "$OUTDIR/cpu_${NAME}.csv"
