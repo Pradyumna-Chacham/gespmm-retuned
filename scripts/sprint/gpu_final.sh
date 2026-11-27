@@ -60,7 +60,10 @@ cenv() {  # cenv VAR: a setting from scripts/campaign.env (GESPMM_DATA set as on
   ( export GESPMM_DATA="$HOME/gespmm-data"; source scripts/campaign.env; eval "echo \"\${$1}\"" )
 }
 FBEST=results/campaign/final/best_configs
-need_best() { [ -d "$FBEST" ] && ls "$FBEST"/*.txt >/dev/null 2>&1 || { echo "no $FBEST/*.txt: run best (DEP=FS id), then use DEP=<FBEST id>"; exit 1; }; }
+need_best() {  # with DEP the files come from that job (gpu_array.sbatch reads BEST_DIR when each task starts)
+  [ -n "${DEP:-}" ] && return 0
+  ls "$FBEST"/*.txt >/dev/null 2>&1 || { echo "no $FBEST/*.txt: run best (DEP=FS id), then use DEP=<FBEST id>"; exit 1; }
+}
 case "${1:-}" in
   build)
     [ -s results/campaign/final/sel_train/selector_generated.hpp ] || { echo "missing results/campaign/final/sel_train"; exit 1; }
