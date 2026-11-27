@@ -25,6 +25,9 @@ TMP="$(mktemp)"; trap 'rm -f "$TMP"' EXIT
 
 # Zen 4/5 FP-width events, as this node's perf names them (empty if perf does not list them)
 FPEV="$(perf list 2>/dev/null | grep -oE 'fp_ops_retired_by_width\.[a-z0-9_]+' | sort -u | paste -sd, -)"
+# perf 4.18 (RHEL 8) has no Zen 5 event names: raw PMCx008 (FpOpsRetiredByWidth), umask 0x04 scalar, 0x08 128-bit,
+# 0x10 256-bit, 0x20 512-bit. The omp:dynamic:64@256 control (AVX2 build of our kernel) checks the umask mapping.
+[ -n "$FPEV" ] || FPEV="r0408:u,r0808:u,r1008:u,r2008:u"
 EVENTS="cycles:u,instructions:u,task-clock${FPEV:+,$FPEV}"
 {
   echo "date: $(date -Is)"; echo "host: $(hostname)"; echo "commit: $(git rev-parse --short HEAD 2>/dev/null)"
@@ -43,7 +46,7 @@ for isa in default AVX512 AVX2; do
     for n in 16 512; do
       MKL_VERBOSE=1 "$BIN" --matrix "$path" --variants mkl --N "$n" --threads "$THREADS" --perf-iters 3 \
         > "$OUT/verbose_${isa}_${name}_${n}.txt" 2>&1 || echo "verbose run failed: $isa $name N=$n"
-      vs="mkl"; [ "$isa" = default ] && vs="mkl omp:dynamic:64 merge"   # our kernels do not depend on the MKL setting
+      vs="mkl"; [ "$isa" = default ] && vs="mkl omp:dynamic:64 merge omp:dynamic:64@256"   # our kernels do not depend on the MKL setting
       for v in $vs; do
         line="$("$BIN" --matrix "$path" --variants "$v" --N "$n" --threads "$THREADS" --perf-iters 0)" \
           || { echo "skip $isa $name N=$n $v"; continue; }
