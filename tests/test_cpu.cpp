@@ -148,15 +148,18 @@ static void test_parse() {
   CHECK(parse_cpu_config("serial").pk == 0 && parse_cpu_config("mkl").pk == 0 && parse_cpu_config("blk32:static:0").pk == 0);
   CHECK(parse_cpu_config("serial").label() == "serial" && parse_cpu_config("blk32:static:0").label() == "blk32:static:0");
   // O1 / O3 / O4 / O6 suffixes
-  for (const char* l : {"omp:dynamic:64+nt", "omp:dynamic:64+ntauto", "omp:dynamic:64+ntauto64", "merge+nt", "merge:4+ntauto8",
+  for (const char* l : {"omp:dynamic:64+nt", "omp:dynamic:64+nt0", "omp:dynamic:64+ntauto64", "merge+nt", "merge:4+ntauto8",
                         "omp:dynamic:64+pf8t1", "omp:dynamic:64+pf16t0", "merge+pf32t1", "omp:static:0+pf8t0+pk2+nt@256",
                         "omp:dynamic:64+kp4096", "omp:dynamic:64+kpauto", "omp:dynamic:64+kpauto16", "omp:static:0+pf8+kp100+bf16",
-                        "omp:dynamic:64+bf16", "merge+bf16", "merge:4+pf8+pk2+ntauto+bf16@0", "blk32:static:0+pf8t1"})
+                        "omp:dynamic:64+bf16", "merge+bf16", "merge:4+pf8+pk2+bf16@0", "merge+nt0+bf16", "blk32:static:0+pf8t1"})
     CHECK(parse_cpu_config(l).label() == l);
   CHECK(parse_cpu_config("omp:dynamic:64+pf8t2").label() == "omp:dynamic:64+pf8");  // t2 is the original +pf8
   CHECK(parse_cpu_config("omp:dynamic:64+pf8").pf_t == 2 && parse_cpu_config("omp:dynamic:64+pf8t1").pf_t == 1 &&
         parse_cpu_config("omp:dynamic:64+pf8t0").pf_t == 0);
-  CHECK(parse_cpu_config("omp:dynamic:64+ntauto32").label() == "omp:dynamic:64+ntauto");
+  CHECK(parse_cpu_config("omp:dynamic:64+ntauto32").label() == "omp:dynamic:64");  // +ntauto is the default (D-206)
+  CHECK(parse_cpu_config("omp:dynamic:64+ntauto").label() == "omp:dynamic:64" && parse_cpu_config("merge").nt == 2);
+  CHECK(parse_cpu_config("serial").nt == 0 && parse_cpu_config("mkl").nt == 0 && parse_cpu_config("aocl").nt == 0 &&
+        parse_cpu_config("blk32:static:0").nt == 0 && parse_cpu_config("omp:dynamic:64+kpauto").nt == 0);
   CHECK(parse_cpu_config("omp:dynamic:64+kpauto32").label() == "omp:dynamic:64+kpauto");
   c = parse_cpu_config("omp:dynamic:64+bf16+kp512");  // suffixes parse in any order
   CHECK(c.bf16 && c.kp == 512 && c.nt == 0 && c.label() == "omp:dynamic:64+kp512+bf16");
@@ -166,7 +169,7 @@ static void test_parse() {
   CHECK(c.nt == 2 && c.nt_mib == 7);
   c = parse_cpu_config("omp:dynamic:64+kpauto16");
   CHECK(c.kp == 0 && c.kp_auto && c.kp_l3_mib == 16);
-  CHECK(!parse_cpu_config("omp:static:0").bf16 && parse_cpu_config("omp:static:0").nt == 0 &&
+  CHECK(!parse_cpu_config("omp:static:0").bf16 && parse_cpu_config("omp:static:0").nt == 2 &&
         parse_cpu_config("omp:static:0").kp == 0 && !parse_cpu_config("omp:static:0").kp_auto);
   // panel width: explicit, and auto = half of the L3 / (4 N)
   CHECK(kp_panel_cols(parse_cpu_config("omp:static:0+kp100"), 512) == 100);

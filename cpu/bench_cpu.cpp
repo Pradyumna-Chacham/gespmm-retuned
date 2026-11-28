@@ -132,7 +132,7 @@ std::vector<CpuConfig> expand(const std::string& spec) {
       for (const char* base : {"omp:dynamic:64", "merge"}) {
         auto add = [&](const std::string& sfx) { labels.push_back(std::string(base) + sfx); };
         add("");
-        if (t == "o1" || t == "ogroup") for (const char* x : {"+nt", "+ntauto"}) add(x);
+        if (t == "o1" || t == "ogroup") for (const char* x : {"+nt", "+nt0"}) add(x);  // the base label is +ntauto since D-206
         if (t == "o3" || t == "ogroup")
           for (int d : {8, 16, 32})
             for (const char* lvl : {"", "t1", "t0"}) add("+pf" + std::to_string(d) + lvl);

@@ -59,7 +59,8 @@ enum class Algo { Serial, OmpRows, Blocked, Merge, Mkl, Aocl };
 //   aocl                           AMD AOCL-Sparse aoclsparse_scsrmm (vendor baseline, C2); no suffixes
 // Optimisation suffixes (docs/review/CPU_O_SPEC.md), on omp:* and merge[:k] (blk: +pf only), any order, each once;
 // labels print them in the order +pf, +pk, +nt, +kp, +bf16:
-//   +nt | +ntauto[<MiB>]   O1: non-temporal (streaming) stores for C. +nt always; +ntauto only when M * N * 4 bytes
+//   +nt | +ntauto[<MiB>] | +nt0   O1: non-temporal (streaming) stores for C. +nt always; +ntauto (the default on omp:*
+//                          and merge since D-206, so the plain label means it) only when M * N * 4 bytes
 //                          exceeds <MiB> MiB (default 32, one CCD's L3; printed when not 32). Needs AVX-512 and a
 //                          64-byte aligned C tile, else normal stores; the avx2 / scalar flavours ignore it.
 //   +kp<P> | +kpauto[<MiB>]  O4: L3 K-panel tiling, omp:* only. A is split into column panels of P columns (kpauto:
@@ -76,7 +77,8 @@ struct CpuConfig {
   int simd = 512;
   int pf = 0;  // prefetch distance in nonzeros, 0 = off
   int pf_t = 2;  // prefetch target: 2 = prefetcht2 (original), 1 = prefetcht1, 0 = prefetcht0
-  int nt = 0, nt_mib = 32;  // O1: 0 = off, 1 = +nt, 2 = +ntauto (threshold nt_mib MiB on M * N * 4 bytes)
+  int nt = 2, nt_mib = 32;  // O1: 0 = off (+nt0), 1 = +nt, 2 = +ntauto (threshold nt_mib MiB on M * N * 4 bytes);
+                            // 2 is the default on omp:* / merge since D-206, 0 on every other algorithm
   int kp = 0;               // O4: A columns per panel, 0 = off
   bool kp_auto = false;     // O4: +kpauto, P from kp_l3_mib
   int kp_l3_mib = 32;

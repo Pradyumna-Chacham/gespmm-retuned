@@ -41,7 +41,8 @@ std::string CpuConfig::label() const {
     if (pk == 0) s += "+pk0";
     else if (pk != 4) s += "+pk" + std::to_string(pk);
     if (nt == 1) s += "+nt";
-    else if (nt == 2) s += "+ntauto" + (nt_mib != 32 ? std::to_string(nt_mib) : std::string());
+    else if (nt == 2) { if (nt_mib != 32) s += "+ntauto" + std::to_string(nt_mib); }  // +ntauto is the default (D-206)
+    else if (!(kp > 0 || kp_auto)) s += "+nt0";  // +kp implies no NT stores, so it doesn't need +nt0
     if (kp > 0) s += "+kp" + std::to_string(kp);
     else if (kp_auto) s += "+kpauto" + (kp_l3_mib != 32 ? std::to_string(kp_l3_mib) : std::string());
     if (bf16) s += "+bf16";
@@ -71,6 +72,7 @@ CpuConfig parse_cpu_config(const std::string& in) {
   if (s == "mkl") {
     c.algo = Algo::Mkl;
     c.pk = 0;
+    c.nt = 0;
     bool col = false, mem = false, ord = false, hint = false;
     for (const std::string& t : toks) {
       auto once = [&](bool& seen) {
@@ -126,6 +128,9 @@ CpuConfig parse_cpu_config(const std::string& in) {
       if (!digits(t, 2, v)) throw std::runtime_error("+pk needs a number: " + in);
       c.pk = int(v);
       if (c.pk != 0 && c.pk != 1 && c.pk != 2 && c.pk != 4) throw std::runtime_error("+pk must be 0, 1, 2 or 4: " + in);
+    } else if (t == "nt0") {
+      once(nt_g, t);
+      c.nt = 0;
     } else if (t == "nt") {
       once(nt_g, t);
       c.nt = 1;
@@ -150,18 +155,23 @@ CpuConfig parse_cpu_config(const std::string& in) {
       throw std::runtime_error("bad suffix '" + t + "' in '" + in + "'");
     }
   }
-  const bool opt = c.nt || c.kp || c.kp_auto || c.bf16;
-  if (c.nt && (c.kp || c.kp_auto)) throw std::runtime_error("+nt / +ntauto cannot combine with +kp / +kpauto: " + in);
+  const bool opt = (nt_g && c.nt) || c.kp || c.kp_auto || c.bf16;  // the default +ntauto is not an explicit option
+  if (c.kp || c.kp_auto) {
+    if (nt_g && c.nt) throw std::runtime_error("+nt / +ntauto cannot combine with +kp / +kpauto: " + in);
+    c.nt = 0;  // panels accumulate into C, so the default +ntauto is off under +kp
+  }
   if (s == "aocl") {
     if (!toks.empty()) throw std::runtime_error("suffixes are not allowed on aocl: " + in);
     c.algo = Algo::Aocl;
     c.pk = 0;
+    c.nt = 0;
     return c;
   }
   if (s == "serial") {
     if (!toks.empty()) throw std::runtime_error("suffixes are not allowed on serial: " + in);
     c.algo = Algo::Serial;
     c.pk = 0;
+    c.nt = 0;
     return c;
   }
   if (s == "merge" || s.rfind("merge:", 0) == 0) {
@@ -188,6 +198,7 @@ CpuConfig parse_cpu_config(const std::string& in) {
     if (pk_given) throw std::runtime_error("+pk is not allowed on blk: " + in);
     if (opt) throw std::runtime_error("+nt / +kp / +bf16 are not allowed on blk: " + in);
     c.pk = 0;
+    c.nt = 0;
     c.nb = std::stoi(head.substr(3));
     if (c.nb <= 0) throw std::runtime_error("block width must be positive: " + in);
   } else {
