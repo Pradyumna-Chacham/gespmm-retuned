@@ -234,6 +234,12 @@ static void test_all_variants() {
         for (int simd : {512, 256, 0}) {
           CpuConfig c = parse_cpu_config(l);
           if ((c.algo == Algo::Mkl || c.algo == Algo::Aocl) && simd != 512) continue;
+          // Vendor libraries outside their input contract (found on ARC, CPUBUILD 351871): with nnz = 0, MKL without
+          // the mm hint (mkl+h0) leaves C unwritten and AOCL's create/optimize rejects the matrix; AOCL also rejects
+          // repeated / unsorted column indices (`dup`). Our kernels are still checked on both matrices; the harness's
+          // real inputs never have either property (coo_to_csr sorts and merges, every matrix has nnz > 0).
+          if ((c.algo == Algo::Mkl || c.algo == Algo::Aocl) && name == "zero") continue;
+          if (c.algo == Algo::Aocl && name == "dup") continue;
           c.simd = simd;
           for (int threads : {1, 4, 7}) {  // 7: merge-path segment boundaries at odd positions
            // +nt: offset 0 = 64-byte aligned C (streaming stores when N % 16 == 0), offset 1 = misaligned (falls back)
