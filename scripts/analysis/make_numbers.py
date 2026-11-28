@@ -699,23 +699,33 @@ CF_EXPS = ("CF1", "CF2", "CF3")
 
 
 def cpu_final_campaign():
-    """CPU final campaign (CF1..CF3, all 118 matrices, 16 threads): ours (best of our fp32 labels per cell) against the
-    vendor bar (per-cell min of mkl and aocl, wrong / failed cells excluded). Median and range over the replicas present;
-    returns nothing until results/raw/CF1.. exist, so the names stay TBD in the PDF until then."""
+    """CPU final campaign (CF1..CF3, all 118 matrices, 16 threads). The headline (CpuVsVendorBest-*) is our one
+    deployable default kernel, `merge` (D-212), against the vendor bar (per-cell min of mkl and aocl, wrong / failed
+    cells excluded); CpuOracleVsVendor-* is the per-cell best of our fp32 labels, an upper bound no user can pick in
+    advance. bf16: `merge+bf16` against the fp32 vendor bar. Median and range over the replicas present; returns
+    nothing until results/raw/CF1.. exist, so the names stay TBD in the PDF until then."""
     have = [e for e in CF_EXPS if glob.glob(raw(e, "cpu_*.csv"))]
     if not have:
         return {}
     per = {}
     for e in have:
-        d = pd.concat(pd.read_csv(f, low_memory=False) for f in glob.glob(raw(e, "cpu_*.csv")))
+        fs = [f for f in glob.glob(raw(e, "cpu_*.csv")) if os.path.exists(f + ".done")]  # finished matrices only
+        if not fs:
+            continue
+        d = pd.concat(pd.read_csv(f, low_memory=False) for f in fs)
         d = d[(d.status == "ok") & (d.threads == 16)]
         v = d.variant.astype(str)
         mine = v.str.startswith(("omp", "blk", "merge")) & ~v.str.contains("bf16|@|\\+pk0|\\+nt0")
         t = d.pivot_table(index=["matrix", "N"], columns="variant", values="time_ms_med", aggfunc="min")
-        ours = t[[c for c in t.columns if c in set(v[mine])]].min(axis=1)
-        bf = t[[c for c in t.columns if "bf16" in c and "omp" in c or "bf16" in c and "merge" in c]].min(axis=1)
+        best = t[[c for c in t.columns if c in set(v[mine])]].min(axis=1)  # per-cell oracle over our labels
+        ours = t["merge"]                                                   # the deployable default (D-212)
+        bf = t["merge+bf16"] if "merge+bf16" in t.columns else pd.Series(np.nan, index=t.index)
         vend = t[[c for c in ("mkl", "aocl") if c in t.columns]].min(axis=1)
-        per[e] = pd.DataFrame({"r": vend / ours, "rb": vend / bf}).dropna(how="all")
+        per[e] = pd.DataFrame({"r": vend / ours, "rb": vend / bf, "ro": vend / best,
+                               "rm": t["mkl"] / ours}).dropna(how="all")
+    have = [e for e in have if e in per]
+    if not have:
+        return {}
     out = {"CpuReplicas": str(len(have)), "CpuCells": str(int(np.median([per[e].r.notna().sum() for e in have])))}
 
     def put(name, f, p=2):
@@ -724,6 +734,8 @@ def cpu_final_campaign():
         out[f"{name}-range"] = f"{min(vals):.{p}f}--{max(vals):.{p}f}" if len(have) > 1 else "one replica so far"
     put("CpuVsVendorBest", lambda x: gm(x.r))
     put("CpuVsVendorBf16", lambda x: gm(x.rb))
+    put("CpuOracleVsVendor", lambda x: gm(x.ro))
+    put("CpuVsMkl", lambda x: gm(x.rm))
     for n in (16, 32, 64, 128, 256, 512):
         sel = lambda x, n=n: x[x.index.get_level_values("N") == n]  # noqa: E731
         out[f"CpuVsVendorBest-N{n}"] = f"{np.median([gm(sel(per[e]).r) for e in have]):.2f}"
