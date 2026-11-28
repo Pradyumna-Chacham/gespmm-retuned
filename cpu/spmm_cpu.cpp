@@ -1,6 +1,7 @@
 // Label parsing, dispatch, and the MKL baseline for the CPU variants.
 #include "spmm_cpu.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <stdexcept>
@@ -35,10 +36,15 @@ std::string CpuConfig::label() const {
       return s;
     case Algo::Aocl: return "aocl";
   }
-  if (pf > 0) s += "+pf" + std::to_string(pf);
+  if (pf > 0) s += "+pf" + std::to_string(pf) + (pf_t != 2 ? "t" + std::to_string(pf_t) : "");
   if (algo == Algo::OmpRows || algo == Algo::Merge) {
     if (pk == 0) s += "+pk0";
     else if (pk != 4) s += "+pk" + std::to_string(pk);
+    if (nt == 1) s += "+nt";
+    else if (nt == 2) s += "+ntauto" + (nt_mib != 32 ? std::to_string(nt_mib) : std::string());
+    if (kp > 0) s += "+kp" + std::to_string(kp);
+    else if (kp_auto) s += "+kpauto" + (kp_l3_mib != 32 ? std::to_string(kp_l3_mib) : std::string());
+    if (bf16) s += "+bf16";
   }
   return simd == 512 ? s : s + "@" + std::to_string(simd);
 }
@@ -52,36 +58,21 @@ CpuConfig parse_cpu_config(const std::string& in) {
     s = s.substr(0, at);
     if (c.simd != 512 && c.simd != 256 && c.simd != 0) throw std::runtime_error("simd must be 512, 256 or 0: " + in);
   }
-  bool pk_given = false;
-  // Suffixes +pf<D> and +pk<R>, in either order; each is a run of digits after its tag.
-  for (const char* tag : {"+pf", "+pk"}) {
-    const size_t plus = s.find(tag);
-    if (plus == std::string::npos) continue;
-    size_t end = plus + 3;
-    while (end < s.size() && std::isdigit(static_cast<unsigned char>(s[end]))) ++end;
-    if (end == plus + 3) throw std::runtime_error(std::string(tag) + " needs a number: " + in);
-    const int v = std::stoi(s.substr(plus + 3, end - plus - 3));
-    s.erase(plus, end - plus);
-    if (tag[2] == 'f') {
-      c.pf = v;
-      if (c.pf <= 0) throw std::runtime_error("prefetch distance must be positive: " + in);
-    } else {
-      c.pk = v;
-      pk_given = true;
-      if (c.pk != 0 && c.pk != 1 && c.pk != 2 && c.pk != 4) throw std::runtime_error("+pk must be 0, 1, 2 or 4: " + in);
-    }
+  // Split "head+tok+tok...": the head names the algorithm, the tokens are its suffixes.
+  const size_t plus = s.find('+');
+  std::vector<std::string> toks;
+  for (size_t p = plus; p != std::string::npos && p < s.size();) {
+    const size_t q = s.find('+', p + 1);
+    toks.push_back(s.substr(p + 1, q == std::string::npos ? std::string::npos : q - p - 1));
+    p = q;
   }
-  if (s.find("+p") != std::string::npos) throw std::runtime_error("bad suffix in '" + in + "'");
-  if (s == "mkl" || s.rfind("mkl+", 0) == 0) {
-    if (c.pf || pk_given) throw std::runtime_error("+pf / +pk are not allowed on mkl: " + in);
+  s = s.substr(0, plus);
+  bool pk_given = false;
+  if (s == "mkl") {
     c.algo = Algo::Mkl;
     c.pk = 0;
     bool col = false, mem = false, ord = false, hint = false;
-    size_t p = 3;
-    while (p < s.size()) {  // s[p] == '+'
-      size_t q = s.find('+', p + 1);
-      const std::string t = s.substr(p + 1, q == std::string::npos ? std::string::npos : q - p - 1);
-      p = q == std::string::npos ? s.size() : q;
+    for (const std::string& t : toks) {
       auto once = [&](bool& seen) {
         if (seen) throw std::runtime_error("repeated mkl suffix '" + t + "': " + in);
         seen = true;
@@ -105,20 +96,76 @@ CpuConfig parse_cpu_config(const std::string& in) {
     }
     return c;
   }
-  if (s.find('+') != std::string::npos) throw std::runtime_error("bad suffix in '" + in + "'");
+  // Non-mkl suffixes: pf<D>[t0|t1|t2], pk<R>, nt, ntauto[<MiB>], kp<P>, kpauto[<MiB>], bf16; each at most once.
+  auto digits = [&](const std::string& t, size_t from, long long& v) {  // t[from..] all digits, at least one
+    if (from >= t.size() || t.size() - from > 9 || t.find_first_not_of("0123456789", from) != std::string::npos) return false;
+    v = std::stoll(t.substr(from));
+    return true;
+  };
+  bool pf_g = false, nt_g = false, kp_g = false, bf_g = false;
+  auto once = [&](bool& seen, const std::string& t) {
+    if (seen) throw std::runtime_error("repeated suffix '" + t + "': " + in);
+    seen = true;
+  };
+  for (const std::string& t : toks) {
+    long long v = 0;
+    if (t.rfind("pf", 0) == 0) {
+      once(pf_g, t);
+      size_t e = 2;
+      while (e < t.size() && std::isdigit(static_cast<unsigned char>(t[e]))) ++e;
+      if (e == 2) throw std::runtime_error("+pf needs a number: " + in);
+      if (e < t.size()) {
+        if (t.size() != e + 2 || t[e] != 't' || t[e + 1] < '0' || t[e + 1] > '2')
+          throw std::runtime_error("bad prefetch target (t0, t1 or t2) in '" + in + "'");
+        c.pf_t = t[e + 1] - '0';
+      }
+      if (!digits(t.substr(0, e), 2, v) || v <= 0) throw std::runtime_error("prefetch distance must be positive: " + in);
+      c.pf = int(v);
+    } else if (t.rfind("pk", 0) == 0) {
+      once(pk_given, t);
+      if (!digits(t, 2, v)) throw std::runtime_error("+pk needs a number: " + in);
+      c.pk = int(v);
+      if (c.pk != 0 && c.pk != 1 && c.pk != 2 && c.pk != 4) throw std::runtime_error("+pk must be 0, 1, 2 or 4: " + in);
+    } else if (t == "nt") {
+      once(nt_g, t);
+      c.nt = 1;
+    } else if (t.rfind("ntauto", 0) == 0) {
+      once(nt_g, t);
+      c.nt = 2;
+      if (t.size() > 6 && !digits(t, 6, v)) throw std::runtime_error("bad +ntauto threshold (MiB): " + in);
+      if (t.size() > 6) c.nt_mib = int(v);
+    } else if (t.rfind("kpauto", 0) == 0) {
+      once(kp_g, t);
+      c.kp_auto = true;
+      if (t.size() > 6 && (!digits(t, 6, v) || v <= 0)) throw std::runtime_error("bad +kpauto L3 size (MiB): " + in);
+      if (t.size() > 6) c.kp_l3_mib = int(v);
+    } else if (t.rfind("kp", 0) == 0) {
+      once(kp_g, t);
+      if (!digits(t, 2, v) || v <= 0) throw std::runtime_error("+kp needs a positive panel width: " + in);
+      c.kp = int(v);
+    } else if (t == "bf16") {
+      once(bf_g, t);
+      c.bf16 = true;
+    } else {
+      throw std::runtime_error("bad suffix '" + t + "' in '" + in + "'");
+    }
+  }
+  const bool opt = c.nt || c.kp || c.kp_auto || c.bf16;
+  if (c.nt && (c.kp || c.kp_auto)) throw std::runtime_error("+nt / +ntauto cannot combine with +kp / +kpauto: " + in);
   if (s == "aocl") {
-    if (c.pf || pk_given) throw std::runtime_error("+pf / +pk are not allowed on aocl: " + in);
+    if (!toks.empty()) throw std::runtime_error("suffixes are not allowed on aocl: " + in);
     c.algo = Algo::Aocl;
     c.pk = 0;
     return c;
   }
   if (s == "serial") {
-    if (c.pf || pk_given) throw std::runtime_error("+pf / +pk are not allowed on serial: " + in);
+    if (!toks.empty()) throw std::runtime_error("suffixes are not allowed on serial: " + in);
     c.algo = Algo::Serial;
     c.pk = 0;
     return c;
   }
   if (s == "merge" || s.rfind("merge:", 0) == 0) {
+    if (c.kp || c.kp_auto) throw std::runtime_error("+kp / +kpauto only on omp:*: " + in);
     c.algo = Algo::Merge;
     if (s.size() > 5) {
       c.k = std::stoi(s.substr(6));
@@ -139,6 +186,7 @@ CpuConfig parse_cpu_config(const std::string& in) {
   } else if (head.rfind("blk", 0) == 0) {
     c.algo = Algo::Blocked;
     if (pk_given) throw std::runtime_error("+pk is not allowed on blk: " + in);
+    if (opt) throw std::runtime_error("+nt / +kp / +bf16 are not allowed on blk: " + in);
     c.pk = 0;
     c.nb = std::stoi(head.substr(3));
     if (c.nb <= 0) throw std::runtime_error("block width must be positive: " + in);
@@ -165,6 +213,106 @@ static aoclsparse_matrix g_aocl = nullptr;
 static aoclsparse_mat_descr g_adescr = nullptr;
 #endif
 
+// O4 / O6 state, built by opt_prepare.
+static std::vector<Csr> g_panels;      // column panels of A (original column indices); empty = one panel (base path)
+static std::vector<uint16_t> g_Bbf;    // +bf16: B as bf16
+static std::string g_opt_key;          // identifies the (config, A, N) the state was built for
+
+static std::string opt_key(const CpuConfig& c, const Csr& A, int N) {
+  return c.label() + "|" + std::to_string(N) + "|" + std::to_string(A.M) + "|" + std::to_string(A.K) + "|" + std::to_string(A.nnz) +
+         "|" + std::to_string(reinterpret_cast<uintptr_t>(A.rowptr.data()));
+}
+
+// One multiply of the k-th matrix `A` (the whole matrix or one panel) with the flavour of c.simd.
+static void run_flavour(const CpuConfig& c, const Csr& A, const float* B, const uint16_t* Bh, float* C, int N, double* busy,
+                        const Tune& tn) {
+#define GESPMM_DISPATCH(NS)                                                                                  \
+  switch (c.algo) {                                                                                          \
+    case Algo::Serial: NS::serial(A, B, C, N, tn); return;                                                   \
+    case Algo::OmpRows: if (Bh) NS::omp_rows(A, Bh, C, N, busy, tn); else NS::omp_rows(A, B, C, N, busy, tn); return; \
+    case Algo::Blocked: NS::blocked(A, B, C, N, c.nb, busy, tn); return;                                     \
+    case Algo::Merge: if (Bh) NS::omp_merge(A, Bh, C, N, busy, c.k, tn); else NS::omp_merge(A, B, C, N, busy, c.k, tn); return; \
+    default: return;                                                                                         \
+  }
+  if (c.simd == 512) GESPMM_DISPATCH(avx512)
+  if (c.simd == 256) GESPMM_DISPATCH(avx2)
+  GESPMM_DISPATCH(scalar)
+#undef GESPMM_DISPATCH
+}
+
+int kp_panel_cols(const CpuConfig& c, int N) {
+  if (c.kp > 0) return c.kp;
+  if (!c.kp_auto) return 0;
+  const double half_l3 = 0.5 * double(c.kp_l3_mib) * 1048576.0;
+  return std::max(1, int(std::min(half_l3 / (4.0 * std::max(N, 1)), 2e9)));
+}
+
+size_t opt_panel_count() { return g_panels.size(); }
+
+void opt_release() {
+  std::vector<Csr>().swap(g_panels);
+  std::vector<uint16_t>().swap(g_Bbf);
+  g_opt_key.clear();
+}
+
+bool opt_prepare(const Csr& A, const float* B, int N, const CpuConfig& c, double* preprocess_ms) {
+  opt_release();
+  *preprocess_ms = 0;
+  if (!c.kp && !c.kp_auto && !c.bf16) return true;
+  const double t0 = omp_get_wtime();
+  if (c.bf16) {
+    const size_t n = size_t(A.K) * size_t(N);
+    g_Bbf.resize(n);
+#pragma omp parallel for schedule(static)
+    for (long long i = 0; i < (long long)n; ++i) g_Bbf[size_t(i)] = f32_to_bf16(B[size_t(i)]);
+  }
+  const int P = kp_panel_cols(c, N);
+  if (P > 0 && P < A.K) {
+    const size_t np = (size_t(A.K) + size_t(P) - 1) / size_t(P);
+    if (np * (size_t(A.M) + 1) > (size_t(1) << 29)) {  // > 2 GiB of panel row pointers
+      opt_release();
+      return false;
+    }
+    g_panels.resize(np);
+    for (Csr& q : g_panels) {
+      q.M = A.M;
+      q.K = A.K;
+      q.rowptr.assign(size_t(A.M) + 1, 0);
+    }
+    // Count nonzeros per (panel, row). Rows are independent, so the loops over rows run in parallel.
+#pragma omp parallel for schedule(static)
+    for (int i = 0; i < A.M; ++i)
+      for (int p = A.rowptr[i]; p < A.rowptr[i + 1]; ++p) ++g_panels[size_t(A.colind[p] / P)].rowptr[size_t(i) + 1];
+#pragma omp parallel for schedule(static)
+    for (long long q = 0; q < (long long)np; ++q) {
+      Csr& pn = g_panels[size_t(q)];
+      for (int i = 0; i < A.M; ++i) pn.rowptr[size_t(i) + 1] += pn.rowptr[size_t(i)];
+      pn.nnz = pn.rowptr[size_t(A.M)];
+      pn.colind.resize(size_t(pn.nnz));
+      pn.val.resize(size_t(pn.nnz));
+    }
+    // Fill in place: rowptr[i] is advanced as row i's entries land (original in-row order kept), which leaves it at the end
+    // of row i = the start of row i + 1; shifting back restores the row pointers.
+#pragma omp parallel for schedule(static)
+    for (int i = 0; i < A.M; ++i)
+      for (int p = A.rowptr[i]; p < A.rowptr[i + 1]; ++p) {
+        Csr& pn = g_panels[size_t(A.colind[p] / P)];
+        const int d = pn.rowptr[size_t(i)]++;
+        pn.colind[size_t(d)] = A.colind[p];
+        pn.val[size_t(d)] = A.val[p];
+      }
+#pragma omp parallel for schedule(static)
+    for (long long q = 0; q < (long long)np; ++q) {
+      auto& rp = g_panels[size_t(q)].rowptr;
+      for (int i = A.M; i > 0; --i) rp[size_t(i)] = rp[size_t(i) - 1];
+      rp[0] = 0;
+    }
+  }
+  g_opt_key = opt_key(c, A, N);
+  *preprocess_ms = (omp_get_wtime() - t0) * 1e3;
+  return true;
+}
+
 void run_config(const CpuConfig& c, const Csr& A, const float* B, float* C, int N, double* busy) {
   if (c.algo == Algo::Mkl) {
 #ifdef GESPMM_HAVE_MKL
@@ -187,18 +335,30 @@ void run_config(const CpuConfig& c, const Csr& A, const float* B, float* C, int 
 #endif
   }
   set_schedule(c);
-#define GESPMM_DISPATCH(NS)                                  \
-  switch (c.algo) {                                          \
-    case Algo::Serial: NS::serial(A, B, C, N, 0); return;       \
-    case Algo::OmpRows: NS::omp_rows(A, B, C, N, busy, c.pf, c.pk); return; \
-    case Algo::Blocked: NS::blocked(A, B, C, N, c.nb, busy, c.pf); return; \
-    case Algo::Merge: NS::omp_merge(A, B, C, N, busy, c.pf, c.k, c.pk); return; \
-    default: return;                                         \
+  Tune tn;
+  tn.pf = c.pf;
+  tn.pf_t = c.pf_t;
+  tn.pk = c.pk;
+  tn.nt = c.nt == 1 || (c.nt == 2 && double(A.M) * N * 4.0 > double(c.nt_mib) * 1048576.0);  // +ntauto: size gate
+  const bool panelled = c.kp > 0 || c.kp_auto;
+  if ((panelled || c.bf16) && g_opt_key != opt_key(c, A, N))
+    throw std::runtime_error("opt_prepare was not called for " + c.label() + " at this (A, N)");
+  const uint16_t* Bh = c.bf16 ? g_Bbf.data() : nullptr;
+  if (!panelled || g_panels.empty()) {  // base path (also: one panel = the whole matrix)
+    run_flavour(c, A, B, Bh, C, N, busy, tn);
+    return;
   }
-  if (c.simd == 512) GESPMM_DISPATCH(avx512)
-  if (c.simd == 256) GESPMM_DISPATCH(avx2)
-  GESPMM_DISPATCH(scalar)
-#undef GESPMM_DISPATCH
+  // O4: all rows over panel 0 (writes C), then panel 1 (adds into C), ...; each panel is its own parallel region.
+  static std::vector<double> bp;
+  const size_t nbusy = size_t(omp_get_max_threads());
+  if (bp.size() < nbusy) bp.resize(nbusy);
+  for (size_t t = 0; t < nbusy; ++t) busy[t] = 0.0;
+  for (size_t p = 0; p < g_panels.size(); ++p) {
+    tn.accum = p > 0;
+    tn.nt = false;
+    run_flavour(c, g_panels[p], B, Bh, C, N, bp.data(), tn);
+    for (size_t t = 0; t < nbusy; ++t) busy[t] += bp[t];
+  }
 }
 
 bool mkl_available() {

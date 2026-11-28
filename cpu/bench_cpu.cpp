@@ -11,6 +11,10 @@
 //                          sched    omp with static:0, static:64, dynamic:16, dynamic:64, dynamic:256, guided:0
 //                          blocked  blk{16,32,64,128}:static:0 and blk{16,32,64,128}:dynamic:64 (only NB < N)
 //                          simd     omp:dynamic:64 at AVX2 (@256) and scalar (@0)
+//                          o1 / o3 / o4 / o6  one optimisation of docs/review/CPU_O_SPEC.md against its bases
+//                                   (omp:dynamic:64, merge) in one process, plus mkl: o1 = +nt / +ntauto, o3 = +pf<d>[t0|t1],
+//                                   o4 = +kpauto / +kp<P>, o6 = +bf16 (with bf16-rounded reference, see below)
+//                          ogroup   the union of o1, o3, o4, o6
 //                          mklopts  mkl, mkl+col, mkl+mem0, mkl+mem1, mkl+ord, mkl+h0, mkl+h10000, mkl+col+ord (C3)
 //   --threads LIST       OpenMP thread counts (default: all cores); serial always runs once, 1 thread
 //   --warmup W           warm-up runs (default 3; 1 when a single run takes > 1 s)
@@ -22,6 +26,10 @@
 //                        mkl_prepare / aocl_prepare if mkl / aocl, one warm-up call, then exactly K calls. No validation, no CSV
 //                        (--out not needed). Prints `perf_iters K variant N nnz`.
 //
+// +bf16 labels are validated against a reference built from the bf16-rounded B, with the tolerance widened by
+// 1.5e-3 * sum|a*b| on top of the fp32 bound. +kp / +bf16 preprocessing (panel CSRs, bf16 copy of B) is timed outside the
+// timed loop and reported in preprocess_ms. C is 64-byte aligned (so +nt can stream); that holds for every variant.
+//
 // Protocol per (variant, threads, N): C poisoned with NaN, 1 run (t_first_ms) validated against the
 // double-precision reference (failing variants get status=wrong and are not timed), warm-up, then
 // timed reps (omp_get_wtime around `iters` calls, >= 5 ms). Per-thread work time of a rep's last
@@ -31,6 +39,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <fstream>
 #include <limits>
 #include <memory>
@@ -62,6 +71,7 @@ using cpu::CpuConfig;
 namespace {
 
 constexpr double kMinRepS = 0.005;  // shortest timed rep (seconds)
+constexpr double kBf16RelExtra = 1.5e-3;  // +bf16: extra tolerance, times sum|a*b| (same idea as the GPU's fp16 gate)
 
 struct Options {
   std::string matrix, out, variants = "default", exp = "adhoc";
@@ -71,6 +81,20 @@ struct Options {
   double target_s = 2.0;
   bool skip_existing = false;
   int perf_iters = -1;  // >= 0: profiling mode
+};
+
+// 64-byte aligned float buffer (so +nt streaming stores apply to whole rows when N % 16 == 0).
+struct AlignedBuf {
+  float* p = nullptr;
+  explicit AlignedBuf(size_t n) {
+    void* q = nullptr;
+    if (posix_memalign(&q, 64, std::max<size_t>(n * sizeof(float), 64)) != 0) throw std::bad_alloc();
+    p = static_cast<float*>(q);
+  }
+  ~AlignedBuf() { std::free(p); }
+  AlignedBuf(const AlignedBuf&) = delete;
+  AlignedBuf& operator=(const AlignedBuf&) = delete;
+  float* get() const { return p; }
 };
 
 std::vector<std::string> split(const std::string& s) {
@@ -104,6 +128,20 @@ std::vector<CpuConfig> expand(const std::string& spec) {
     } else if (t == "simd") {
       labels.push_back("omp:dynamic:64@256");
       labels.push_back("omp:dynamic:64@0");
+    } else if (t == "o1" || t == "o3" || t == "o4" || t == "o6" || t == "ogroup") {
+      for (const char* base : {"omp:dynamic:64", "merge"}) {
+        auto add = [&](const std::string& sfx) { labels.push_back(std::string(base) + sfx); };
+        add("");
+        if (t == "o1" || t == "ogroup") for (const char* x : {"+nt", "+ntauto"}) add(x);
+        if (t == "o3" || t == "ogroup")
+          for (int d : {8, 16, 32})
+            for (const char* lvl : {"", "t1", "t0"}) add("+pf" + std::to_string(d) + lvl);
+        if ((t == "o4" || t == "ogroup") && std::string(base) != "merge")  // +kp is omp:* only
+          for (const char* x : {"+kpauto", "+kp2048", "+kp8192", "+kp32768"}) add(x);
+        if (t == "o6" || t == "ogroup") add("+bf16");
+        if (t == "o6" || t == "ogroup") add("+nt+bf16");
+      }
+      labels.push_back("mkl");
     } else if (t == "mklopts") {
       for (const char* l : {"mkl", "mkl+col", "mkl+mem0", "mkl+mem1", "mkl+ord", "mkl+h0", "mkl+h10000", "mkl+col+ord"})
         labels.push_back(l);
@@ -230,8 +268,15 @@ int main(int argc, char** argv) {
     const int N = o.Ns[0];
     omp_set_num_threads(c.algo == Algo::Serial ? 1 : o.threads[0]);
     const std::vector<float> B = make_dense(size_t(A.K), size_t(N));
-    std::unique_ptr<float[]> C(new float[size_t(A.M) * N]);
+    AlignedBuf C(size_t(A.M) * N);
     std::vector<double> busy(size_t(std::max(o.threads[0], omp_get_num_procs())), 0.0);
+    {
+      double pre = 0;
+      if (!cpu::opt_prepare(A, B.data(), N, c, &pre)) {
+        std::fprintf(stderr, "bench_cpu: opt_prepare failed\n");
+        return 2;
+      }
+    }
     if (c.algo == Algo::Mkl) {
       double pre = 0;
       if (!cpu::mkl_prepare(A, N, &pre, c, B.data())) {
@@ -250,6 +295,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < o.perf_iters; ++i) cpu::run_config(c, A, B.data(), C.get(), N, busy.data());
     if (c.algo == Algo::Mkl) cpu::mkl_release();
     if (c.algo == Algo::Aocl) cpu::aocl_release();
+    cpu::opt_release();
     std::printf("perf_iters %d %s %d %lld\n", o.perf_iters, c.label().c_str(), N, (long long)A.nnz);
     return 0;
   }
@@ -278,9 +324,12 @@ int main(int argc, char** argv) {
 
   for (int N : o.Ns) {
     const std::vector<float> B = make_dense(size_t(A.K), size_t(N));
-    std::unique_ptr<float[]> C(new float[size_t(A.M) * N]);
+    AlignedBuf C(size_t(A.M) * N);
     const CheckRows cr = select_check_rows(A, N);
     const ReferenceCache cache(A, B.data(), N, cr);  // once per N, reused by every config
+    // +bf16 configs are checked against B rounded to bf16 (built on first use): the kernel's only error left is fp32 rounding
+    std::vector<float> B_bf;
+    std::unique_ptr<ReferenceCache> cache_bf;
     bool serial_done = false;
 
     for (int T : o.threads) {
@@ -324,6 +373,17 @@ int main(int argc, char** argv) {
           r.preprocess_ms = pre;
         }
 
+        if (c.kp > 0 || c.kp_auto || c.bf16) {  // O4 / O6 preprocessing, outside the timer, reported as preprocess_ms
+          double pre = 0;
+          if (!cpu::opt_prepare(A, B.data(), N, c, &pre)) {
+            cpu::opt_release();
+            r.status = "unsupported";
+            csv.write(r);
+            continue;
+          }
+          r.preprocess_ms = pre;
+        }
+
         // Correctness gate. C starts as NaN so a skipped output fails, except for aocl: AOCL-Sparse 6.0's fused
         // csrmm kernels compute beta * C even when beta = 0, so 0 * NaN would stay NaN (D-203); it gets a zero C.
         std::fill_n(C.get(), size_t(A.M) * N,
@@ -333,13 +393,24 @@ int main(int argc, char** argv) {
         const double first = omp_get_wtime() - t0;
         if (c.algo == Algo::Mkl) cpu::mkl_fetch(C.get(), A.M, N);  // +col: row-major copy for validation only
         r.t_first_ms = first * 1e3;
-        const Validation v = cache.ok() ? cache.validate(C.get()) : validate_spmm(A, B.data(), C.get(), N, cr);
+        Validation v;
+        if (c.bf16) {
+          if (!cache_bf) {
+            B_bf = cpu::bf16_rounded(B.data(), B.size());
+            cache_bf.reset(new ReferenceCache(A, B_bf.data(), N, cr));
+          }
+          v = cache_bf->ok() ? cache_bf->validate(C.get(), kBf16RelExtra)
+                             : validate_spmm(A, B_bf.data(), C.get(), N, cr, kBf16RelExtra);
+        } else {
+          v = cache.ok() ? cache.validate(C.get()) : validate_spmm(A, B.data(), C.get(), N, cr);
+        }
         r.correct = v.ok ? 1 : 0;
         r.max_err = v.max_rel_err;
         if (!v.ok) {
           r.status = "wrong";
           ++wrong;
           csv.write(r);
+          cpu::opt_release();
           std::fprintf(stderr, "N=%-4d T=%-2d %-24s WRONG: %s\n", N, threads, c.label().c_str(), v.first_bad.c_str());
           continue;
         }
@@ -368,6 +439,7 @@ int main(int argc, char** argv) {
         }
         if (c.algo == Algo::Mkl) cpu::mkl_release();
         if (c.algo == Algo::Aocl) cpu::aocl_release();
+        cpu::opt_release();
         const Stats st = stats_of(times);
         apply_stats(r, st);
         r.trials = reps;
