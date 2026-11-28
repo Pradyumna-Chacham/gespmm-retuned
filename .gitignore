@@ -37,3 +37,7 @@ results/analysis_nov2026/tables/
 
 # report build output (tectonic)
 report/paper/main.pdf
+
+# Parquet data release (scripts/data/to_parquet.py output, scripts/fetch_results.sh target)
+dist/
+results/parquet/

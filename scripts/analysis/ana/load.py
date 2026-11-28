@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import glob
 import os
+import sys
 
 import numpy as np
 import pandas as pd
+
+from . import schema
 
 NUMERIC = [
     "cf", "rpb", "vec", "ldg", "swizzle", "chunk", "nb", "threads", "simd", "M", "K", "nnz", "mean_deg", "cov",
@@ -51,8 +54,42 @@ def _legacy_variant(row) -> str:
     return k
 
 
-def load_bench(raw_root: str, exps: list[str] | None = None) -> pd.DataFrame:
-    """All benchmark rows under raw_root (profiler CSVs excluded)."""
+# --- Parquet or CSV ------------------------------------------------------------------------------------------
+# results/parquet/ (made by scripts/data/to_parquet.py or unpacked by scripts/fetch_results.sh) holds the same
+# tables the CSV readers below build: <table>/exp=<folder>/part-0.parquet, tables gpu, cpu, ncu, torch, maxagg,
+# traces. GESPMM_PARQUET=0 forces the CSV path; GESPMM_PARQUET_DIR picks another directory.
+PARQUET_TABLES = ("gpu", "cpu", "ncu", "torch", "maxagg", "traces")
+
+
+def parquet_dir(raw_root: str) -> str | None:
+    """The Parquet directory next to raw_root (results/raw -> results/parquet), or None to read CSVs."""
+    if os.environ.get("GESPMM_PARQUET", "1") == "0":
+        return None
+    d = os.environ.get("GESPMM_PARQUET_DIR") or os.path.join(os.path.dirname(os.path.abspath(raw_root)), "parquet")
+    if not os.path.isdir(d):
+        return None
+    try:
+        import pyarrow  # noqa: F401
+    except ImportError:
+        print(f"[load] {d} exists but pyarrow is not installed: reading the CSVs instead", file=sys.stderr)
+        return None
+    return d
+
+
+def read_parquet_table(pq_dir: str, table: str) -> pd.DataFrame | None:
+    """All partitions of one table, concatenated in partition-name order; None when the table is absent."""
+    files = sorted(glob.glob(os.path.join(pq_dir, table, "exp=*", "*.parquet")),
+                   key=lambda f: (os.path.basename(os.path.dirname(f))[4:], f))  # by experiment name, as a groupby sorts
+    if not files:
+        return None
+    return pd.concat([pd.read_parquet(f) for f in files], ignore_index=True, sort=False)
+
+
+def read_bench_csvs(raw_root: str) -> pd.DataFrame:
+    """Every benchmark CSV under raw_root, concatenated as written (no coercion, no filtering), with `source` (path
+    relative to raw_root) and a filled-in `exp_id`. Profiler CSVs and PyTorch results are read elsewhere. Files
+    that have a `backend` column but no `matrix` column (the O5g loss logs) are kept here and dropped by
+    `load_bench` (rows without a matrix), exactly as before."""
     frames = []
     for path in sorted(glob.glob(os.path.join(raw_root, "**", "*.csv"), recursive=True)):
         base = os.path.basename(path)
@@ -69,15 +106,31 @@ def load_bench(raw_root: str, exps: list[str] | None = None) -> pd.DataFrame:
         if "exp_id" not in df.columns or df["exp_id"].isna().all():
             df["exp_id"] = "e4" if rel == "." else rel
         frames.append(df)
-    if not frames:
+    return pd.concat(frames, ignore_index=True, sort=False) if frames else pd.DataFrame()
+
+
+def _bench_raw(raw_root: str) -> pd.DataFrame:
+    pq = parquet_dir(raw_root)
+    if pq:
+        parts = [t for t in (read_parquet_table(pq, "gpu"), read_parquet_table(pq, "cpu")) if t is not None]
+        if parts:
+            df = pd.concat(parts, ignore_index=True, sort=False)
+            return df.sort_values("source", kind="stable").reset_index(drop=True)  # the CSV path's file order
+    return read_bench_csvs(raw_root)
+
+
+def load_bench(raw_root: str, exps: list[str] | None = None) -> pd.DataFrame:
+    """All benchmark rows under raw_root (profiler CSVs excluded). Raises schema.SchemaError on malformed rows."""
+    df = _bench_raw(raw_root)
+    if df.empty:
         return pd.DataFrame(columns=KEY)
-    df = pd.concat(frames, ignore_index=True, sort=False)
+    if exps:
+        df = df[df["exp_id"].astype(str).isin(exps)]
+    schema.validate_bench(df[df["matrix"].notna()])  # before coercion: names the CSV that is malformed
     for c in NUMERIC:
         if c in df.columns:
             df[c] = pd.to_numeric(df[c], errors="coerce")
     df["exp"] = df["exp_id"].astype(str)
-    if exps:
-        df = df[df["exp"].isin(exps)]
     if "variant" not in df.columns:
         df["variant"] = np.nan
     miss = df["variant"].isna()
@@ -145,16 +198,58 @@ def attach_features(df: pd.DataFrame, feats: pd.DataFrame) -> pd.DataFrame:
     return df.join(feats[extra], on="matrix")
 
 
+def read_aux_csvs(raw_root: str, pattern: str) -> pd.DataFrame:
+    """Concatenate the CSVs named `pattern` (torch_*.csv, maxagg*.csv) in path order; `source` is the path relative to raw_root."""
+    frames = []
+    for p in sorted(glob.glob(os.path.join(raw_root, "**", pattern), recursive=True)):
+        d = pd.read_csv(p)
+        d["source"] = os.path.relpath(p, raw_root)
+        frames.append(d)
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+
+def _aux(raw_root: str, table: str, pattern: str) -> pd.DataFrame:
+    pq = parquet_dir(raw_root)
+    d = read_parquet_table(pq, table) if pq else None
+    if d is None:
+        d = read_aux_csvs(raw_root, pattern)
+    elif not d.empty:
+        d = d.sort_values("source", kind="stable").reset_index(drop=True)
+    return d
+
+
 def load_maxagg(raw_root: str) -> pd.DataFrame:
     """Max-aggregation benchmark rows (torch_ext/bench_max.py, I-16)."""
-    frames = [pd.read_csv(p) for p in glob.glob(os.path.join(raw_root, "**", "maxagg*.csv"), recursive=True)]
-    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    return _aux(raw_root, "maxagg", "maxagg*.csv").drop(columns="source", errors="ignore")
 
 
 def load_torch(raw_root: str) -> pd.DataFrame:
     """GCN benchmark rows (torch_ext/bench_gcn.py)."""
-    frames = [pd.read_csv(p) for p in glob.glob(os.path.join(raw_root, "**", "torch_*.csv"), recursive=True)]
-    if not frames:
+    d = _aux(raw_root, "torch", "torch_*.csv")
+    if d.empty:
         return pd.DataFrame()
-    d = pd.concat(frames, ignore_index=True)
+    schema.validate_torch(d)
+    d = d.drop(columns="source")
     return d[d["correct"] == 1] if "correct" in d else d
+
+
+def load_ncu(raw_root: str) -> pd.DataFrame:
+    """Nsight Compute counters per (exp, mode, matrix, variant, N); Parquet when present, else ana.ncu.load_ncu on the CSVs."""
+    pq = parquet_dir(raw_root)
+    d = read_parquet_table(pq, "ncu") if pq else None
+    if d is None:
+        from . import ncu
+        d = ncu.load_ncu(raw_root)
+    schema.validate_ncu(d, raw_root)
+    return d
+
+
+def load_traces(raw_root: str) -> pd.DataFrame:
+    """Per-warp timeline summaries (ana.trace.load_all); `path` is rebuilt under raw_root when read from Parquet."""
+    pq = parquet_dir(raw_root)
+    d = read_parquet_table(pq, "traces") if pq else None
+    if d is None:
+        from . import trace
+        return trace.load_all(raw_root)
+    d["path"] = d["path"].map(lambda p: os.path.join(raw_root, p))
+    return d.sort_values("path", kind="stable").reset_index(drop=True)

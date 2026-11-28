@@ -9,6 +9,9 @@ dependencies:
   # -base = no Qt/GUI backend (which drags in ~450 MB of LLVM/clang); plots are saved to files
   - matplotlib-base
   - scikit-learn
+  # E1 / E7: Parquet results release and DuckDB queries
+  - pyarrow
+  - python-duckdb
   - ninja
   # Intel oneMKL for the CPU baseline (no MKL module on ARC)
   - mkl

@@ -1113,7 +1113,7 @@ def f24_timelines(raw_root: str, feats, fw: FigureWriter, max_pairs: int = 3) ->
     from matplotlib.collections import LineCollection
     from . import trace
     f = Finding("F24", "Warp timelines: where the load imbalance is, and what row swizzle does to it")
-    t = trace.load_all(raw_root)
+    t = load.load_traces(raw_root)
     if t.empty:
         f.skipped = "no .trace files (X16: bench_gpu --trace)"
         return f
@@ -1185,7 +1185,7 @@ def f24b_merge_timelines(raw_root: str, feats, fw: FigureWriter, max_pairs: int 
     from matplotlib.collections import LineCollection
     from . import trace
     f = Finding("F24b", "Row split vs merge path, per SM")
-    t = trace.load_all(raw_root)
+    t = load.load_traces(raw_root)
     if t.empty:
         f.skipped = "no .trace files (bench_gpu --trace)"
         return f

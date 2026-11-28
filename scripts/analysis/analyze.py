@@ -55,7 +55,7 @@ def main() -> int:
         gt = gt.join(feats[["mean_deg", "cov", "tile_fill", "gini", "family"]], on="matrix")
     ct = derive.cpu_table(df)
     pg = derive.pooled(df, "gpu", "warm")
-    nc = ncu.load_ncu(a.raw)
+    nc = load.load_ncu(a.raw)  # schema-checked; Parquet when results/parquet exists (E1 / E3)
     if not nc.empty:
         if a.exp_prefix or exps:
             nc = nc[keep(nc["exp"])]
