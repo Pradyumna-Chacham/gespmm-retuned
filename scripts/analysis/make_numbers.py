@@ -656,9 +656,86 @@ def cpu_profile():
     return out
 
 
+def cpu_o_sweeps():
+    """D-206..D-210: CPU optimization sweeps O1/O3/O4/O5/O6 (results/analysis_cpu/O_pairs.csv, O5_breakeven.csv)."""
+    base = os.path.join(ROOT, "results", "analysis_cpu")
+    d = pd.read_csv(os.path.join(base, "O_pairs.csv"))
+    g = lambda v, m: gm(d[(d.variant == v) & m].speed)  # noqa: E731
+    big128 = (d.N >= 128) & d.big
+    ge128, ge64 = d.N >= 128, d.N >= 64
+    out = {}
+    out["CpuO1Gain"] = f2(g("omp:dynamic:64+ntauto", big128), 2)
+    out["CpuO1GainMerge"] = f2(g("merge+ntauto", big128), 2)
+    out["CpuO1GainAll"] = f2(g("omp:dynamic:64+ntauto", d.N > 0), 2)
+    out["CpuO1Small"] = f2(g("omp:dynamic:64+ntauto", ~d.big), 2)
+    out["CpuO1CellsBig"] = str(int(((d.variant == "omp:dynamic:64+ntauto") & big128).sum()))
+    pf = sorted({v for v in d.variant if "+pf" in v})
+    vals = [g(v, ge64) for v in pf]
+    out["CpuO3Min"], out["CpuO3Max"] = f2(min(vals), 2), f2(max(vals), 2)
+    out["CpuO3Gain"] = f"{out['CpuO3Min']}--{out['CpuO3Max']}"
+    kp = sorted({v for v in d.variant if "+kp" in v})
+    allk = [g(v, d.N > 0) for v in kp]
+    out["CpuO4Min"], out["CpuO4Max"] = f2(min(allk), 2), f2(max(allk), 2)
+    out["CpuO4Gain"] = f"{out['CpuO4Min']}--{out['CpuO4Max']}"
+    out["CpuO4Auto"] = f2(g("omp:dynamic:64+kpauto", d.N > 0), 2)
+    b = [g("omp:dynamic:64+bf16", ge128), g("merge+bf16", ge128)]
+    out["CpuO6Omp"], out["CpuO6Merge"] = f2(b[0], 2), f2(b[1], 2)
+    out["CpuO6Gain"] = f"{min(b):.2f}--{max(b):.2f}"
+    bn = [g("omp:dynamic:64+nt+bf16", ge128), g("merge+nt+bf16", ge128)]
+    out["CpuO6NtGain"] = f"{min(bn):.2f}--{max(bn):.2f}"
+    # O5: reordering vs original order, best of our kernels; break-even within 800 calls
+    r = pd.read_csv(os.path.join(base, "O5_breakeven.csv"))
+    for order, k in (("rcm", "Rcm"), ("degree", "Deg"), ("random", "Rand")):
+        s_ = r[r.order == order]
+        out[f"CpuO5{k}"] = f2(gm(s_.speed), 2)
+        out[f"CpuO5{k}Pay"] = str(int((s_.groupby("base").breakeven_calls.min() <= 800).sum()))
+        out[f"CpuO5{k}PayPct"] = f"{100 * (s_.groupby('base').breakeven_calls.min() <= 800).mean():.0f}"
+    out["CpuO5Graphs"] = str(r.base.nunique())
+    out["CpuO5Rcm512"] = f2(gm(r[(r.order == "rcm") & (r.N == 512)].speed), 2)
+    return out
+
+
+CF_EXPS = ("CF1", "CF2", "CF3")
+
+
+def cpu_final_campaign():
+    """CPU final campaign (CF1..CF3, all 118 matrices, 16 threads): ours (best of our fp32 labels per cell) against the
+    vendor bar (per-cell min of mkl and aocl, wrong / failed cells excluded). Median and range over the replicas present;
+    returns nothing until results/raw/CF1.. exist, so the names stay TBD in the PDF until then."""
+    have = [e for e in CF_EXPS if glob.glob(raw(e, "cpu_*.csv"))]
+    if not have:
+        return {}
+    per = {}
+    for e in have:
+        d = pd.concat(pd.read_csv(f, low_memory=False) for f in glob.glob(raw(e, "cpu_*.csv")))
+        d = d[(d.status == "ok") & (d.threads == 16)]
+        v = d.variant.astype(str)
+        mine = v.str.startswith(("omp", "blk", "merge")) & ~v.str.contains("bf16|@|\\+pk0|\\+nt0")
+        t = d.pivot_table(index=["matrix", "N"], columns="variant", values="time_ms_med", aggfunc="min")
+        ours = t[[c for c in t.columns if c in set(v[mine])]].min(axis=1)
+        bf = t[[c for c in t.columns if "bf16" in c and "omp" in c or "bf16" in c and "merge" in c]].min(axis=1)
+        vend = t[[c for c in ("mkl", "aocl") if c in t.columns]].min(axis=1)
+        per[e] = pd.DataFrame({"r": vend / ours, "rb": vend / bf}).dropna(how="all")
+    out = {"CpuReplicas": str(len(have)), "CpuCells": str(int(np.median([per[e].r.notna().sum() for e in have])))}
+
+    def put(name, f, p=2):
+        vals = [f(per[e]) for e in have]
+        out[f"{name}-median"] = f"{np.median(vals):.{p}f}"
+        out[f"{name}-range"] = f"{min(vals):.{p}f}--{max(vals):.{p}f}" if len(have) > 1 else "one replica so far"
+    put("CpuVsVendorBest", lambda x: gm(x.r))
+    put("CpuVsVendorBf16", lambda x: gm(x.rb))
+    for n in (16, 32, 64, 128, 256, 512):
+        sel = lambda x, n=n: x[x.index.get_level_values("N") == n]  # noqa: E731
+        out[f"CpuVsVendorBest-N{n}"] = f"{np.median([gm(sel(per[e]).r) for e in have]):.2f}"
+        out[f"CpuVsVendorBf16-N{n}"] = f"{np.median([gm(sel(per[e]).rb) for e in have]):.2f}"
+    out["CpuWins"] = str(int(np.median([(per[e].r > 1.03).sum() for e in have])))
+    out["CpuLosses"] = str(int(np.median([(per[e].r < 1 / 1.03).sum() for e in have])))
+    return out
+
+
 SOURCES = [stream, replicas_x12, campaign_nov2026, gpu_bandwidth, z1, gpu_headline, gpu_cross_generation,
            gpu_authors_codegen, gpu_repro_first_campaign, gpu_t1, gpu_balance, gpu_negative_and_micro, gpu_bf16_headline, gpu_external,
-           gpu_end_to_end, selector_eval, cpu_stream_nodes, cpu_mkl_path, cpu_aocl, cpu_scaling, cpu_profile]
+           gpu_end_to_end, selector_eval, cpu_stream_nodes, cpu_mkl_path, cpu_aocl, cpu_scaling, cpu_profile, cpu_o_sweeps, cpu_final_campaign]
 
 
 def esc(v: str) -> str:
