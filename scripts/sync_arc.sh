@@ -34,7 +34,7 @@ else
     echo "$stale" | sed 's/^/  /'
     exit 1
   fi
-  rsync -az --exclude 'build*/' --exclude .venv --exclude .cache --exclude results/raw --exclude results/campaign \
+  rsync -az --exclude 'build*/' --exclude dist --exclude .venv --exclude .cache --exclude results/raw --exclude results/campaign \
         --exclude results/best_configs --exclude logs --exclude '__pycache__' ./ "$HOST:$DIR/"
   echo "pushed $(git rev-parse --short=12 HEAD)$(git diff --quiet HEAD -- . ':!results' ':!docs' || echo -dirty) to $HOST"
 fi
