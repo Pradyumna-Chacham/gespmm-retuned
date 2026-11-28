@@ -27,10 +27,13 @@ done_marker() { [ -f "$PREFIX/.done-$1" ]; }
 if ! done_marker utils; then
   fetch utils aocl-utils
   cmake -S "$SRC/utils-$VER" -B "$SRC/utils-$VER/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX/utils" \
-    -DAU_BUILD_TESTS=OFF -DAU_BUILD_EXAMPLES=OFF -DAU_BUILD_DOCS=OFF
+    -DCMAKE_INSTALL_LIBDIR=lib -DAU_BUILD_TESTS=OFF -DAU_BUILD_EXAMPLES=OFF -DAU_BUILD_DOCS=OFF
   cmake --build "$SRC/utils-$VER/build" -j "$JOBS" --target install
   touch "$PREFIX/.done-utils"
 fi
+# aocl-sparse looks only in <root>/utils/lib: a lib64-only install (first 6.0.0 build) gets a lib -> lib64 link
+[ -e "$PREFIX/utils/lib" ] || ln -s lib64 "$PREFIX/utils/lib"
+UTILS_LIBDIR=lib
 
 if ! done_marker blis; then
   fetch blis blis
@@ -40,10 +43,14 @@ if ! done_marker blis; then
 fi
 
 if ! done_marker libflame; then
+  # libflame 6.x has no autotools configure: CMake (BUILD.md), linked against the BLIS and Utils built above
   fetch libflame libflame
-  (cd "$SRC/libflame-$VER" && ./configure --prefix="$PREFIX/libflame" --enable-amd-flags --enable-multithreading=openmp \
-     --enable-lapack2flame --enable-cblas-interfaces --enable-max-arg-list-hack --enable-dynamic-build \
-     --with-cc=gcc && make -j "$JOBS" && make install)
+  cmake -S "$SRC/libflame-$VER" -B "$SRC/libflame-$VER/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc \
+    -DCMAKE_INSTALL_PREFIX="$PREFIX/libflame" -DCMAKE_INSTALL_LIBDIR=lib -DENABLE_AMD_FLAGS=ON -DBUILD_SHARED_LIBS=ON \
+    -DCMAKE_EXT_BLAS_LIBRARY_DEPENDENCY_PATH="$PREFIX/blis/lib" -DEXT_BLAS_LIBNAME=libblis-mt.so \
+    -DBLAS_HEADER_PATH="$PREFIX/blis/include/blis" \
+    -DLIBAOCLUTILS_LIBRARY_PATH="$PREFIX/utils/$UTILS_LIBDIR/libaoclutils.so" -DLIBAOCLUTILS_INCLUDE_PATH="$PREFIX/utils/include"
+  cmake --build "$SRC/libflame-$VER/build" -j "$JOBS" --target install
   touch "$PREFIX/.done-libflame"
 fi
 

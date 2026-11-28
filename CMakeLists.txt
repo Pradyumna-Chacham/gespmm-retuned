@@ -102,7 +102,8 @@ if(GESPMM_ENABLE_AOCL)
     set_target_properties(gespmm_cpu PROPERTIES INTERFACE_LINK_DIRECTORIES "${AOCL_LIB_DIR}")
     target_link_options(gespmm_cpu PUBLIC "-Wl,-rpath,${AOCL_LIB_DIR}"
       "-Wl,-rpath,${GESPMM_AOCL_DIR}/utils/lib" "-Wl,-rpath,${GESPMM_AOCL_DIR}/utils/lib64"
-      "-Wl,-rpath,${GESPMM_AOCL_DIR}/blis/lib" "-Wl,-rpath,${GESPMM_AOCL_DIR}/libflame/lib")
+      "-Wl,-rpath,${GESPMM_AOCL_DIR}/blis/lib" "-Wl,-rpath,${GESPMM_AOCL_DIR}/libflame/lib"
+      "-Wl,-rpath,${GESPMM_AOCL_DIR}/libflame/lib64")
     target_compile_definitions(gespmm_cpu PUBLIC GESPMM_HAVE_AOCL GESPMM_AOCL_VERSION="${GESPMM_AOCL_VERSION}")
     message(STATUS "AOCL-Sparse baseline enabled (${AOCL_SPARSE_LIB}, ${GESPMM_AOCL_VERSION})")
   else()
