@@ -68,6 +68,50 @@ static std::vector<Case> make_cases() {
     cs.push_back({"bin_edges", from_lengths(len, 2000, 15)});
   }
   cs.push_back({"empty", from_lengths({0, 0, 0, 0, 0}, 5, 13)});
+  // E8 audit additions (seeded; every kernel family runs every case: row split / CRC, split, binning, merge path,
+  // fp16 / bf16, max). One row far longer than all others, in a matrix with K != M and many short and empty rows.
+  {
+    SplitMix64 r(201);
+    std::vector<int> len(1500);
+    for (int& l : len) l = int(r.below(4));  // 0..3
+    len[700] = 19000;
+    cs.push_back({"dominant_row", from_lengths(len, 20000, 202)});
+  }
+  cs.push_back({"one_row_wide", from_lengths({700}, 900, 203)});  // M = 1, K > M
+  cs.push_back({"nnz0_rect", from_lengths(std::vector<int>(37, 0), 300, 204)});  // nnz = 0 with K != M
+  cs.push_back({"nnz0_wide_row", from_lengths({0}, 4096, 205)});                 // M = 1, nnz = 0
+  // seeded random CSRs: random shape (K != M mostly), ~25% empty rows, a few long rows, the rest short
+  for (uint64_t seed : {301, 302, 303, 304}) {
+    SplitMix64 r(seed);
+    const int M = 50 + int(r.below(300));
+    const int K = 10 + int(r.below(3000));
+    std::vector<int> len(static_cast<size_t>(M));
+    for (int& l : len) {
+      const uint64_t u = r.below(100);
+      const int cap = u < 3 ? std::min(K, 1500) : std::min(K, 80);
+      l = u < 25 ? 0 : 1 + int(r.below(uint64_t(cap)));
+    }
+    cs.push_back({"rand_seed" + std::to_string(seed), from_lengths(len, K, seed + 1000)});
+  }
+  {  // duplicate column indices: a COO with repeated (row, col) pairs; coo_to_csr must merge them (values summed),
+     // and the kernels then see a strictly increasing CSR. (check_csr rejects duplicates, so the kernels never get them raw.)
+    Coo c;
+    c.M = 64;
+    c.K = 40;
+    SplitMix64 r(401);
+    for (int i = 0; i < c.M; ++i) {
+      const int n = int(r.below(30));  // 0..29 entries drawn from 40 columns, so repeats are common
+      for (int t = 0; t < n; ++t) {
+        c.row.push_back(i);
+        c.col.push_back(int(r.below(uint64_t(c.K))));
+        c.val.push_back(r.uniform_pm1());
+      }
+    }
+    const size_t entries = c.row.size();
+    Csr A = coo_to_csr(c);
+    CHECK(size_t(A.nnz) < entries);  // some duplicates were merged
+    cs.push_back({"dup_coo", std::move(A)});
+  }
   {
     GenParams p;
     p.M = 100; p.K = 7000; p.deg = 20; p.dist = Dist::Er;

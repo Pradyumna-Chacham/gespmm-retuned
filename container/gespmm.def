@@ -1,0 +1,70 @@
+# GE-SpMM (retuned) build/test image for Singularity 3.7 (module singularity/3.7.1 on ARC).
+# Build from the repository root (so %files finds environment.yml); see container/README.md:
+#   singularity build --fakeroot container/gespmm.sif container/gespmm.def
+# The repository itself is NOT copied in: run with the checkout as the working directory (Singularity binds
+# $PWD) or bind it explicitly with --bind. The image holds only the toolchain.
+Bootstrap: docker
+From: nvidia/cuda:12.9.2-devel-ubuntu22.04
+
+%files
+    environment.yml /opt/gespmm/environment.yml
+
+%post
+    set -eu
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends \
+        ca-certificates curl gnupg wget git make ninja-build pkg-config \
+        gcc-12 g++-12 libomp-dev bzip2
+    update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-12 120
+    update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-12 120
+
+    # CMake >= 3.24 (CMakeLists.txt needs it; Ubuntu 22.04 ships 3.22): Kitware release binary
+    CMAKE_VER=3.30.5
+    curl -fsSL -o /tmp/cmake.sh \
+        https://github.com/Kitware/CMake/releases/download/v${CMAKE_VER}/cmake-${CMAKE_VER}-linux-x86_64.sh
+    sh /tmp/cmake.sh --skip-license --prefix=/usr/local
+    rm /tmp/cmake.sh
+
+    # Intel oneAPI MKL from Intel's apt repository. ARC uses MKL 2026.1; the repository's closest build is
+    # intel-oneapi-mkl-devel 2026.1.0-236 (the index also lists 2026.0.0-908 and 2026.2.x).
+    wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+        | gpg --dearmor -o /usr/share/keyrings/oneapi-archive-keyring.gpg
+    echo "deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main" \
+        > /etc/apt/sources.list.d/oneAPI.list
+    apt-get update
+    apt-get install -y --no-install-recommends intel-oneapi-mkl-devel=2026.1.0-236
+
+    # Python env from the repository's environment.yml (python 3.11, numpy/pandas/scipy/sklearn, torch cu128).
+    # Miniforge, env created at /opt/conda/envs/gespmm.
+    curl -fsSL -o /tmp/miniforge.sh \
+        https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh
+    bash /tmp/miniforge.sh -b -p /opt/conda
+    rm /tmp/miniforge.sh
+    /opt/conda/bin/conda env create -f /opt/gespmm/environment.yml
+    /opt/conda/bin/conda clean -afy
+    apt-get clean
+    rm -rf /var/lib/apt/lists/*
+
+%environment
+    export CC=gcc-12 CXX=g++-12 CUDAHOSTCXX=g++-12
+    export CUDA_HOME=/usr/local/cuda
+    export MKLROOT=/opt/intel/oneapi/mkl/latest
+    export LD_LIBRARY_PATH=$MKLROOT/lib:$LD_LIBRARY_PATH
+    export PATH=/opt/conda/envs/gespmm/bin:$PATH
+    export MKL_THREADING_LAYER=GNU
+    export LC_ALL=C
+
+%runscript
+    exec "$@"
+
+%test
+    nvcc --version
+    g++-12 --version
+    cmake --version
+    ls /opt/intel/oneapi/mkl/latest/include/mkl.h
+    /opt/conda/envs/gespmm/bin/python -c "import torch, scipy, numpy; print('torch', torch.__version__)"
+
+%help
+    GE-SpMM build/test image: CUDA 12.9.2 devel (Ubuntu 22.04), gcc 12, CMake 3.30, oneAPI MKL 2026.1.0, conda env
+    from environment.yml. See container/README.md.

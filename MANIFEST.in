@@ -1,0 +1,5 @@
+include LICENSE
+include torch_ext/README.md
+include torch_ext/gespmm_torch.cu
+recursive-include gpu *.cuh *.hpp
+recursive-include include *.hpp

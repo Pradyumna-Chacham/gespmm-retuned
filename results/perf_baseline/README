@@ -1,0 +1,14 @@
+Performance-gate baseline (docs/review/ENG.md E4).
+
+perf_baseline.csv (columns matrix,N,auto_ms,cusparse_ms,device,git_commit,run_id) holds the warm median time of
+bench_gpu variants auto and cusparse on 6 profile-set matrices x N = 16 / 128 / 512 on the RTX 5060 Ti partition.
+It does not exist yet: it is taken on ARC at the final tag with
+
+    bash scripts/perf_gate.sh --make-baseline
+
+(a GPU array plus a dependent job that writes the file; commit the CSV afterwards). Later, `bash scripts/perf_gate.sh`
+reruns the same set and fails (compare job exit code 1, table in results/raw/PG_<tag>/report.txt and logs/perf_gate_<jobid>.out)
+if the geomean of auto time is more than 3 % above the baseline or any (matrix, N) is more than 10 % above.
+Re-take the baseline on purpose after an accepted kernel or selector change, never to silence a failure.
+cusparse times are stored only as a same-run drift reference (a regression that hits cusparse as much as auto points at
+the node, not the code). Offline test of the comparison: bash scripts/perf_gate_test.sh.

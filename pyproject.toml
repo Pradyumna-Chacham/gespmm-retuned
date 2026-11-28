@@ -1,0 +1,20 @@
+[build-system]
+# torch is needed at build time (setup.py compiles against it): install with --no-build-isolation so the
+# torch already in your environment is used instead of a second download:
+#   pip install --no-build-isolation .
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gespmm"
+version = "2.0.0"
+description = "GE-SpMM (retuned): CUDA SpMM with a learned config selector, as a PyTorch operator"
+readme = "torch_ext/README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = ["torch>=2.1", "numpy", "scipy"]
+
+[tool.setuptools]
+package-dir = { "" = "torch_ext" }
+packages = ["gespmm"]
+py-modules = ["gespmm_op", "csrbin"]
