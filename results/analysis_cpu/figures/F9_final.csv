@@ -1,0 +1,49 @@
+series,variant,bind,threads,speedup,gbps
+"omp:dynamic:64, close",omp:dynamic:64,close,1,1.0464359046941993,
+"omp:dynamic:64, close",omp:dynamic:64,close,2,2.0126086379148584,
+"omp:dynamic:64, close",omp:dynamic:64,close,4,3.544263532680109,
+"omp:dynamic:64, close",omp:dynamic:64,close,8,5.084591341362866,
+"omp:dynamic:64, close",omp:dynamic:64,close,12,7.410988765303696,
+"omp:dynamic:64, close",omp:dynamic:64,close,16,8.40524963313374,
+"merge, close",merge,close,1,1.0713859827693544,
+"merge, close",merge,close,2,1.981859111207237,
+"merge, close",merge,close,4,3.410043992623601,
+"merge, close",merge,close,8,4.923341591335925,
+"merge, close",merge,close,12,6.956802390984247,
+"merge, close",merge,close,16,8.387384324299042,
+"mkl, close",mkl,close,1,0.7048513561001708,
+"mkl, close",mkl,close,2,1.3254250410237445,
+"mkl, close",mkl,close,4,2.4152090479364747,
+"mkl, close",mkl,close,8,3.9714173475679067,
+"mkl, close",mkl,close,12,5.768455073335652,
+"mkl, close",mkl,close,16,7.048085696140563,
+"omp:dynamic:64, spread",omp:dynamic:64,spread,1,1.0451236595332944,
+"omp:dynamic:64, spread",omp:dynamic:64,spread,2,1.9637834599495585,
+"omp:dynamic:64, spread",omp:dynamic:64,spread,4,3.720541549711212,
+"omp:dynamic:64, spread",omp:dynamic:64,spread,8,6.304795086779664,
+"omp:dynamic:64, spread",omp:dynamic:64,spread,12,7.621072770178159,
+"omp:dynamic:64, spread",omp:dynamic:64,spread,16,8.356993094568447,
+"merge, spread",merge,spread,1,1.069640807497886,
+"merge, spread",merge,spread,2,2.014759805862734,
+"merge, spread",merge,spread,4,3.7159626250237716,
+"merge, spread",merge,spread,8,6.279788156797925,
+"merge, spread",merge,spread,12,7.596620176299049,
+"merge, spread",merge,spread,16,8.40886619611012,
+"mkl, spread",mkl,spread,1,0.7035671908060857,
+"mkl, spread",mkl,spread,2,1.3394793033504657,
+"mkl, spread",mkl,spread,4,2.573398056599439,
+"mkl, spread",mkl,spread,8,4.571130559132527,
+"mkl, spread",mkl,spread,12,6.113427832592492,
+"mkl, spread",mkl,spread,16,7.016968394257475,
+"STREAM Triad, close",stream,close,1,1.0,47.74
+"STREAM Triad, close",stream,close,2,1.516907056077563,72.41714285714286
+"STREAM Triad, close",stream,close,4,1.5152313124663357,72.33714285714287
+"STREAM Triad, close",stream,close,8,1.5271709856963314,72.90714285714286
+"STREAM Triad, close",stream,close,12,2.121192171883416,101.26571428571428
+"STREAM Triad, close",stream,close,16,2.6163744090011374,124.9057142857143
+"STREAM Triad, spread",stream,spread,1,1.0,47.708571428571425
+"STREAM Triad, spread",stream,spread,2,1.8837585339561627,89.87142857142858
+"STREAM Triad, spread",stream,spread,4,2.62869804767038,125.41142857142857
+"STREAM Triad, spread",stream,spread,8,2.6415738411785847,126.0257142857143
+"STREAM Triad, spread",stream,spread,12,2.12199065756378,101.23714285714286
+"STREAM Triad, spread",stream,spread,16,2.6213019523296204,125.05857142857143
