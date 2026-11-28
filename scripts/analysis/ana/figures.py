@@ -1479,7 +1479,9 @@ def f21_crossgen(df_all: pd.DataFrame, fw: FigureWriter, n: int = 512) -> Findin
         fw.macro("xgenTuned" + tag, r.tuned_vs_cusparse)
     parts = [f"{r.gpu}: authors' CF 2 {r.authors_cf2_vs_cusparse:.2f}×, tuned {r.tuned_vs_cusparse:.2f}×" for r in d.itertuples()]
     f.text = (f"Geomean speedup over the best cuSPARSE algorithm on the {len(common)} matrices every GPU ran — " + "; ".join(parts)
-              + ". The paper reported 1.37–1.43× for its CF 2 kernel on Pascal/Turing (against the older csrmm2).")
+              + ". The paper reported 1.37–1.43× for its CF 2 kernel on Pascal/Turing (against the older csrmm2). "
+              "Where the authors' kernel falls behind on Blackwell (sm_120), the cause is code generation, not the cache: nvcc 12.9 "
+              "unrolls its inner loop for sm_61 to sm_89 and not for sm_120 (D-182).")
     return f
 
 
@@ -1526,7 +1528,8 @@ def t2_ncu(nc: pd.DataFrame, fw: FigureWriter) -> Finding:
                        f"it executes {rat('inst'):.2f}× the instructions (shared-memory staging, syncs, "
                        f"{pv[('conflicts', 'legacy1')].median():.0f} bank conflicts median), while the naive kernel's repeated sparse-row "
                        f"loads already hit in L1 ({pv[('l1hit', 'legacy0')].median():.0f}% vs {pv[('l1hit', 'legacy1')].median():.0f}%). "
-                       "The cache does on this GPU what CRC does by hand.")
+                       "The extra instructions are a code-generation effect (D-182): nvcc 12.9 unrolls the authors' loop for "
+                       "sm_61 to sm_89 but not for sm_120, so the gap appears only on Blackwell; it is not the L2 doing CRC's job.")
     return f
 
 
