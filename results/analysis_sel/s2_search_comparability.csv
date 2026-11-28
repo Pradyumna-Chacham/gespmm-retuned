@@ -1,0 +1,7 @@
+experiment,commit,device,matrices,cells,candidates,merge_candidates,in_Z2_candidate_set,Z2_candidates_missing_here
+Z2,14b9170a0b27 (selector_model: all),NVIDIA GeForce RTX 5060 Ti,118,705,37,22,37,0
+FS,ac54bb447c4d (selector_model: all),NVIDIA GeForce RTX 5060 Ti,118,705,142,52,33,4
+X13a_rtx4060ti16g,c2f025a0e19d (selector_model: all),NVIDIA GeForce RTX 4060 Ti,20,120,90,0,15,22
+X13a_a4000,c2f025a0e19d (selector_model: all),NVIDIA RTX A4000,20,120,90,0,15,22
+X13a_p4000,c2f025a0e19d (selector_model: all),Quadro P4000,20,119,90,0,15,22
+X13a_rtx2080super,7343bed70cec-dirty (selector_model: all),NVIDIA GeForce RTX 2080 SUPER,20,118,90,0,15,22
