@@ -8,6 +8,7 @@ Add a function per result as the sprint produces it (docs/review/REPORT.md, rule
 and hyphens (they are looked up with \\csname).
 """
 import glob
+import json
 import os
 import re
 import sys
@@ -513,9 +514,151 @@ def selector_eval():
     return out
 
 
+# ---------------------------------------------------------------------------------------------------------
+# CPU sections (06-cpu and the CPU parts of 03, 04, 08): D-199..D-203 (C1-C4, P1), STREAM node check.
+# ---------------------------------------------------------------------------------------------------------
+def _cpu(exp):
+    d = pd.concat(pd.read_csv(f, low_memory=False) for f in glob.glob(raw(exp, "cpu_*.csv")))
+    return d[d.status == "ok"]
+
+
+def _perf_per_multiply(df):
+    """Per-multiply event counts: (count at K multiplies - count at K = 0) / K, keyed by (matrix, N, variant[, isa])."""
+    keys = [c for c in ("isa", "matrix", "N", "variant") if c in df.columns]
+    k = df[df.iters > 0].set_index(keys + ["event"])["count"]
+    z = df[df.iters == 0].set_index(keys + ["event"])["count"]
+    it = df[df.iters > 0].set_index(keys + ["event"])["iters"]
+    return ((k - z) / it).dropna().unstack("event"), df[df.iters > 0].groupby(keys).nnz.first()
+
+
+def cpu_stream_nodes():
+    """D-183 / D-200: STREAM node check (7 nodes) and bindings."""
+    rows = []
+    for f in glob.glob(raw("STREAM_c*", "stream.csv")):
+        d = pd.read_csv(f)
+        rows.append(d[(d.threads == 16) & (d.kernel == "triad")].set_index("bind").best)
+    t = pd.concat(rows, axis=1)
+    out = {"StreamNodes": str(t.shape[1]), "StreamNodeMin": f"{t.values.min():.1f}", "StreamNodeMax": f"{t.values.max():.1f}"}
+    c = pd.read_csv(raw("STREAM", "stream.csv"))
+    g = lambda b, n: c[(c.bind == b) & (c.threads == n) & (c.kernel == "triad")].best.iloc[0]  # noqa: E731
+    out["StreamClose2"], out["StreamClose8"] = f"{g('close', 2):.0f}", f"{g('close', 8):.0f}"
+    out["StreamSpread4"], out["StreamSpread16"] = f"{g('spread', 4):.0f}", f"{g('spread', 16):.0f}"
+    out["StreamPerCcd"] = f"{g('close', 8) / 1:.0f}"
+    return out
+
+
+def cpu_mkl_path():
+    """D-199 (C1): MKL's dispatch branch, FP-width counters, forced instruction sets; D-200 (C3): MKL options."""
+    out = {}
+    meta = [json.loads(l) for f in glob.glob(raw("C2", "*.meta.jsonl")) for l in open(f)]
+    out["MklBranch"] = str(sorted({m["mkl_auto_branch"] for m in meta})[0])
+    pm, _ = _perf_per_multiply(pd.read_csv(raw("C1b", "perf.csv")))
+    w = pm[["r0808:u", "r1008:u", "r2008:u"]].clip(lower=0)
+    mk = w.xs("mkl", level="variant")
+    out["C1Mkl128Share"] = f"{100 * (mk['r0808:u'] / mk.sum(axis=1)).min():.0f}"
+    ours = w.xs("omp:dynamic:64", level="variant")
+    out["C1Ours512Share"] = f"{100 * (ours['r2008:u'] / ours.sum(axis=1)).median():.0f}"
+    t = {e: _cpu(e).set_index(["matrix", "N", "variant"]).time_ms_med for e in ("C1t_def", "C1t_512", "C1t_avx2")}
+    mk_t = lambda e: t[e].xs("mkl", level="variant")  # noqa: E731
+    out["C1Avx512Ratio"] = f2(gm(mk_t("C1t_512") / mk_t("C1t_def")), 3)
+    out["C1Avx2Ratio"] = f2(gm(mk_t("C1t_avx2") / mk_t("C1t_def")), 3)
+    out["C1Cells"] = str(len(mk_t("C1t_def")))
+    for exp, k in (("C3", "Close"), ("C3s", "Spread")):
+        d = _cpu(exp).pivot_table(index=["matrix", "N"], columns="variant", values="time_ms_med")
+        rel = {c: gm(d["mkl"] / d[c]) for c in d.columns if c != "mkl"}
+        nocol = [v for c, v in rel.items() if "col" not in c]
+        out[f"C3Opt{k}Min"], out[f"C3Opt{k}Max"] = f2(min(nocol), 3), f2(max(nocol), 3)
+        out[f"C3ColSlow{k}"] = f2(1 / rel["mkl+col"], 1)
+        out[f"C3BestAll{k}"] = f2(gm(d["mkl"] / d.min(axis=1)), 3)
+        if k == "Close":
+            out["C3Cells"], out["C3Options"] = str(len(d)), str(d.shape[1] - 1)
+            others = d.drop(columns=["mkl", "mkl+col", "mkl+col+ord"])
+            out["C3Faster5Max"] = str(int(others.rdiv(d["mkl"], axis=0).gt(1.05).sum().max()))
+    return out
+
+
+def cpu_aocl():
+    """D-203 (C2): AOCL-Sparse vs MKL on the 18-matrix profile set; the vendor bar is the per-cell best of the two."""
+    d = pd.concat(pd.read_csv(f, low_memory=False) for f in glob.glob(raw("C2", "cpu_*.csv")))
+    ok = d[d.status == "ok"].pivot_table(index=["matrix", "N"], columns="variant", values="time_ms_med")
+    ok = ok.dropna()
+    out = {"C2Cells": str(len(ok)), "C2AoclOverMkl": f2(gm(ok.mkl / ok.aocl), 2)}
+    for n in (16, 32, 64, 128, 256, 512):
+        q = ok.xs(n, level="N")
+        out[f"C2AoclN{n}"] = f2(gm(q.mkl / q.aocl), 2)
+        out[f"C2VendorN{n}"] = f2(gm(q.mkl / q[["mkl", "aocl"]].min(axis=1)), 2)
+    out["C2AoclFaster"] = str(int((ok.mkl / ok.aocl > 1.05).sum()))
+    out["C2AoclSlower"] = str(int((ok.mkl / ok.aocl < 1 / 1.05).sum()))
+    pre = d[d.status == "ok"].assign(calls=lambda x: x.preprocess_ms / x.time_ms_med).groupby("variant").calls.median()
+    out["C2AoclOptCalls"], out["C2MklOptCalls"] = f2(pre["aocl"], 1), f2(pre["mkl"], 2)
+    bad = d[d.status == "wrong"].iloc[0]
+    out["C2OverflowMN"] = f"{bad.M * bad.N / 1e9:.1f}"
+    out["C2OverflowM"] = f"{bad.M / 1e6:.1f}"
+    out["C2OverflowMatrix"] = bad.matrix
+    out["C2Wrong"] = str(int((d.status == "wrong").sum()))
+    return out
+
+
+def cpu_scaling():
+    """D-201 (C4, C11): strong scaling with close and spread binding, Amdahl on spread, clocks (F9_final.csv)."""
+    f = pd.read_csv(os.path.join(ROOT, "results", "analysis_cpu", "figures", "F9_final.csv"))
+    g = lambda v, b, n: f[(f.variant == v) & (f.bind == b) & (f.threads == n)].speedup.iloc[0]  # noqa: E731
+    out = {}
+    for n in (8, 16):
+        for b, k in (("close", "Close"), ("spread", "Spread")):
+            out[f"ScaleOmp{k}{n}"] = f2(g("omp:dynamic:64", b, n), 2)
+    out["ScaleMerge16"] = f2(g("merge", "spread", 16), 2)
+    out["ScaleMkl16"] = f2(g("mkl", "spread", 16), 2)
+    out["ScaleSpreadOverClose8"] = f2(g("omp:dynamic:64", "spread", 8) / g("omp:dynamic:64", "close", 8), 2)
+    out["ScaleSpreadOverClose16"] = f2(g("omp:dynamic:64", "spread", 16) / g("omp:dynamic:64", "close", 16), 2)
+    out["ScaleMklSpreadOverClose8"] = f2(g("mkl", "spread", 8) / g("mkl", "close", 8), 2)
+    out["ScaleMergeSpreadOverClose8"] = f2(g("merge", "spread", 8) / g("merge", "close", 8), 2)
+    md = open(os.path.join(ROOT, "results", "analysis_cpu", "F9_final.md")).read()
+    m = re.search(r"spread serial fraction ([\d.]+) %", md)
+    out["AmdahlSerialPct"] = f2(float(m.group(1)), 1)
+    for exp, k in (("C4c", "Close"), ("C4s", "Spread")):
+        cyc = tc = 0.0
+        for fn in glob.glob(raw(exp, "*.freq")):
+            t = open(fn).read()
+            a = re.search(r"([\d,]+)\s*,,cycles:u", t)
+            b = re.search(r"([\d.,]+),msec,task-clock", t)
+            if a and b:
+                cyc += float(a.group(1).replace(",", ""))
+                tc += float(b.group(1).replace(",", "")) / 1000.0  # CPU-seconds
+        out[f"ClockGHz{k}"] = f2(cyc / tc / 1e9, 2)
+    out["ScaleVsMkl16"] = f2(gm(pd.concat([_cpu("C4s").pipe(lambda d: d[d.threads == 16])
+                                           .pivot_table(index=["matrix", "N"], columns="variant", values="time_ms_med")
+                                           .pipe(lambda p: p.mkl / p[["omp:dynamic:64", "merge"]].min(axis=1))])), 2)
+    return out
+
+
+def cpu_profile():
+    """D-202 (P1): counters per multiply, MKL vs our kernels; 4 matrices x N in {16, 512}, 16 threads."""
+    pm, nnz = _perf_per_multiply(pd.read_csv(raw("P1", "perf.csv")))
+    n_ = nnz.reindex(pm.index)
+    out = {}
+    cyc, ins = pm["cycles:u"], pm["instructions:u"]
+    per = lambda col, v, m, N, by="nnzN": pm[col][(m, N, v)] / (n_[(m, N, v)] * (N if by == "nnzN" else 1))  # noqa: E731
+    for v, k in (("mkl", "Mkl"), ("omp:dynamic:64", "Row"), ("merge", "Merge")):
+        out[f"P1Cyc16{k}"] = f2(per("cycles:u", v, "email-EuAll", 16), 2)
+        out[f"P1Br16{k}"] = f2(per("branch-misses:u", v, "email-EuAll", 16, "nnz"), 3)
+    ratios = []
+    for m in ("email-EuAll", "roadNet-CA", "cora", "web-Google"):
+        ratios.append(per("instructions:u", "omp:dynamic:64", m, 512) / per("instructions:u", "mkl", m, 512))
+    out["P1InstrRatioMin"], out["P1InstrRatioMax"] = f2(min(ratios), 2), f2(max(ratios), 2)
+    cr = [per("cycles:u", "omp:dynamic:64", m, 512) / per("cycles:u", "mkl", m, 512)
+          for m in ("roadNet-CA", "web-Google", "cora")]
+    out["P1CycRatio512Min"], out["P1CycRatio512Max"] = f2(min(cr), 2), f2(max(cr), 2)
+    out["P1L2Row"] = f2(per("r0964:u", "omp:dynamic:64", "roadNet-CA", 512, "nnz"), 0)
+    out["P1L2Mkl"] = f2(per("r0964:u", "mkl", "roadNet-CA", 512, "nnz"), 1)
+    pw = [(pm["rf045:u"][i] / n_[i]) for i in pm.index]
+    out["P1PageWalkMax"] = f"{max(pw):.4f}"
+    return out
+
+
 SOURCES = [stream, replicas_x12, campaign_nov2026, gpu_bandwidth, z1, gpu_headline, gpu_cross_generation,
            gpu_authors_codegen, gpu_repro_first_campaign, gpu_t1, gpu_balance, gpu_negative_and_micro, gpu_bf16_headline, gpu_external,
-           gpu_end_to_end, selector_eval]
+           gpu_end_to_end, selector_eval, cpu_stream_nodes, cpu_mkl_path, cpu_aocl, cpu_scaling, cpu_profile]
 
 
 def esc(v: str) -> str:
