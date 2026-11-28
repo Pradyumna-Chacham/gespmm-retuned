@@ -15,6 +15,7 @@ import pandas as pd
 
 from . import selector
 from . import sel_eval_core as C
+from . import sel_eval_hybrid as H
 
 
 def folds_a(ctx: C.Ctx, rep: int):
@@ -54,6 +55,7 @@ def run_fold(ctx, protocol, rep, name, test, perm_rng=None, restricted=False, pe
     else:
         fit = C.Fitted(ctx, train)
         sc = C.score_rows(ctx, rows, fit.picks(rows))
+        sc["top4_auto"] = H.encode(H.topk_for_rows(fit.model, rows))
         perm = C.permutation_q(ctx, fit, rows, perm_rng, perm_reps) if perm_rng is not None else None
     sc.insert(0, "fold", name)
     sc.insert(0, "repeat", rep)

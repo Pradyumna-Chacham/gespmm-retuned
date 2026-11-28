@@ -28,6 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ana import sel_eval_core as C  # noqa: E402
 from ana import sel_eval_cv as V  # noqa: E402
 from ana import sel_eval_online as O  # noqa: E402
+from ana import sel_eval_hybrid as H  # noqa: E402
 from ana import sel_eval_xgpu as X  # noqa: E402
 from ana import selector, stats  # noqa: E402
 
@@ -239,6 +240,45 @@ def main() -> int:
                       "member_fallbacks": int(ocf["online_z2_fallback_members"].sum()), "members": 6 * len(ocf)}
     log("S3 done")
 
+    # ---------------------------------------------------------------- S3b: hybrid(k) = top-k of the selector, then keep the best
+    hrecs = []
+    top_off = H.topk_for_rows(ft.model, rows_t)
+    for src in ("Z2", "FS", "X"):
+        for (prot, rep, fold), g in cv[cv["protocol"].isin(["A", "B"])].groupby(["protocol", "repeat", "fold"]):
+            meta = folds[(folds["protocol"] == prot) & (folds["repeat"] == rep) & (folds["fold"] == fold)].iloc[0]
+            port = [O.parse_cfg(n) for n in meta["portfolio6"].split(";")]
+            rows = g.reset_index(drop=True)
+            tk = [[O.parse_cfg(n) for n in x.split(";")] for x in rows["top4_auto"]]
+            hrecs += H.cell_records(fs, rows[["matrix", "N", "family"]], tk, port, {"protocol": prot, "repeat": rep, "fold": fold}, src)
+        hrecs += H.cell_records(fs, rows_t, top_off, port_off, {"protocol": "official", "repeat": 0, "fold": "official-27"}, src)
+    hc = pd.DataFrame(hrecs)
+    hc.to_csv(os.path.join(OUT, "s3b_hybrid_cells.csv"), index=False)
+    hcurve, hstat = H.evaluate(hc)
+    hcm = hcurve.groupby(["times", "protocol", "policy", "T"]).agg(ratio_vs_selector=("ratio_vs_selector", "mean"), ratio_vs_selector_sd=("ratio_vs_selector", "std"),
+                                                                    ratio_vs_online6=("ratio_vs_online6", "mean"), ratio_vs_online6_sd=("ratio_vs_online6", "std"),
+                                                                    total_over_oracle=("total_over_oracle", "mean")).reset_index()
+    hcm.to_csv(os.path.join(OUT, "s3b_hybrid_curves_figure.csv"), index=False)  # figure-ready: one row per (times, protocol, policy, T)
+    hs = hstat.groupby(["times", "protocol", "policy"]).mean(numeric_only=True).drop(columns=["repeat"]).reset_index()
+    hs_sd = hstat.groupby(["times", "protocol", "policy"])["oracle_fraction_after_trial"].std().rename("oracle_fraction_after_trial_sd").reset_index()
+    hs = hs.merge(hs_sd, on=["times", "protocol", "policy"])
+    hs.to_csv(os.path.join(OUT, "s3b_hybrid_after_trial.csv"), index=False)
+    tab = hcm[hcm["T"].isin(H.T_TAB)].copy()
+    tab.to_csv(os.path.join(OUT, "s3b_hybrid_totals_at_T.csv"), index=False)
+    cross = []
+    for (src, prot, pol), g in hcm.groupby(["times", "protocol", "policy"]):
+        g = g.sort_values("T")
+        row = {"times": src, "protocol": prot, "policy": pol}
+        for ref, col in (("selector", "ratio_vs_selector"), ("online6", "ratio_vs_online6")):
+            below = g[g[col] < 1]
+            row[f"first_T_below_{ref}"] = int(below["T"].min()) if len(below) else np.nan
+            row[f"last_T_below_{ref}"] = int(below["T"].max()) if len(below) else np.nan
+            row[f"ratio_vs_{ref}_at_T10000"] = float(g[g["T"] == 10000][col].iloc[0])
+        cross.append(row)
+    cross = pd.DataFrame(cross)
+    cross.to_csv(os.path.join(OUT, "s3b_hybrid_crossover.csv"), index=False)
+    R["hyb"] = {"tab": tab, "stat": hs, "cross": cross}
+    log("S3b done")
+
     write_summary(ctx, R, s1, sp)
     write_card(ctx, R)
     log(f"wrote {OUT}/SUMMARY.md and {CARD} in {time.time() - t0:.0f} s")
@@ -336,6 +376,7 @@ def write_summary(ctx, R, s1, sp):
           f"Both favour online autotune. Its best portfolio member is faster than `auto`'s pick in {a8['share_online_best_member_faster_than_auto_pick'] * 100:.1f}% of cells (A, Z2 times), so the 6 configs are not the limit; "
           "what costs online is the 5 slower trial calls and, per cell, whichever member is best in the portfolio but not the best overall.", ""]
 
+    L += hybrid_section(R)
     L += ["## S4. Feature importance and the 3-feature model", "",
           "Permutation importance: drop in the out-of-fold oracle fraction of `auto` (protocol A) when one standardized feature column of the test cells is shuffled "
           "(5 shuffles per repeat, mean over repeats ± sd):", "", md(R["imp"]), "",
@@ -351,6 +392,67 @@ def write_summary(ctx, R, s1, sp):
           "- X13a covers 20 matrices; the 7 held-out ones give 40-42 cells per GPU, so the held-out transfer rows are indicative only.", ""]
     with open(os.path.join(OUT, "SUMMARY.md"), "w") as f:
         f.write("\n".join(L) + "\n")
+
+
+def hybrid_section(R) -> list:
+    h = R["hyb"]
+    tab, st, cr = h["tab"], h["stat"], h["cross"]
+    pols = ["hybrid2", "hybrid3", "hybrid4", "online6"]
+    L = ["## S3b. Hybrid(k): the selector's top-k, timed on the first k calls, then keep the fastest", "",
+         "Ranking: the kNN's own vote (`KnnModel.vote`): the 5 nearest training samples give each available portfolio member the geomean of its measured quality q = t_oracle / t "
+         "(a predicted relative time; 1 = oracle speed); members sorted by that score, clamped and de-duplicated like `vote()`; rank 1 is exactly `auto`'s pick (asserted in the code). "
+         "Top-k lists mix merge and row-split members. hybrid(1) = `auto`. Call j <= k runs the rank-j config and costs its time; the remaining calls run the fastest of the k. "
+         "Hybrid pays the same one-off choosing cost as `auto`; online-6 none (as S3). Time sources as S3: Z2, FS, X (choose on Z2, charge FS; the conservative one). "
+         "Same folds, oracle and seeds as S1/S3. T grid: 1..100 and 120 log-spaced points to 10,000 (`s3b_hybrid_curves_figure.csv`).", ""]
+    for src in ("X", "Z2", "FS"):
+        L += [f"### Total-time ratio, source {src} (geomean over cells, mean over repeats; < 1 = faster than the reference)", ""]
+        rows = []
+        for prot in ("A", "B", "official"):
+            for pol in pols:
+                r = {"protocol": prot, "policy": pol}
+                for T in (6, 25, 100, 800):
+                    x = tab[(tab["times"] == src) & (tab["protocol"] == prot) & (tab["policy"] == pol) & (tab["T"] == T)]
+                    r[f"vs selector T={T}"] = float(x["ratio_vs_selector"].iloc[0]) if len(x) else np.nan
+                if pol != "online6":
+                    for T in (6, 25, 100, 800):
+                        x = tab[(tab["times"] == src) & (tab["protocol"] == prot) & (tab["policy"] == pol) & (tab["T"] == T)]
+                        r[f"vs online-6 T={T}"] = float(x["ratio_vs_online6"].iloc[0]) if len(x) else np.nan
+                rows.append(r)
+        L += [md(pd.DataFrame(rows)), ""]
+    L += ["### After the trial phase (oracle fraction of the config kept; how often it differs from the selector's pick; merge / row routing)", "",
+          md(st[st["times"] == "X"][["protocol", "policy", "oracle_fraction_after_trial", "oracle_fraction_after_trial_sd", "share_keeps_other_config_than_selector",
+                                      "share_topk_mixes_merge_and_row", "share_merge_to_row", "share_row_to_merge", "share_selector_pick_is_merge"]].sort_values(["protocol", "policy"])), "",
+          "Other sources: `s3b_hybrid_after_trial.csv`. Crossover T (first / last grid T where the ratio is below 1; blank = never), source X:", "",
+          md(cr[cr["times"] == "X"].drop(columns=["times"])), "", "All sources: `s3b_hybrid_crossover.csv`.", ""]
+    x = tab[(tab["times"] == "X") & (tab["T"] == 800)]
+    wins = []
+    margins = {}
+    for k in (2, 3, 4):
+        ok = True
+        for prot in ("A", "B", "official"):
+            r = x[(x["protocol"] == prot) & (x["policy"] == f"hybrid{k}")].iloc[0]
+            ok &= bool(r["ratio_vs_selector"] < 1 and r["ratio_vs_online6"] < 1)
+            margins[(k, prot)] = (1 - r["ratio_vs_selector"], 1 - r["ratio_vs_online6"])
+        if ok:
+            wins.append(k)
+    R["hyb_wins"] = wins
+    L += [f"- Under the conservative source X at T = 800, hybrid(k) beats both `auto` and online-6 in protocols A, B and official for k in: {wins if wins else 'none'} (k = 2, 3, 4 tested). "
+          "Margins at T = 800, X (saving vs `auto` / vs online-6, A | B | official): " + "; ".join(
+              f"hybrid({k}) " + " | ".join(f"{margins[(k, p)][0] * 100:.1f}% / {margins[(k, p)][1] * 100:.1f}%" for p in ("A", "B", "official")) for k in (2, 3, 4)) +
+          ". A saving under about 1% is inside the noise floor of the per-call times (the 1% same-run tie floor), i.e. a tie, not a win.", ""]
+    if wins:
+        L += ["**What the PyTorch op would need** (description only; `torch_ext/` is untouched):", "",
+              "1. `torch_ext/gespmm_op.py`: `auto` resolves in `Plan.config(n, \"auto\")` (about line 139), which calls `ext().select(mean_deg, cov, frac_lt32, M, n, False)` and returns one `(cf, rpb, vec, sub, items)`. "
+              "Add a binding `select_topk(..., k)` returning a list of up to k such tuples, and a `Plan.config_topk(n, k)`; `Plan` also keeps a per-N cache of the final choice.",
+              "2. Generated header (`include/selector_generated.hpp`, from `train_selector.py`/`selector.to_cpp`): `select_config` already computes, per portfolio member, the geomean of the neighbours' q and takes the max; "
+              "export `select_topk(f, N, k, out[])` that keeps the same score array, sorts members by (score desc, index asc), applies `clamp_config` to non-merge members, drops duplicates, and returns the first k. "
+              "Python model: `KnnModel.vote` splits the same way (`ana/sel_eval_hybrid.ranked_cfgs` is a reference implementation; the generated test cases would add a top-k column to check C++ against Python).",
+              "3. Trial phase in the op: per (graph, N) state `{cands, t_ms[k], calls}`. For call j < k: build the plan for `cands[j]` (merge members need their plan, cached per config), run it between two `torch.cuda.Event(enable_timing=True)` "
+              "records on the current stream, store `start.elapsed_time(end)` after the forward of that call completes (read lazily: call `end.synchronize()` only when the next call needs the value, i.e. at call k, so no sync is added on calls 1..k-1 beyond that). "
+              "After call k set the config to `argmin t_ms` and drop the events. The run does useful work on every trial call, since each candidate produces the correct output.",
+              "4. Caveats to handle: the timing of a single call is noisy (use the same warm-up / clock state, optionally time each twice); training-mode backward uses the same plan (a different SpMM on A^T), so time forward only or time the whole layer; "
+              "fp16 / bf16 `auto` doubles VEC after the pick (apply it to the candidates); `reduce=\"max\"` keeps using the row-split selector (no trial); multi-stream or graph-captured code must not time inside a capture, so run the trial phase eagerly before capture.", ""]
+    return L
 
 
 def write_card(ctx, R):

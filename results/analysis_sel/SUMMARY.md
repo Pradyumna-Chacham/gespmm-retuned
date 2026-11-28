@@ -172,6 +172,112 @@ All T and protocols: `s3_online_summary.csv`; per repeat: `s3_online_by_repeat_a
 - **T = 800 (FS times):** online / `auto` = 0.918 (A), 0.977 (official); online beats `auto` in 55.8% of cells (A); `auto` 1.183x and online 1.086x the FS oracle.
 - Bias, stated plainly: online autotune is credited with noise-free per-call times (it picks the min of 6 medians) and no extra plan-build cost for trying merge members; the selector is charged its full measured choosing cost. Both favour online autotune. Its best portfolio member is faster than `auto`'s pick in 53.3% of cells (A, Z2 times), so the 6 configs are not the limit; what costs online is the 5 slower trial calls and, per cell, whichever member is best in the portfolio but not the best overall.
 
+## S3b. Hybrid(k): the selector's top-k, timed on the first k calls, then keep the fastest
+
+Ranking: the kNN's own vote (`KnnModel.vote`): the 5 nearest training samples give each available portfolio member the geomean of its measured quality q = t_oracle / t (a predicted relative time; 1 = oracle speed); members sorted by that score, clamped and de-duplicated like `vote()`; rank 1 is exactly `auto`'s pick (asserted in the code). Top-k lists mix merge and row-split members. hybrid(1) = `auto`. Call j <= k runs the rank-j config and costs its time; the remaining calls run the fastest of the k. Hybrid pays the same one-off choosing cost as `auto`; online-6 none (as S3). Time sources as S3: Z2, FS, X (choose on Z2, charge FS; the conservative one). Same folds, oracle and seeds as S1/S3. T grid: 1..100 and 120 log-spaced points to 10,000 (`s3b_hybrid_curves_figure.csv`).
+
+### Total-time ratio, source X (geomean over cells, mean over repeats; < 1 = faster than the reference)
+
+| protocol | policy | vs selector T=6 | vs selector T=25 | vs selector T=100 | vs selector T=800 | vs online-6 T=6 | vs online-6 T=25 | vs online-6 T=100 | vs online-6 T=800 |
+|---|---|---|---|---|---|---|---|---|---|
+| A | hybrid2 | 0.994 | 0.972 | 0.965 | 0.963 | 0.816 | 0.966 | 1.025 | 1.046 |
+| A | hybrid3 | 1.001 | 0.942 | 0.925 | 0.920 | 0.821 | 0.937 | 0.983 | 0.999 |
+| A | hybrid4 | 1.044 | 0.935 | 0.903 | 0.893 | 0.857 | 0.930 | 0.960 | 0.971 |
+| A | online6 | 1.219 | 1.005 | 0.941 | 0.920 |  |  |  |  |
+| B | hybrid2 | 0.994 | 0.978 | 0.973 | 0.971 | 0.859 | 0.956 | 0.994 | 1.007 |
+| B | hybrid3 | 1.020 | 0.974 | 0.960 | 0.956 | 0.881 | 0.952 | 0.981 | 0.991 |
+| B | hybrid4 | 1.069 | 0.982 | 0.955 | 0.946 | 0.923 | 0.960 | 0.975 | 0.981 |
+| B | online6 | 1.159 | 1.023 | 0.979 | 0.964 |  |  |  |  |
+| official | hybrid2 | 1.000 | 0.987 | 0.983 | 0.982 | 0.873 | 0.958 | 0.991 | 1.003 |
+| official | hybrid3 | 1.023 | 0.989 | 0.979 | 0.975 | 0.893 | 0.961 | 0.987 | 0.996 |
+| official | hybrid4 | 1.061 | 0.998 | 0.977 | 0.970 | 0.926 | 0.968 | 0.986 | 0.992 |
+| official | online6 | 1.145 | 1.030 | 0.991 | 0.979 |  |  |  |  |
+
+### Total-time ratio, source Z2 (geomean over cells, mean over repeats; < 1 = faster than the reference)
+
+| protocol | policy | vs selector T=6 | vs selector T=25 | vs selector T=100 | vs selector T=800 | vs online-6 T=6 | vs online-6 T=25 | vs online-6 T=100 | vs online-6 T=800 |
+|---|---|---|---|---|---|---|---|---|---|
+| A | hybrid2 | 0.994 | 0.971 | 0.965 | 0.963 | 0.816 | 0.968 | 1.027 | 1.048 |
+| A | hybrid3 | 1.000 | 0.941 | 0.924 | 0.918 | 0.821 | 0.937 | 0.983 | 1.000 |
+| A | hybrid4 | 1.043 | 0.933 | 0.902 | 0.892 | 0.856 | 0.930 | 0.960 | 0.971 |
+| A | online6 | 1.218 | 1.004 | 0.939 | 0.918 |  |  |  |  |
+| B | hybrid2 | 0.994 | 0.977 | 0.972 | 0.970 | 0.860 | 0.957 | 0.995 | 1.009 |
+| B | hybrid3 | 1.019 | 0.974 | 0.960 | 0.955 | 0.881 | 0.954 | 0.983 | 0.993 |
+| B | hybrid4 | 1.068 | 0.981 | 0.954 | 0.945 | 0.924 | 0.961 | 0.976 | 0.982 |
+| B | online6 | 1.157 | 1.021 | 0.977 | 0.962 |  |  |  |  |
+| official | hybrid2 | 1.000 | 0.987 | 0.982 | 0.981 | 0.871 | 0.958 | 0.991 | 1.003 |
+| official | hybrid3 | 1.023 | 0.989 | 0.979 | 0.975 | 0.891 | 0.960 | 0.988 | 0.997 |
+| official | hybrid4 | 1.061 | 0.997 | 0.977 | 0.970 | 0.924 | 0.968 | 0.986 | 0.992 |
+| official | online6 | 1.148 | 1.030 | 0.991 | 0.978 |  |  |  |  |
+
+### Total-time ratio, source FS (geomean over cells, mean over repeats; < 1 = faster than the reference)
+
+| protocol | policy | vs selector T=6 | vs selector T=25 | vs selector T=100 | vs selector T=800 | vs online-6 T=6 | vs online-6 T=25 | vs online-6 T=100 | vs online-6 T=800 |
+|---|---|---|---|---|---|---|---|---|---|
+| A | hybrid2 | 0.994 | 0.971 | 0.965 | 0.963 | 0.798 | 0.958 | 1.024 | 1.048 |
+| A | hybrid3 | 1.000 | 0.941 | 0.924 | 0.919 | 0.803 | 0.928 | 0.981 | 1.000 |
+| A | hybrid4 | 1.044 | 0.934 | 0.902 | 0.892 | 0.838 | 0.921 | 0.958 | 0.972 |
+| A | online6 | 1.246 | 1.014 | 0.942 | 0.918 |  |  |  |  |
+| B | hybrid2 | 0.994 | 0.977 | 0.972 | 0.971 | 0.846 | 0.950 | 0.993 | 1.008 |
+| B | hybrid3 | 1.020 | 0.974 | 0.960 | 0.955 | 0.868 | 0.947 | 0.980 | 0.992 |
+| B | hybrid4 | 1.069 | 0.981 | 0.954 | 0.945 | 0.909 | 0.954 | 0.974 | 0.982 |
+| B | online6 | 1.177 | 1.029 | 0.979 | 0.963 |  |  |  |  |
+| official | hybrid2 | 1.000 | 0.986 | 0.982 | 0.981 | 0.869 | 0.955 | 0.991 | 1.004 |
+| official | hybrid3 | 1.023 | 0.989 | 0.978 | 0.975 | 0.889 | 0.958 | 0.986 | 0.997 |
+| official | hybrid4 | 1.060 | 0.997 | 0.976 | 0.969 | 0.922 | 0.965 | 0.984 | 0.992 |
+| official | online6 | 1.151 | 1.033 | 0.992 | 0.977 |  |  |  |  |
+
+### After the trial phase (oracle fraction of the config kept; how often it differs from the selector's pick; merge / row routing)
+
+| protocol | policy | oracle_fraction_after_trial | oracle_fraction_after_trial_sd | share_keeps_other_config_than_selector | share_topk_mixes_merge_and_row | share_merge_to_row | share_row_to_merge | share_selector_pick_is_merge |
+|---|---|---|---|---|---|---|---|---|
+| A | hybrid1 | 0.846 | 0.010 | 0.000 | 0.000 | 0.000 | 0.000 | 0.538 |
+| A | hybrid2 | 0.879 | 0.007 | 0.366 | 0.277 | 0.040 | 0.074 | 0.538 |
+| A | hybrid3 | 0.921 | 0.005 | 0.494 | 0.673 | 0.070 | 0.191 | 0.538 |
+| A | hybrid4 | 0.949 | 0.004 | 0.571 | 0.846 | 0.085 | 0.206 | 0.538 |
+| A | online6 | 0.923 | 0.003 |  |  |  |  |  |
+| B | hybrid1 | 0.914 | 0.011 | 0.000 | 0.000 | 0.000 | 0.000 | 0.547 |
+| B | hybrid2 | 0.942 | 0.010 | 0.339 | 0.301 | 0.054 | 0.089 | 0.547 |
+| B | hybrid3 | 0.957 | 0.008 | 0.438 | 0.607 | 0.082 | 0.114 | 0.547 |
+| B | hybrid4 | 0.968 | 0.006 | 0.480 | 0.847 | 0.101 | 0.117 | 0.547 |
+| B | online6 | 0.950 | 0.004 |  |  |  |  |  |
+| official | hybrid1 | 0.931 |  | 0.000 | 0.000 | 0.000 | 0.000 | 0.616 |
+| official | hybrid2 | 0.948 |  | 0.264 | 0.220 | 0.038 | 0.031 | 0.616 |
+| official | hybrid3 | 0.955 |  | 0.327 | 0.572 | 0.063 | 0.057 | 0.616 |
+| official | hybrid4 | 0.960 |  | 0.365 | 0.742 | 0.069 | 0.075 | 0.616 |
+| official | online6 | 0.953 |  |  |  |  |  |  |
+
+Other sources: `s3b_hybrid_after_trial.csv`. Crossover T (first / last grid T where the ratio is below 1; blank = never), source X:
+
+| protocol | policy | first_T_below_selector | last_T_below_selector | ratio_vs_selector_at_T10000 | first_T_below_online6 | last_T_below_online6 | ratio_vs_online6_at_T10000 |
+|---|---|---|---|---|---|---|---|
+| A | hybrid1 |  |  | 1.000 | 3.000 | 26.000 | 1.090 |
+| A | hybrid2 | 5.000 | 10000.000 | 0.963 | 4.000 | 45.000 | 1.049 |
+| A | hybrid3 | 7.000 | 10000.000 | 0.919 | 4.000 | 1020.000 | 1.002 |
+| A | hybrid4 | 9.000 | 10000.000 | 0.892 | 4.000 | 10000.000 | 0.972 |
+| A | online6 | 1.000 | 10000.000 | 0.918 |  |  | 1.000 |
+| B | hybrid1 |  |  | 1.000 | 4.000 | 42.000 | 1.040 |
+| B | hybrid2 | 5.000 | 10000.000 | 0.971 | 4.000 | 172.000 | 1.009 |
+| B | hybrid3 | 10.000 | 10000.000 | 0.955 | 5.000 | 10000.000 | 0.993 |
+| B | hybrid4 | 17.000 | 10000.000 | 0.945 | 6.000 | 10000.000 | 0.982 |
+| B | online6 | 1.000 | 10000.000 | 0.962 |  |  | 1.000 |
+| official | hybrid1 |  |  | 1.000 | 4.000 | 61.000 | 1.024 |
+| official | hybrid2 | 6.000 | 10000.000 | 0.981 | 4.000 | 284.000 | 1.005 |
+| official | hybrid3 | 14.000 | 10000.000 | 0.975 | 5.000 | 10000.000 | 0.998 |
+| official | hybrid4 | 23.000 | 10000.000 | 0.970 | 6.000 | 10000.000 | 0.993 |
+| official | online6 | 1.000 | 10000.000 | 0.977 |  |  | 1.000 |
+
+All sources: `s3b_hybrid_crossover.csv`.
+
+- Under the conservative source X at T = 800, hybrid(k) beats both `auto` and online-6 in protocols A, B and official for k in: [3, 4] (k = 2, 3, 4 tested). Margins at T = 800, X (saving vs `auto` / vs online-6, A | B | official): hybrid(2) 3.7% / -4.6% | 2.9% / -0.7% | 1.8% / -0.3%; hybrid(3) 8.0% / 0.1% | 4.4% / 0.9% | 2.5% / 0.4%; hybrid(4) 10.7% / 2.9% | 5.4% / 1.9% | 3.0% / 0.8%. A saving under about 1% is inside the noise floor of the per-call times (the 1% same-run tie floor), i.e. a tie, not a win.
+
+**What the PyTorch op would need** (description only; `torch_ext/` is untouched):
+
+1. `torch_ext/gespmm_op.py`: `auto` resolves in `Plan.config(n, "auto")` (about line 139), which calls `ext().select(mean_deg, cov, frac_lt32, M, n, False)` and returns one `(cf, rpb, vec, sub, items)`. Add a binding `select_topk(..., k)` returning a list of up to k such tuples, and a `Plan.config_topk(n, k)`; `Plan` also keeps a per-N cache of the final choice.
+2. Generated header (`include/selector_generated.hpp`, from `train_selector.py`/`selector.to_cpp`): `select_config` already computes, per portfolio member, the geomean of the neighbours' q and takes the max; export `select_topk(f, N, k, out[])` that keeps the same score array, sorts members by (score desc, index asc), applies `clamp_config` to non-merge members, drops duplicates, and returns the first k. Python model: `KnnModel.vote` splits the same way (`ana/sel_eval_hybrid.ranked_cfgs` is a reference implementation; the generated test cases would add a top-k column to check C++ against Python).
+3. Trial phase in the op: per (graph, N) state `{cands, t_ms[k], calls}`. For call j < k: build the plan for `cands[j]` (merge members need their plan, cached per config), run it between two `torch.cuda.Event(enable_timing=True)` records on the current stream, store `start.elapsed_time(end)` after the forward of that call completes (read lazily: call `end.synchronize()` only when the next call needs the value, i.e. at call k, so no sync is added on calls 1..k-1 beyond that). After call k set the config to `argmin t_ms` and drop the events. The run does useful work on every trial call, since each candidate produces the correct output.
+4. Caveats to handle: the timing of a single call is noisy (use the same warm-up / clock state, optionally time each twice); training-mode backward uses the same plan (a different SpMM on A^T), so time forward only or time the whole layer; fp16 / bf16 `auto` doubles VEC after the pick (apply it to the candidates); `reduce="max"` keeps using the row-split selector (no trial); multi-stream or graph-captured code must not time inside a capture, so run the trial phase eagerly before capture.
+
 ## S4. Feature importance and the 3-feature model
 
 Permutation importance: drop in the out-of-fold oracle fraction of `auto` (protocol A) when one standardized feature column of the test cells is shuffled (5 shuffles per repeat, mean over repeats ± sd):
