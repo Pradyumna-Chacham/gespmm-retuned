@@ -438,9 +438,84 @@ def gpu_end_to_end():
     return out
 
 
+SEL = os.path.join(ROOT, "results", "analysis_sel")
+
+
+def selector_eval():
+    """D-205 (S1-S4): cross-validated oracle fraction, speed over cuSPARSE, transfer, online autotune, features
+    (results/analysis_sel/*.csv, from scripts/analysis/sel_eval.py)."""
+    out = {}
+    rd = lambda f: pd.read_csv(os.path.join(SEL, f))  # noqa: E731
+    pol = {"auto": "Auto", "selector": "Row", "rulebook": "Rule", "paper default": "Paper",
+           "best single row-split": "Fixed", "best cuSPARSE": "Cus"}
+    key = lambda s: next(v for k, v in pol.items() if k in s)  # noqa: E731
+    c = rd("s1_cv_summary.csv")
+    for _, r in c.iterrows():
+        k = key(r.policy)
+        t = r.protocol
+        if t.startswith("A: family-grouped, all"):
+            pre = "SelA"
+        elif t.startswith("A: family-grouped, real"):
+            pre = "SelARealq"
+        elif t.startswith("B: official-style random"):
+            pre = "SelB"
+        else:
+            pre = "SelBRealq"
+        out[f"{pre}{k}"] = f2(r["mean"], 3)
+        out[f"{pre}{k}Sd"] = f2(r.sd_over_repeats, 3)
+        if k == "Auto":
+            out[f"{pre}{k}Min"], out[f"{pre}{k}Max"] = f2(r["min"], 3), f2(r["max"], 3)
+    o = rd("s1_official_vs_cv.csv")
+    for _, r in o.iterrows():
+        k = key(r.policy)
+        out[f"SelOfficial{k}"] = f2(r.official_27, 3)
+    out["SelOfficialSigma"] = f2((o.official_27.iloc[0] - o.B_mean.iloc[0]) / o.B_sd.iloc[0], 1)
+    m = re.search(r"0\.828 \[([\d.]+), ([\d.]+)\]|: ([\d.]+) \[([\d.]+), ([\d.]+)\]",
+                  open(os.path.join(SEL, "SUMMARY.md")).read().split("bootstrap 95% CI")[1])
+    out["SelABootLo"], out["SelABootHi"] = m.group(1) or m.group(4), m.group(2) or m.group(5)
+    fam = rd("s1_by_family_A.csv").set_index("family")
+    out["SelAGrid"], out["SelASnap"] = f2(fam.auto["grid"], 3), f2(fam.auto["snap"], 3)
+    sp = rd("s1_speedup_vs_cusparse.csv")
+    for _, r in sp.iterrows():
+        k = key(r.policy)
+        out[f"SelSpeed{r.protocol}{k}"], out[f"SelSpeed{r.protocol}{k}Sd"] = f2(r["mean"], 3), f2(r.sd_over_repeats, 3)
+    # S2: transfer of the train-split row-split selector (X13a searches, 20 matrices, older commit, row split only)
+    t = rd("s2_transfer_summary.csv")
+    t = t[(t.model == "train-split model") & (t.scope == "all 20 matrices")].set_index("gpu")
+    for g, k in (("RTX 4060 Ti", "4060"), ("RTX A4000", "A4000"), ("Quadro P4000", "P4000"), ("RTX 2080 Super", "2080S")):
+        out[f"SelXfer{k}"] = f2(t.q_selector[g], 3)
+    out["SelXferRef5060"] = f2(t.q_selector_on_5060Ti_same_cells.iloc[0], 3)
+    # S3: online autotune (6-config portfolio) against the selector, source X (select on Z2, charge FS)
+    s3 = rd("s3_online_summary.csv")
+    s3 = s3[s3.times == "X"]
+    for prot, k in (("A", "A"), ("B", "B"), ("official", "Off")):
+        q = s3[(s3.protocol == prot) & (s3["T"] == 800)].iloc[0]
+        out[f"OnlineT800{k}"] = f2(q.online_over_auto, 3)
+    a = s3[s3.protocol == "A"].sort_values("T")
+    out["OnlineCrossT"] = str(int(a[a.online_over_auto > 1.0]["T"].max()))
+    out["OnlineT6A"] = f2(a[a["T"] == 6].online_over_auto.iloc[0], 2)
+    out["OnlineBeatsPct"] = f"{100 * a[a['T'] == 800].share_online_beats_auto.iloc[0]:.0f}"
+    pm = []
+    for f in glob.glob(raw("H1", "gpu_*.csv")):
+        d = pd.read_csv(f, usecols=["variant", "preprocess_ms", "status", "timing_mode"], low_memory=False)
+        pm.append(d[(d.variant == "auto") & (d.status == "ok") & (d.timing_mode == "warm")].preprocess_ms)
+    pm = pd.concat(pm)
+    out["SelChooseMs"], out["SelChooseMaxMs"] = f2(pm.median(), 2), f2(pm.max(), 1)
+    # S4: permutation importance and the 3-feature model
+    imp = rd("s4_permutation_importance.csv").set_index("feature")["drop_mean"]
+    for f_, k in (("cov", "Cov"), ("log2_N", "LogN"), ("log2_M", "LogM"), ("frac_lt32", "Short"), ("log2_deg", "Deg")):
+        out[f"Imp{k}"] = f2(imp[f_], 3)
+    th = rd("s4_three_feature_model.csv")
+    for _, r in th[th.policy.str.startswith("`auto`")].iterrows():
+        k = "A" if r.protocol.startswith("A") else "B"
+        out[f"Sel3Feat{k}"] = f2(r.three_features, 3)
+        out[f"Sel3Drop{k}"] = f2(-r.paired_diff_mean, 3)
+    return out
+
+
 SOURCES = [stream, replicas_x12, campaign_nov2026, gpu_bandwidth, z1, gpu_headline, gpu_cross_generation,
            gpu_authors_codegen, gpu_repro_first_campaign, gpu_t1, gpu_balance, gpu_negative_and_micro, gpu_bf16_headline, gpu_external,
-           gpu_end_to_end]
+           gpu_end_to_end, selector_eval]
 
 
 def esc(v: str) -> str:
