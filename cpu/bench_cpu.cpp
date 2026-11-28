@@ -324,8 +324,10 @@ int main(int argc, char** argv) {
           r.preprocess_ms = pre;
         }
 
-        // Correctness gate.
-        std::fill_n(C.get(), size_t(A.M) * N, std::numeric_limits<float>::quiet_NaN());
+        // Correctness gate. C starts as NaN so a skipped output fails, except for aocl: AOCL-Sparse 6.0's fused
+        // csrmm kernels compute beta * C even when beta = 0, so 0 * NaN would stay NaN (D-203); it gets a zero C.
+        std::fill_n(C.get(), size_t(A.M) * N,
+                    c.algo == Algo::Aocl ? 0.0f : std::numeric_limits<float>::quiet_NaN());
         double t0 = omp_get_wtime();
         cpu::run_config(c, A, B.data(), C.get(), N, busy.data());
         const double first = omp_get_wtime() - t0;

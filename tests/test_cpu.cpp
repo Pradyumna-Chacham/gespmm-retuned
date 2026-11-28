@@ -144,7 +144,8 @@ static void test_all_variants() {
               double pre = 0;
               CHECK(aocl_prepare(A, N, &pre));
             }
-            std::fill(C.begin(), C.end(), std::numeric_limits<float>::quiet_NaN());
+            // NaN catches unwritten outputs; aocl gets zeros: AOCL-Sparse 6.0 reads C (beta * C) even at beta = 0 (D-203)
+            std::fill(C.begin(), C.end(), c.algo == Algo::Aocl ? 0.0f : std::numeric_limits<float>::quiet_NaN());
             run_config(c, A, B.data(), C.data(), N, busy.data());
             if (c.algo == Algo::Mkl) {
               mkl_fetch(C.data(), A.M, N);
