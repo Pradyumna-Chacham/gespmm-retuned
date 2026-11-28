@@ -3,6 +3,7 @@
 #   bash scripts/sprint/gpu_z2.sh sweep     Z2: a fixed list of row-split and merge-path candidates, timed on every
 #                                           (matrix, N) with cusparse / auto / selector / rulebook in the same process,
 #                                           so the new portfolio selector trains on complete measurements
+#   bash scripts/sprint/gpu_z2.sh sweep6000 Z2P: the same sweep on the RTX PRO 6000 (c27, c59)
 #   bash scripts/sprint/gpu_z2.sh build     rebuild build-arc in a Slurm job (+ ctest kernels / smoke / selector)
 #   bash scripts/sprint/gpu_z2.sh lpbuild   rebuild + bf16 smoke (auto vs auto_vx2 / auto_v1) + PyTorch op test (D-197)
 #   [DEP=<jobid>] bash scripts/sprint/gpu_z2.sh confirm
@@ -43,6 +44,13 @@ case "${1:-}" in
     a=$(EXP=Z2 MANIFEST="$MAN" BUILD=build-arc VARIANTS="cusparse,auto,selector,rulebook$C" NS="$NS" \
         sbatch --parsable --export=ALL --array="0-$((n - 1))%9" -J gespmm-Z2 scripts/slurm/gpu_array.sbatch)
     echo "Z2 ${a%%;*}" ;;
+  sweep6000)
+    # Z2P: the same candidate sweep on the RTX PRO 6000 nodes (c27, c59), training data for a selector on that GPU
+    # (D-204: the 5060 Ti selector ties cuSPARSE there; the per-cell best of the four policies is 1.12x)
+    n=$(wc -l < "$MAN")
+    a=$(EXP=Z2P MANIFEST="$MAN" BUILD=build-arc VARIANTS="cusparse,auto,selector,rulebook$C" NS="$NS" DEVICE_NAME="PRO 6000" \
+        sbatch --parsable --export=ALL -p rtx6000 --array="0-$((n - 1))%2" -J gespmm-Z2P scripts/slurm/gpu_array.sbatch)
+    echo "Z2P ${a%%;*}" ;;
   build)
     j=$(sbatch --parsable -J gespmm-Z2build -p rtx5060ti16g -N 1 --exclusive -t 01:00:00 -o logs/z2build_%j.out --wrap "
 set -euo pipefail
