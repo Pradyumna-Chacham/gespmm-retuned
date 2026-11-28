@@ -41,3 +41,6 @@ report/paper/main.pdf
 # Parquet data release (scripts/data/to_parquet.py output, scripts/fetch_results.sh target)
 dist/
 results/parquet/
+
+# the final paper stays out of the repository (user decision, Nov 28)
+report/paper/
