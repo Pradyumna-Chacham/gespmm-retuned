@@ -17,8 +17,8 @@ import numpy as np
 import pandas as pd
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-RAW = os.path.join(REPO, "results", "raw", "G9")
-OUT = os.path.join(REPO, "results", "analysis_g9")
+RAW = os.path.join(REPO, "results", "raw", os.environ.get("EXP", "G9"))   # EXP=G9F: final campaign (D-198)
+OUT = os.path.abspath(os.environ.get("OUT", os.path.join(REPO, "results", "analysis_g9")))
 OURS = ["ours_auto", "ours_paper"]
 EXT = ["torch_sparse", "dgl", "pyg_sparse", "pyg_scatter"]
 SYNTH = ("grid_", "size_", "rmat_", "paper_er_")

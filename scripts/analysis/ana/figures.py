@@ -1311,45 +1311,60 @@ def f25_locality(df_dev: pd.DataFrame, feats, fw: FigureWriter) -> Finding:
 
 
 # ------------------------------------------------------------------ half precision (I-18, X17)
-def f27_fp16(df_dev: pd.DataFrame, fw: FigureWriter) -> Finding:
-    f = Finding("F27", "Half-precision features: fp16 B and C, fp32 accumulation")
-    v = df_dev["variant"].astype(str)
-    d16 = df_dev[v.str.contains("f16", regex=False)]
-    if d16.empty:
-        f.skipped = "no fp16 rows (X17, bench_gpu --precision f16)"
-        return f
-    d32 = df_dev[~v.str.contains("f16", regex=False) & ~df_dev["matrix"].astype(str).str.contains("@", regex=False)]
+def _half_table(d16: pd.DataFrame, d32: pd.DataFrame) -> pd.DataFrame:
     t16, t32 = derive.gpu_table(d16), derive.gpu_table(d32)
     cols = ["matrix", "N", "t_tuned", "t_cusparse_best"]
     m = t16[[c for c in cols if c in t16]].merge(t32[[c for c in cols if c in t32]], on=["matrix", "N"], suffixes=("_16", "_32"))
-    if m.empty:
-        f.skipped = "no (matrix, N) measured in both precisions"
-        return f
     m["ours_16_vs_32"] = m["t_tuned_32"] / m["t_tuned_16"]
     m["cs_16_vs_32"] = m["t_cusparse_best_32"] / m["t_cusparse_best_16"]
     m["ours_vs_cs_16"] = m["t_cusparse_best_16"] / m["t_tuned_16"]
-    fig, ax = plt.subplots(figsize=(3.8, 2.8))
-    for col, color, ls, lab in (("ours_16_vs_32", OURS, "-", "ours: fp16 ÷ fp32 time"),
-                                ("cs_16_vs_32", CUSPARSE, "-", "cuSPARSE: fp16 ÷ fp32"),
-                                ("ours_vs_cs_16", OURS, "--", "fp16: ours vs cuSPARSE")):
-        gm = m.groupby("N")[col].apply(lambda x: stats.geomean(x.dropna()))
-        ax.plot(gm.index, gm.values, marker="o", color=color, ls=ls, label=lab)
-    ax.axhline(1, color=INK2, lw=1, ls=":")
-    ax.set_xscale("log", base=2)
-    ax.set_xlabel("N (feature width)")
-    ax.set_ylabel("speedup (geomean)")
-    ax.legend(fontsize=7)
-    f.files.append(fw.save(fig, "F27_fp16", m))
-    n = int(m["N"].max())
-    s = m[m["N"] == n]
-    fw.macro("fpSixteenOursGain", stats.geomean(s["ours_16_vs_32"].dropna()))
-    fw.macro("fpSixteenVsCusparse", stats.geomean(s["ours_vs_cs_16"].dropna()))
-    f.text = (f"At N = {n} over {len(s)} matrices: fp16 makes our kernel {stats.geomean(s['ours_16_vs_32'].dropna()):.2f}× faster "
-              f"(cuSPARSE {stats.geomean(s['cs_16_vs_32'].dropna()):.2f}×), and in fp16 ours vs best cuSPARSE is "
-              f"{stats.geomean(s['ours_vs_cs_16'].dropna()):.2f}×. Half of B's bytes is the whole gain on a bandwidth-bound kernel. "
-              f"Every fp16 row ({len(d16[d16['valid']])}) passed validation against the fp16-rounded B with tolerance "
-              f"1.5e-3·Σ|a·b| on top of the fp32 bound (fp16 rounding of C and, for cuSPARSE, of A). "
-              f"(The per-row max relative error is not a useful fp16 accuracy measure: outputs near zero underflow.)")
+    return m
+
+
+def f27_fp16(df_dev: pd.DataFrame, fw: FigureWriter) -> Finding:
+    f = Finding("F27", "Half-precision features: fp16 / bf16 B and C, fp32 accumulation")
+    v = df_dev["variant"].astype(str)
+    # fp16 and bf16 kept apart: "f16" is also a substring of "bf16" (the final campaign has both, fin_F27 / fin_F27b)
+    is_bf = v.str.contains("bf16", regex=False)
+    is_f16 = v.str.contains("f16", regex=False) & ~is_bf
+    if not is_f16.any() and not is_bf.any():
+        f.skipped = "no fp16 / bf16 rows (X17, bench_gpu --precision f16 / bf16)"
+        return f
+    d32 = df_dev[~is_f16 & ~is_bf & ~df_dev["matrix"].astype(str).str.contains("@", regex=False)]
+    texts = []
+    for tag, mask, fname, macro in (("fp16", is_f16, "F27_fp16", "fpSixteen"), ("bf16", is_bf, "F27_bf16", "bfSixteen")):
+        d16 = df_dev[mask]
+        if d16.empty:
+            continue
+        m = _half_table(d16, d32)
+        if m.empty:
+            continue
+        fig, ax = plt.subplots(figsize=(3.8, 2.8))
+        for col, color, ls, lab in (("ours_16_vs_32", OURS, "-", f"ours: {tag} ÷ fp32 time"),
+                                    ("cs_16_vs_32", CUSPARSE, "-", f"cuSPARSE: {tag} ÷ fp32"),
+                                    ("ours_vs_cs_16", OURS, "--", f"{tag}: ours vs cuSPARSE")):
+            gm = m.groupby("N")[col].apply(lambda x: stats.geomean(x.dropna()))
+            ax.plot(gm.index, gm.values, marker="o", color=color, ls=ls, label=lab)
+        ax.axhline(1, color=INK2, lw=1, ls=":")
+        ax.set_xscale("log", base=2)
+        ax.set_xlabel("N (feature width)")
+        ax.set_ylabel("speedup (geomean)")
+        ax.legend(fontsize=7)
+        f.files.append(fw.save(fig, fname, m))
+        n = int(m["N"].max())
+        s_ = m[m["N"] == n]
+        fw.macro(f"{macro}OursGain", stats.geomean(s_["ours_16_vs_32"].dropna()))
+        fw.macro(f"{macro}VsCusparse", stats.geomean(s_["ours_vs_cs_16"].dropna()))
+        texts.append(f"{tag} at N = {n} over {len(s_)} matrices: our kernel {stats.geomean(s_['ours_16_vs_32'].dropna()):.2f}× "
+                     f"faster than fp32 (cuSPARSE {stats.geomean(s_['cs_16_vs_32'].dropna()):.2f}×), ours vs best cuSPARSE in "
+                     f"{tag} {stats.geomean(s_['ours_vs_cs_16'].dropna()):.2f}×; all {int(d16['valid'].sum())} of {len(d16)} "
+                     f"{tag} rows valid")
+    if not texts:
+        f.skipped = "no (matrix, N) measured in both precisions"
+        return f
+    f.text = ("; ".join(texts) + ". Half of B's bytes is the whole gain on a bandwidth-bound kernel. Validation is against the "
+              "rounded B with tolerance 1.5e-3·Σ|a·b| on top of the fp32 bound (rounding of C and, for cuSPARSE, of A); the "
+              "per-row max relative error is not a useful accuracy measure here (outputs near zero underflow).")
     return f
 
 

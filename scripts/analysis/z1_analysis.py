@@ -2,6 +2,11 @@
 timing, clock-flag sensitivity and per-family tables, from results/raw/Z1 (+ results/raw/Y2 for G2).
 
   .venv/bin/python scripts/analysis/z1_analysis.py   -> results/analysis_z1/{SUMMARY.md, cells.csv}
+  EXP=H1 SEARCH=FS HELD=results/campaign/final/sel_train/test_matrices.txt OUT=results/analysis_final/H1 \
+    .venv/bin/python scripts/analysis/z1_analysis.py       (final campaign, D-198: same method on H<n> / HP<node>)
+  Env: EXP (default Z1), SEARCH (default Y2: the search whose argmin is "confirmed" / the oracle), HELD (held-out
+  matrices: a .csv with a matrix column or a .txt with one name per line), OUT. When EXP re-times no search configs
+  (the final headline runs don't), G2 reports the cross-run oracle gap (search min ÷ auto) instead.
 
 Definitions (one (matrix, N, timing mode) is a "cell"; every ratio is >1 when the first-named side is faster):
   cus_best   min over the 4 cuSPARSE algorithms in the same process
@@ -24,7 +29,10 @@ from ana import load, stats  # noqa: E402
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 RAW = os.path.join(REPO, "results", "raw")
-OUT = os.path.join(REPO, "results", "analysis_z1")
+EXP = os.environ.get("EXP", "Z1")
+SEARCH = os.environ.get("SEARCH", "Y2")
+HELD = os.environ.get("HELD", os.path.join(REPO, "results/campaign/nov2026/sel_train/held_out.csv"))
+OUT = os.path.abspath(os.environ.get("OUT", os.path.join(REPO, "results", "analysis_z1")))
 POLICIES = ["auto", "selector", "rulebook"]
 
 
@@ -68,15 +76,17 @@ def cells(z: pd.DataFrame, y2_best: pd.DataFrame) -> pd.DataFrame:
         out[p] = t[p]
         out[p + "_cv"] = cv[p]
     # tuned-in-Z1 = min over the Y2 best-config list re-timed here (still a minimum, over few configs)
-    cfg = [c for c in t.columns if c.startswith("crc_") and c not in paper] + paper
-    out["tuned_z1"] = t[cfg].min(axis=1)
+    tuned = [c for c in t.columns if c.startswith("crc_") and c not in paper]
+    cfg = tuned + paper
+    # the final headline runs (H<n>, HP<node>) re-time no search configs: no tuned / confirmed columns there
+    out["tuned_z1"] = t[cfg].min(axis=1) if tuned else np.nan
     out = out.reset_index()
     # confirmation: Y2's argmin config for that (matrix, N), timed once in Z1
     m = out.merge(y2_best, on=["matrix", "N"], how="left")
     conf = []
     for r in m.itertuples():
         v = r.y2_variant
-        conf.append(t.at[(r.matrix, r.N, r.timing_mode), v] if isinstance(v, str) and v in t.columns else np.nan)
+        conf.append(t.at[(r.matrix, r.N, r.timing_mode), v] if tuned and isinstance(v, str) and v in t.columns else np.nan)
     m["confirmed"] = conf
     m["family"] = m.matrix.map(load.family)
     for p in POLICIES:
@@ -107,28 +117,46 @@ def table(m: pd.DataFrame, by: str | None, rows=None) -> list[str]:
 
 def main() -> None:
     os.makedirs(OUT, exist_ok=True)
-    z = read("Z1")
-    y2 = read("Y2", cols=lambda c: c in ("matrix", "N", "variant", "time_ms_med", "time_ms_cv", "status"))
-    held = set(pd.read_csv(os.path.join(REPO, "results/campaign/nov2026/sel_train/held_out.csv")).matrix)
+    z = read(EXP)
+    y2 = read(SEARCH, cols=lambda c: c in ("matrix", "N", "variant", "time_ms_med", "time_ms_cv", "status", "timing_mode"))
+    if "timing_mode" in y2:
+        y2 = y2[y2.timing_mode.fillna("warm") == "warm"]  # the search's warm rows are the reference
+    hp = HELD if os.path.isabs(HELD) else os.path.join(REPO, HELD)
+    held = set(pd.read_csv(hp).matrix) if hp.endswith(".csv") else set(open(hp).read().split())
     yb = y2_argmin(y2)
     m = cells(z, yb)
     m["split"] = np.where(m.matrix.isin(held), "held-out", "in-sample")
     m.to_csv(os.path.join(OUT, "cells.csv"), index=False)
     w = m[m.timing_mode == "warm"]
-    L = ["# Z1: same-run headline, confirmation, cold / graph timing (GPU.md G1–G4, G12)", "",
+    L = [f"# {EXP}: same-run headline, confirmation, cold / graph timing (GPU.md G1–G4, G12)", "",
          f"{z.matrix.nunique()} matrices, {len(w)} warm cells, commit {z.git_commit.iloc[0]}, "
          f"nodes {', '.join(sorted(z.host.unique()))}. Ratios are cuSPARSE-best ÷ X (> 1: X faster), geomean over cells.", ""]
 
     L += ["## G1 · same-run headline (warm)", ""] + table(w, None) + [""] + table(w, "split") + [""]
 
-    # G2: shrinkage
+    # G2: shrinkage (needs the search argmin re-timed in EXP); otherwise the cross-run oracle gap
     j = w.merge(yb, on=["matrix", "N"], how="inner", suffixes=("", "_y"))
+    if not np.isfinite(j.confirmed).any():
+        g = j
+        L += [f"## G2 · oracle gap: {SEARCH} search minimum vs {EXP} (warm, cross-run)", "",
+              f"- cells in both: {len(g)} of {len(w)}",
+              f"- {SEARCH} min ÷ {EXP} auto time: **{gmean(g.y2_tuned / g.auto):.3f}** (1 = auto reaches the search "
+              f"optimum; includes cross-run drift)",
+              f"- drift control, {SEARCH} ÷ {EXP} cuSPARSE-best: {gmean(g.y2_cus_best / g.cus_best):.3f}",
+              f"- drift-corrected oracle gap (auto ÷ search min, ÷ control): "
+              f"**{gmean(g.auto / g.y2_tuned) / gmean(g.cus_best / g.y2_cus_best):.3f}**",
+              f"- search headline (cuSPARSE ÷ search min, both {SEARCH}): {gmean(g.y2_cus_best / g.y2_tuned):.3f}", ""]
+        for sp, gg in g.groupby("split"):
+            L.append(f"  - {sp}: {len(gg)} cells, drift-corrected gap "
+                     f"{gmean(gg.auto / gg.y2_tuned) / gmean(gg.cus_best / gg.y2_cus_best):.3f}")
+        L.append("")
     j = j[np.isfinite(j.confirmed)]
     shrink_cfg = gmean(j.confirmed / j.y2_tuned)
     drift_cus = gmean(j.cus_best / j.y2_cus_best)
     head_y2 = gmean(j.y2_cus_best / j.y2_tuned)
     head_conf = gmean(j.cus_best / j.confirmed)
-    L += ["## G2 · confirmation of the Y2 search winners (warm)", "",
+    if len(j):
+        L += [f"## G2 · confirmation of the {SEARCH} search winners (warm)", "",
           f"- cells with the Y2 argmin config present in Z1: {len(j)} of {len(w)}",
           f"- Z1 ÷ Y2 time of the same winning config: **{shrink_cfg:.3f}** (winner's curse + node / day drift)",
           f"- Z1 ÷ Y2 time of cuSPARSE-best (drift control, no selection): {drift_cus:.3f}",
@@ -160,7 +188,9 @@ def main() -> None:
 
     # G4: clock flags. The flag is per row, so compare each cell's auto row with its cuSPARSE-best row.
     zw = z[z.timing_mode == "warm"].copy().reset_index(drop=True)
-    zw["flag"] = pd.to_numeric(zw.throttle_reasons, errors="coerce").fillna(0) != 0
+    # bit 0x400 is set on every row of c50 / c51 / c58 (H1) at normal clocks and on no other node: a node setting,
+    # not a throttle event, so it is masked out (Z1 has only 0 / 4, unchanged)
+    zw["flag"] = (pd.to_numeric(zw.throttle_reasons, errors="coerce").fillna(0).astype("int64") & ~0x400) != 0
     ar = zw[zw.variant == "auto"].set_index(["matrix", "N"])[["flag", "sm_clock_mhz_avg"]]
     cs = zw[zw.variant.str.startswith("cusparse")]
     cr = cs.loc[cs.groupby(["matrix", "N"]).time_ms_med.idxmin()].set_index(["matrix", "N"])[["flag", "sm_clock_mhz_avg"]]

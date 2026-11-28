@@ -3,7 +3,7 @@
 draw every figure and table, and write results/analysis/SUMMARY.md with one finding per item.
 
   python scripts/analysis/analyze.py [--raw results/raw] [--datasets results/datasets.csv]
-                                     [--out results/analysis] [--exp-prefix pilot_]
+                                     [--out results/analysis] [--exp-prefix pilot_] [--exps FS,H1,fin_F25]
 Missing inputs never stop the run: that item is listed as skipped with the reason.
 """
 from __future__ import annotations
@@ -29,14 +29,22 @@ def main() -> int:
     ap.add_argument("--datasets", default=os.path.join(repo, "results", "datasets.csv"))
     ap.add_argument("--out", default=os.path.join(repo, "results", "analysis"))
     ap.add_argument("--exp-prefix", default="", help="only experiments whose id starts with this (e.g. pilot_)")
+    ap.add_argument("--exps", default="", help="comma list: only these experiment ids (the final campaign mixes "
+                                               "fin_* with FS / H1 rows, which a prefix can't select)")
     ap.add_argument("--device", default=load.MAIN_DEVICE, help="GPU name substring for every main-GPU item")
     ap.add_argument("--data", default=os.environ.get("GESPMM_DATA", os.path.expanduser("~/gespmm-data")),
                     help="matrix files (.csrbin) for the analytical traffic model")
     a = ap.parse_args()
 
+    exps = set(filter(None, a.exps.split(",")))
+
+    def keep(ids: pd.Series) -> pd.Series:
+        ids = ids.astype(str)
+        return ids.str.startswith(a.exp_prefix) & (ids.isin(exps) if exps else True)
+
     df_all = load.load_bench(a.raw)
-    if a.exp_prefix:
-        df_all = df_all[df_all["exp"].str.startswith(a.exp_prefix)]
+    if a.exp_prefix or exps:
+        df_all = df_all[keep(df_all["exp"])]
     df = load.main_rows(df_all, a.device)  # X13 (other GPUs) and X14 (relabelings) have their own items
     feats = load.load_features(a.datasets)
     df = load.attach_features(df, feats)
@@ -49,15 +57,15 @@ def main() -> int:
     pg = derive.pooled(df, "gpu", "warm")
     nc = ncu.load_ncu(a.raw)
     if not nc.empty:
-        if a.exp_prefix:
-            nc = nc[nc["exp"].str.startswith(a.exp_prefix)]
+        if a.exp_prefix or exps:
+            nc = nc[keep(nc["exp"])]
         nc = nc.join(feats[["nnz"]], on="matrix")
     tg = load.load_torch(a.raw)
-    if a.exp_prefix and not tg.empty and "exp_id" in tg:
-        tg = tg[tg["exp_id"].astype(str).str.startswith(a.exp_prefix)]
+    if (a.exp_prefix or exps) and not tg.empty and "exp_id" in tg:
+        tg = tg[keep(tg["exp_id"])]
     mx = load.load_maxagg(a.raw)
-    if a.exp_prefix and not mx.empty and "exp_id" in mx:
-        mx = mx[mx["exp_id"].astype(str).str.startswith(a.exp_prefix)]
+    if (a.exp_prefix or exps) and not mx.empty and "exp_id" in mx:
+        mx = mx[keep(mx["exp_id"])]
     gt.to_csv(os.path.join(a.out, "tables", "gpu_per_matrix_N.csv"), index=False)
     ct.to_csv(os.path.join(a.out, "tables", "cpu_per_matrix_N.csv"), index=False)
 
