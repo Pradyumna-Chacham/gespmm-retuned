@@ -17,7 +17,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from csrbin import gcn_normalize, read_csrbin  # noqa: E402
-from gespmm_op import Graph, clamp_lowp, ext, spmm  # noqa: E402
+from gespmm_op import HYBRID_K, HYBRID_ROUNDS, Graph, clamp_lowp, ext, spmm  # noqa: E402
 
 failures = 0
 
@@ -140,6 +140,82 @@ def check_lowp(name, A: sp.csr_matrix, Ns, configs):
                 print(f"  ok   {dtype} N={N} max raises ValueError")
 
 
+def check_hybrid_select():
+    """select_topk: rank 1 == select(..., False); k = 9 has no duplicates and starts with the k = 4 list."""
+    global failures
+    bad = total = 0
+    for d in (1.5, 4, 16, 64, 300):
+        for cv in (0, 0.5, 2, 8):
+            for fl in (0, 0.5, 1):
+                for M in (1000, 100000, 4000000):
+                    for N in (1, 3, 16, 17, 32, 33, 64, 100, 128, 256, 512):
+                        total += 1
+                        f = (d, cv, fl, M, N)
+                        t1, t4, t9 = (ext().select_topk(*f, k) for k in (1, 4, 9))
+                        t9 = [tuple(c) for c in t9]
+                        ok = (list(t1[0]) == list(ext().select(d, cv, fl, M, N, False)) and len(t9) >= 1 and len(set(t9)) == len(t9)
+                              and [tuple(c) for c in t4] == t9[:4])
+                        bad += not ok
+    print(f"  {'ok  ' if not bad else 'FAIL'} select_topk over {total} grid points: {bad} bad")
+    failures += bool(bad)
+
+
+def check_hybrid(name, A: sp.csr_matrix, Ns):
+    """config="hybrid": every trial call and every later call is correct; the pick is the fastest candidate."""
+    global failures
+    g = Graph.from_scipy(A)
+    ref, refT = g.torch_csr(), _csr(g.AT)
+    absA, absAT = _csr(g.A, True), _csr(g.AT, True)
+    print(f"{name} (hybrid): {A.shape[0]}x{A.shape[1]}, nnz {A.nnz}")
+    k = HYBRID_K
+    for dtype in (torch.float32, torch.float16):
+        u = 2.0 ** -11
+        L = int(np.diff(A.indptr).max()) if A.nnz else 1
+        LT = int(np.diff(A.tocsc().indptr).max()) if A.nnz else 1
+        # fp32: both sides may sum a row in a different order, each within L * 2^-24 * sum|a b| (summation bound);
+        # fp16: output rounding 3 u * sum|a b|, plus 2^-24 for outputs in fp16's subnormal range (absolute spacing)
+        tol32, tol32T, sub16 = 2 * L * 2.0 ** -24, 2 * LT * 2.0 ** -24, 2.0 ** -24
+        for N in Ns:
+            ncall = HYBRID_ROUNDS * k + 3
+            tag = f"{dtype} N={N} hybrid"
+            for call in range(ncall):
+                X = torch.randn(A.shape[1], N, device="cuda").to(dtype).requires_grad_()
+                Xf = X.detach().float()
+                dY = torch.randn(A.shape[0], N, device="cuda").to(dtype)
+                got = spmm(g, X, "hybrid")
+                (gx,) = torch.autograd.grad(got, X, dY)
+                want, want_g = torch.sparse.mm(ref, Xf), torch.sparse.mm(refT, dY.float())
+                if dtype == torch.float32:
+                    within(got.detach(), want, tol32 * torch.sparse.mm(absA, Xf.abs()) + 1e-30, f"{tag} call {call} forward")
+                    within(gx, want_g, tol32T * torch.sparse.mm(absAT, dY.float().abs()) + 1e-30, f"{tag} call {call} backward")
+                else:
+                    within(got, want, 3 * u * torch.sparse.mm(absA, Xf.abs()) + sub16, f"{tag} call {call} forward")
+                    within(gx, want_g, 3 * u * torch.sparse.mm(absAT, dY.float().abs()) + sub16, f"{tag} call {call} backward")
+            for nm, c in (("A", g.A), ("A^T", g.AT)):
+                st = c.hybrid_state(N, dtype)
+                trials = HYBRID_ROUNDS * len(st["cands"])
+                t = st["times_ms"]
+                ok = (st["pick"] in st["cands"] and st["calls"] == trials and t is not None
+                      and all(x is not None and np.isfinite(x) and x > 0 for x in t) and st["pick"] == st["cands"][t.index(min(t))])
+                print(f"  {'ok  ' if ok else 'FAIL'} {tag} {nm} state: {len(st['cands'])} cands, pick {st['pick']}, times {t}")
+                failures += not ok
+                ok = c.config(N, "hybrid", dtype != torch.float32) == st["pick"]
+                print(f"  {'ok  ' if ok else 'FAIL'} {tag} {nm} config() returns the pick")
+                failures += not ok
+            X = torch.randn(A.shape[1], N, device="cuda")
+            same = torch.equal(spmm(g, X, "hybrid", reduce="max"), spmm(g, X, "auto", reduce="max")) if dtype == torch.float32 else True
+            print(f"  {'ok  ' if same else 'FAIL'} {tag} reduce=max equals auto")
+            failures += not same
+            g1 = ("hybrid", 1)
+            Xd = torch.randn(A.shape[1], N, device="cuda").to(dtype)
+            for _ in range(HYBRID_ROUNDS + 1):
+                spmm(g, Xd, g1)
+            st = g.A.hybrid_state(N, dtype, 1)
+            ok = st["pick"] == g.A.config(N, "auto", dtype != torch.float32) and len(st["cands"]) == 1
+            print(f"  {'ok  ' if ok else 'FAIL'} {tag} ('hybrid', 1) pick {st['pick']} == auto {g.A.config(N, 'auto', dtype != torch.float32)}")
+            failures += not ok
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default=os.path.expanduser("~/gespmm-data"))
@@ -159,6 +235,16 @@ def main():
     if os.path.exists(cora):
         check("Cora (GCN-normalised)", gcn_normalize(read_csrbin(cora)), [7, 16, 64, 256], configs)
         check_lowp("Cora (GCN-normalised)", gcn_normalize(read_csrbin(cora)), [7, 16, 64, 256], lowp_configs)
+    print("hybrid select_topk:")
+    check_hybrid_select()
+    lens = rng.integers(0, 40, 3000)
+    lens[::7] = 0
+    lens[5] = 1500
+    R = sp.csr_matrix((rng.random(int(lens.sum())).astype(np.float32), np.concatenate([rng.choice(3000, int(l), replace=False) for l in lens]),
+                       np.concatenate([[0], np.cumsum(lens)])), shape=(3000, 3000))
+    check_hybrid("random uneven 3000x3000", R, [16, 33, 128])
+    if os.path.exists(cora):
+        check_hybrid("Cora (GCN-normalised)", gcn_normalize(read_csrbin(cora)), [16, 33, 128])
     print("all passed" if failures == 0 else f"{failures} FAILED")
     return 1 if failures else 0
 

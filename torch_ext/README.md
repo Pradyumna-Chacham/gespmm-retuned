@@ -29,5 +29,6 @@ Y.sum().backward()                        # dX = A^T @ dY, same kernels
 
 Y16 = spmm(g, X.detach().half())          # fp16 / bf16 features, fp32 accumulation, output in B's dtype
 Ymax = spmm(g, X.detach(), reduce="max")  # max aggregation (float32)
+Yh = spmm(g, X.detach(), config="hybrid") # opt-in: times the selector's top 4 configs on the first calls, keeps the fastest
 Yp = spmm(g, X.detach(), config="paper")  # the paper's fixed config; also "merge", "rulebook", (cf, rpb, vec)
 ```

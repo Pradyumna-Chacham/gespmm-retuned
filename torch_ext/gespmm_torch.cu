@@ -9,6 +9,9 @@
 //   spmm_merge(rowptr, colind, val, B, plan, cf, rpb, vec, sub) -> C [M, N]   (merge-path SpMM, sum only,
 //       deterministic; N <= plan.max_n; a float16 / bfloat16 B needs a plan built with lowp=true)
 //   select(mean_deg, cov, frac_lt32, M, N, row_only=False) -> [cf, rpb, vec, sub, items]  (items > 0: merge path)
+//   select_topk(mean_deg, cov, frac_lt32, M, N, k) -> [[cf, rpb, vec, sub, items], ...]   (the selector's top-k distinct
+//       configs, best first, k clamped to 1..portfolio size; entry 0 == select(..., row_only=False);
+//       include/selector_topk.hpp)
 //   rule(mean_deg, cov, M, K, N) -> [decomp, items, row cf, rpb, vec, sub, merge cf, rpb, vec, sub]   (rulebook,
 //       include/rulebook_generated.hpp; decomp 2 = merge path)
 //   explain_rule(mean_deg, cov, M, K, N) -> str   (which rules fired, with the numbers)
@@ -28,6 +31,7 @@
 #include <memory>
 #include "rulebook_generated.hpp"
 #include "selector_generated.hpp"
+#include "selector_topk.hpp"
 
 namespace {
 
@@ -186,6 +190,20 @@ std::vector<int64_t> select_py(double mean_deg, double cov, double frac_lt32, in
   return {s.cf, s.rpb, s.vec, s.sub, s.items};
 }
 
+std::vector<std::vector<int64_t>> select_topk_py(double mean_deg, double cov, double frac_lt32, int64_t M, int64_t N,
+                                                  int64_t k) {
+  gespmm::Features f;
+  f.mean_deg = mean_deg;
+  f.cov = cov;
+  f.frac_lt32 = frac_lt32;
+  f.M = int(M);
+  gespmm::SelectedConfig buf[gespmm::knn::kP + 1];
+  const int n = gespmm::select_topk(f, int(N), int(std::max<int64_t>(1, std::min<int64_t>(k, gespmm::knn::kP))), buf);
+  std::vector<std::vector<int64_t>> out;
+  for (int i = 0; i < n; ++i) out.push_back({buf[i].cf, buf[i].rpb, buf[i].vec, buf[i].sub, buf[i].items});
+  return out;
+}
+
 gespmm::Features rule_features(double mean_deg, double cov, int64_t M, int64_t K) {
   gespmm::Features f;
   f.mean_deg = mean_deg;
@@ -234,6 +252,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("select", &select_py, "learned selector: [cf, rpb, vec, sub, items] for these features and N (items > 0: merge path; row_only restricts to row split)",
         py::arg("mean_deg"), py::arg("cov"), py::arg("frac_lt32"), py::arg("M"), py::arg("N"),
         py::arg("row_only") = false);
+  m.def("select_topk", &select_topk_py, "selector's top-k distinct configs [[cf, rpb, vec, sub, items], ...], best first (entry 0 == select)",
+        py::arg("mean_deg"), py::arg("cov"), py::arg("frac_lt32"), py::arg("M"), py::arg("N"), py::arg("k"));
   m.def("valid", &valid_py, "does this (cf, rpb, vec, sub, items) kernel exist at width N (prec 0 fp32, 1 f16, 2 bf16)?");
   m.def("rule", &rule_py, "rulebook selector: [decomp, items, row cf, rpb, vec, sub, merge cf, rpb, vec, sub]");
   m.def("explain_rule", &explain_rule_py, "rulebook selector: the rules that fired, with their numbers");

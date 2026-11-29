@@ -21,6 +21,9 @@ The default config is "auto": one kNN over a portfolio of configs that may inclu
 B may be float32, float16 or bfloat16 (sum only): the output has B's dtype, A's values and every sum stay fp32.
 A lowp row split runs at SUB 32 / CF <= 4 (clamp_lowp); a lowp merge plan is built with lowp=True and cached apart;
 under fp16 / bf16 "auto" doubles the chosen VEC (capped at 4) when that kernel exists (D-197).
+config="hybrid" (or ("hybrid", k)) runs the selector's top-k configs (HYBRID_K = 4) on the first HYBRID_ROUNDS * k calls
+at each (matrix, N, dtype), times them with CUDA events and keeps the fastest; reduce="max" uses "auto"'s row split. Run
+the trial eagerly before capturing a CUDA graph (during capture an undecided hybrid runs its rank-1 config untimed).
 The extension is built just-in-time on first use (cached under ~/.cache/torch_extensions).
 """
 from __future__ import annotations
@@ -35,6 +38,8 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _REPO = os.path.dirname(_HERE)
 _ext = None
 PAPER = (2, 8, 1)
+HYBRID_K = 4       # config="hybrid": candidates timed (the selector's top-k)
+HYBRID_ROUNDS = 2  # timed calls per candidate
 
 
 def merge_config(n: int) -> tuple[int, int, int, int, int]:
@@ -64,7 +69,7 @@ def ext():
             rul = os.path.join(_REPO, "include/rulebook_generated.hpp")
         for path in (sel, rul, *(os.path.join(_REPO, r) for r in ("include/features.hpp",
                                                                    "include/csr.hpp", "gpu/gespmm.cuh", "gpu/merge_spmm.cuh",
-                                                                   "include/merge_path.hpp"))):
+                                                                   "include/merge_path.hpp", "include/selector_topk.hpp"))):
             with open(path, "rb") as f:
                 h.update(f.read())
         stamp = f"-DGESPMM_HEADERS_SHA1={h.hexdigest()[:16]}"
@@ -97,6 +102,14 @@ def clamp_lowp(cf: int, rpb: int, vec: int, sub: int, n: int) -> tuple[int, int,
     return clamp(min(cf, 4), rpb, vec, 32, n)
 
 
+def _is_hybrid(config) -> bool:
+    return config == "hybrid" or (isinstance(config, tuple) and len(config) == 2 and config[0] == "hybrid")
+
+
+def _hybrid_k(config) -> int:
+    return HYBRID_K if config == "hybrid" else max(1, int(config[1]))
+
+
 @dataclass
 class _Csr:
     rowptr: torch.Tensor
@@ -106,6 +119,7 @@ class _Csr:
     K: int
     feats: tuple  # (mean_deg, cov, frac_lt32, M, K) for the selector and the rulebook
     _plans: dict = field(default_factory=dict, repr=False)  # (requested items, lowp) -> MergePlan
+    _hyb: dict = field(default_factory=dict, repr=False)  # (n, dtype) -> hybrid trial state
 
     @staticmethod
     def build(rowptr: np.ndarray, colind: np.ndarray, val: np.ndarray, K: int, device) -> "_Csr":
@@ -121,14 +135,88 @@ class _Csr:
         """(cf, rpb, vec, sub, items) for width n; items 0 = row split, >= 1 = merge path. lowp (fp16 / bf16 B):
         a row split is clamped to SUB 32 / CF <= 4; merge parameters are unchanged; "auto" doubles VEC (capped at 4)
         when that kernel exists (D-197), so a lane moves as many bytes as in fp32."""
-        cfg = self._config(n, config)
+        if _is_hybrid(config):
+            st = self._hybrid(n, _hybrid_k(config), lowp, bf16)
+            return st["pick"] if st["pick"] is not None else st["cands"][0]
+        return self._lowp_cfg(self._config(n, config), n, lowp, bf16, config == "auto")
+
+    @staticmethod
+    def _lowp_cfg(cfg, n: int, lowp: bool, bf16: bool, double_vec: bool):
         if lowp and cfg[4] == 0:
             cfg = (*clamp_lowp(*cfg[:4], n), 0)
-        if lowp and config == "auto":
+        if lowp and double_vec:
             w = (cfg[0], cfg[1], min(2 * cfg[2], 4), cfg[3], cfg[4])
             if ext().valid(*w, n, 2 if bf16 else 1):
                 cfg = w
         return cfg
+
+    def _hybrid(self, n: int, k: int, lowp: bool, bf16: bool) -> dict:
+        """Trial state for (n, dtype): candidates = the selector's top-k, valid at n, with auto's lowp transforms."""
+        key = (n, 2 if bf16 else 1 if lowp else 0, k)
+        st = self._hyb.get(key)
+        if st is None:
+            cands = []
+            for c in ext().select_topk(*self.feats[:3], self.feats[3], n, k):
+                c = tuple(c)
+                if not ext().valid(*c, n, 0):
+                    continue
+                c = self._lowp_cfg(c, n, lowp, bf16, True)
+                if c not in cands:
+                    cands.append(c)
+            if not cands:
+                cands = [self.config(n, "auto", lowp, bf16)]  # auto = the row-split pick when rank 1 is invalid
+            st = self._hyb[key] = {"cands": cands, "t": [[] for _ in cands], "events": [], "calls": 0, "pick": None,
+                                   "rounds": HYBRID_ROUNDS, "plans": set()}
+        return st
+
+    def hybrid_state(self, n: int, dtype=torch.float32, k: int = HYBRID_K) -> dict | None:
+        """A copy of the trial state for (n, dtype, k): {cands, pick, calls, times_ms (min per candidate, or None)}."""
+        lowp = dtype in (torch.float16, torch.bfloat16)
+        st = self._hyb.get((n, 2 if dtype == torch.bfloat16 else 1 if lowp else 0, k))
+        if st is None:
+            return None
+        return {"cands": list(st["cands"]), "pick": st["pick"], "calls": st["calls"],
+                "times_ms": [min(t) if t else None for t in st["t"]] if st["pick"] is not None else None}
+
+    def _hybrid_finish(self, st: dict, lowp: bool) -> None:
+        """After the last trial call: read the events, keep the fastest candidate, free the plans only trials built."""
+        st["events"][-1][2].synchronize()
+        for i, a, b in st["events"]:
+            st["t"][i].append(a.elapsed_time(b))
+        st["events"] = []
+        best = [min(t) for t in st["t"]]
+        st["pick"] = st["cands"][best.index(min(best))]  # ties: lower rank
+        keep = (st["pick"][4], lowp)
+        for key in st["plans"]:
+            if key != keep:
+                self._plans.pop(key, None)
+        st["plans"] = set()
+
+    def _mm_hybrid(self, B: torch.Tensor, k: int) -> torch.Tensor:
+        n = B.shape[1]
+        lowp = B.dtype in (torch.float16, torch.bfloat16)
+        st = self._hybrid(n, k, lowp, B.dtype == torch.bfloat16)
+        if st["pick"] is not None:
+            return self._run(B, st["pick"], lowp)
+        if torch.cuda.is_current_stream_capturing():  # no events or state changes inside a capture
+            return self._run(B, st["cands"][0], lowp)
+        total = st["rounds"] * len(st["cands"])
+        i = st["calls"] % len(st["cands"])
+        cfg = st["cands"][i]
+        st["calls"] += 1
+        if cfg[4] > 0:
+            key = (cfg[4], lowp)
+            if key not in self._plans:
+                st["plans"].add(key)
+            self._plan(cfg[4], n, lowp)  # build before the start event: plan time is not kernel time
+        a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        a.record()
+        out = self._run(B, cfg, lowp)
+        b.record()
+        st["events"].append((i, a, b))
+        if st["calls"] >= total:
+            self._hybrid_finish(st, lowp)
+        return out
 
     def _config(self, n: int, config) -> tuple[int, int, int, int, int]:
         if config == "selector":
@@ -169,6 +257,13 @@ class _Csr:
             plan = self._plans[key] = ext().merge_plan(self.rowptr, int(self.colind.numel()), items, max_n, lowp)
         return plan
 
+    def _run(self, B: torch.Tensor, cfg, lowp: bool) -> torch.Tensor:
+        cf, rpb, vec, sub, items = cfg
+        if items > 0:
+            return ext().spmm_merge(self.rowptr, self.colind, self.val, B.contiguous(), self._plan(items, B.shape[1], lowp),
+                                    cf, rpb, vec, sub)
+        return ext().spmm(self.rowptr, self.colind, self.val, B.contiguous(), cf, rpb, vec, sub, False)
+
     def mm(self, B: torch.Tensor, config, reduce: str = "sum") -> torch.Tensor:
         lowp = B.dtype in (torch.float16, torch.bfloat16)
         if lowp and reduce == "max":
@@ -176,8 +271,10 @@ class _Csr:
         if reduce == "max" and config == "rulebook":  # merge path has no max kernel: use the rulebook's row split
             r = self.rule(B.shape[1])
             cf, rpb, vec, sub, items = *r[2:6], 0
-        elif reduce == "max" and config == "auto":  # merge path has no max kernel: use the selector's row split
+        elif reduce == "max" and (config == "auto" or _is_hybrid(config)):  # merge path has no max kernel: use the selector's row split
             cf, rpb, vec, sub, items = self.config(B.shape[1], "selector")
+        elif _is_hybrid(config):
+            return self._mm_hybrid(B, _hybrid_k(config))
         else:
             cf, rpb, vec, sub, items = self.config(B.shape[1], config, lowp, B.dtype == torch.bfloat16)
         if items > 0:

@@ -23,4 +23,5 @@ merge_config = _op.merge_config
 clamp = _op.clamp
 clamp_lowp = _op.clamp_lowp
 ext = _op.ext
-__all__ = ["Graph", "spmm", "merge_config", "clamp", "clamp_lowp", "ext"]
+HYBRID_K = _op.HYBRID_K
+__all__ = ["Graph", "spmm", "merge_config", "clamp", "clamp_lowp", "ext", "HYBRID_K"]

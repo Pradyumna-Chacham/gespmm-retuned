@@ -54,6 +54,10 @@ With FS times only 0.918, with Z2 times only 0.918. (FS lacks about a third of t
 Versus the oracle: `auto` 1.183x, online autotune 1.088x. Online autotune is the better method over 800 calls on this data; the selector is ahead only up to T = 25 calls (online is ahead from T = 50, of the tested T).
 (Online is credited with noise-free per-call times and no extra merge-plan cost; the selector is charged its measured cost.)
 
+**Hybrid(k): time the selector's top k on the first k calls, keep the fastest** [s3b_hybrid_*.csv; D-213]:
+hybrid(4) / `auto` total time at T = 800 = 0.893 (A), 0.946 (B), 0.970 (official); hybrid(4) / online-6 = 0.971, 0.981, 0.992. It passes `auto` after 9-23 calls and reaches 0.949 (A) / 0.968 (B) of the oracle after its trial. Hybrid(3) ties online-6; hybrid(2) loses to it under A.
+In the PyTorch operator (`config="hybrid"`, opt-in; 2 timed rounds per candidate, CUDA events, forward and backward matrices separately), GCN on the 5060 Ti (X12H, 7 graphs x 3 widths, one run): aggregation 1.08x faster than `auto` in fp32 (0.999-1.25x), 1.18x in fp16 (0.99-2.14x); epoch 1.02x / 1.06x. Use it when a matrix sees more than about 25 calls at one width; `auto` stays the default.
+
 ## Cross-GPU behaviour [s2_transfer_summary.csv, s2_final_runs_summary.csv]
 
 Trained on the 5060 Ti only. Row-split `selector` scored on each GPU's own X13a search (20 matrices, 90 row-split candidates, older commit; no merge members, so `auto` cannot be scored there):

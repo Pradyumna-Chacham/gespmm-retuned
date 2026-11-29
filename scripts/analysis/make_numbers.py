@@ -496,6 +496,20 @@ def selector_eval():
     out["OnlineCrossT"] = str(int(a[a.online_over_auto > 1.0]["T"].max()))
     out["OnlineT6A"] = f2(a[a["T"] == 6].online_over_auto.iloc[0], 2)
     out["OnlineBeatsPct"] = f"{100 * a[a['T'] == 800].share_online_beats_auto.iloc[0]:.0f}"
+    # S3b: hybrid(k) = time the selector's top k on the first k calls, keep the fastest (source X)
+    h = rd("s3b_hybrid_totals_at_T.csv")
+    h = h[h.times == "X"]
+    for prot, k in (("A", "A"), ("B", "B"), ("official", "Off")):
+        for pol, pk in (("hybrid4", "Hybrid"), ("hybrid3", "HybridThree")):
+            q = h[(h.protocol == prot) & (h.policy == pol) & (h["T"] == 800)].iloc[0]
+            out[f"{pk}T800{k}"], out[f"{pk}VsOnlineT800{k}"] = f2(q.ratio_vs_selector, 3), f2(q.ratio_vs_online6, 3)
+    x = rd("s3b_hybrid_crossover.csv")
+    x = x[(x.times == "X") & (x.policy == "hybrid4")].set_index("protocol")
+    out["HybridCrossLo"] = str(int(x.first_T_below_selector.min()))
+    out["HybridCrossHi"] = str(int(x.first_T_below_selector.max()))
+    t = rd("s3b_hybrid_after_trial.csv")
+    t = t[t.times == "X"].set_index(["protocol", "policy"]).oracle_fraction_after_trial
+    out["HybridOracleA"], out["HybridOracleB"] = f2(t["A", "hybrid4"], 3), f2(t["B", "hybrid4"], 3)
     pm = []
     for f in glob.glob(raw("H1", "gpu_*.csv")):
         d = pd.read_csv(f, usecols=["variant", "preprocess_ms", "status", "timing_mode"], low_memory=False)
@@ -745,9 +759,29 @@ def cpu_final_campaign():
     return out
 
 
+def hybrid_op():
+    """D-213: config="hybrid" in the PyTorch op against "auto", 2-layer GCN on the 5060 Ti (X12H, bench_gcn.py,
+    7 graphs x 3 hidden widths, fp32 and fp16). Ratios auto / hybrid of the median per-epoch aggregation and epoch time."""
+    out = {}
+    gm = lambda s: float(np.exp(np.log(s).mean()))  # noqa: E731
+    for f, k in (("torch_gcn.csv", "F32"), ("torch_gcn_f16.csv", "F16")):
+        path = raw("X12H", f)
+        if not os.path.exists(path):
+            continue
+        d = pd.read_csv(path)
+        e = d.pivot_table(index=["graph", "hidden"], columns="backend", values="epoch_ms_med")
+        a = d.pivot_table(index=["graph", "hidden"], columns="backend", values="agg_ms_med")
+        r = a.ours_auto / a.ours_hybrid
+        out[f"HybOpAgg{k}"], out[f"HybOpAggMin{k}"], out[f"HybOpAggMax{k}"] = f2(gm(r), 2), f2(r.min(), 2), f2(r.max(), 2)
+        out[f"HybOpEpoch{k}"] = f2(gm(e.ours_auto / e.ours_hybrid), 2)
+        out[f"HybOpVsTs{k}"], out[f"AutoOpVsTs{k}"] = f2(gm(a.torch_sparse / a.ours_hybrid), 2), f2(gm(a.torch_sparse / a.ours_auto), 2)
+        out["HybOpCells"] = str(len(r))
+    return out
+
+
 SOURCES = [stream, replicas_x12, campaign_nov2026, gpu_bandwidth, z1, gpu_headline, gpu_cross_generation,
            gpu_authors_codegen, gpu_repro_first_campaign, gpu_t1, gpu_balance, gpu_negative_and_micro, gpu_bf16_headline, gpu_external,
-           gpu_end_to_end, selector_eval, cpu_stream_nodes, cpu_mkl_path, cpu_aocl, cpu_scaling, cpu_profile, cpu_o_sweeps, cpu_final_campaign]
+           gpu_end_to_end, selector_eval, hybrid_op, cpu_stream_nodes, cpu_mkl_path, cpu_aocl, cpu_scaling, cpu_profile, cpu_o_sweeps, cpu_final_campaign]
 
 
 def esc(v: str) -> str:
