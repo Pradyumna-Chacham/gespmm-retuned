@@ -779,9 +779,48 @@ def hybrid_op():
     return out
 
 
+def sass_audit():
+    """D-214: SASS unroll audit of every kernel in bench_gpu (scripts/profile/sass_audit.sh, job 352429): static LDG
+    count on sm_120 over sm_89 per kernel family, and the measured fp16 vs bf16 row-split time (fin_F27 / fin_F27b)."""
+    out = {}
+    f = raw("SASS_AUDIT", "sass_counts.csv")
+    if not os.path.exists(f):
+        return out
+    d = pd.read_csv(f)
+    p = d.pivot_table(index="function", columns="arch", values="ldg")
+    p = p[p.sm_89 > 0]
+    r = p.sm_120 / p.sm_89
+    fn = r.index.to_series()
+    crc = fn.str.contains("kernels3crc")
+    half, bf = fn.str.contains("6__half"), fn.str.contains("13__nv_bfloat16")
+    merge = fn.str.contains("merge_spmm")
+    out["SassKernels"], out["SassArchs"] = str(len(d.function.unique())), str(d.arch.nunique())
+    out["SassCrcF32Med"] = f2(r[crc & ~half & ~bf].median(), 2)
+    out["SassCrcBfMed"] = f2(r[crc & bf].median(), 2)
+    out["SassCrcF16Min"], out["SassCrcF16Max"] = f2(r[crc & half].min(), 2), f2(r[crc & half].max(), 2)
+    out["SassMergeMin"], out["SassMergeMed"] = f2(r[merge].min(), 2), f2(r[merge].median(), 2)
+    leg = fn.str.contains("legacy")
+    out["SassLegacyMin"], out["SassLegacyMax"] = f2(r[leg].min(), 2), f2(r[leg].max(), 2)
+    # measured: fp16 and bf16 row split, same configs, matrices and N on the 5060 Ti
+    fs = glob.glob(raw("fin_F27", "gpu_*.csv")) + glob.glob(raw("fin_F27b", "gpu_*.csv"))
+    t = pd.concat([pd.read_csv(x, low_memory=False, usecols=["variant", "matrix", "N", "time_ms_med", "status"]) for x in fs])
+    t = t[(t.status == "ok") & t.variant.str.startswith("crc_")]
+    t["prec"] = np.where(t.variant.str.endswith("_bf16"), "bf16", np.where(t.variant.str.endswith("_f16"), "f16", ""))
+    t["base"] = t.variant.str.replace(r"_(bf16|f16)$", "", regex=True)
+    q = t[t.prec != ""].pivot_table(index=["matrix", "N", "base"], columns="prec", values="time_ms_med", aggfunc="median").dropna()
+    gm = lambda s: float(np.exp(np.log(s).mean()))  # noqa: E731
+    b = q.groupby(level=["matrix", "N"]).min()
+    out["SassF16Cells"] = f"{len(q):,}"
+    out["SassBfOverF16Best"] = f2(gm(b.bf16 / b.f16), 2)
+    per = q.assign(cfg=q.index.get_level_values("base").str.extract(r"(cf\d+)_rpb\d+_(v\d)").agg("_".join, axis=1).values)
+    g = per.groupby("cfg").apply(lambda x: gm(x.bf16 / x.f16))
+    out["SassBfOverF16Min"], out["SassBfOverF16Max"] = f2(g.min(), 2), f2(g.max(), 2)
+    return out
+
+
 SOURCES = [stream, replicas_x12, campaign_nov2026, gpu_bandwidth, z1, gpu_headline, gpu_cross_generation,
            gpu_authors_codegen, gpu_repro_first_campaign, gpu_t1, gpu_balance, gpu_negative_and_micro, gpu_bf16_headline, gpu_external,
-           gpu_end_to_end, selector_eval, hybrid_op, cpu_stream_nodes, cpu_mkl_path, cpu_aocl, cpu_scaling, cpu_profile, cpu_o_sweeps, cpu_final_campaign]
+           gpu_end_to_end, selector_eval, hybrid_op, sass_audit, cpu_stream_nodes, cpu_mkl_path, cpu_aocl, cpu_scaling, cpu_profile, cpu_o_sweeps, cpu_final_campaign]
 
 
 def esc(v: str) -> str:
