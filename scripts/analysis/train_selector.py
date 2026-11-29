@@ -32,6 +32,7 @@ def main() -> int:
     ap.add_argument("--raw", default=os.path.join(repo, "results", "raw"))
     ap.add_argument("--datasets", default=os.path.join(repo, "results", "datasets.csv"))
     ap.add_argument("--exp-prefix", default="")
+    ap.add_argument("--device", default=None, help="train on rows from the GPU whose name contains this (default: the main GPU, 5060 Ti)")
     ap.add_argument("--out", default=os.path.join(repo, "results", "analysis", "selector"))
     ap.add_argument("--model", choices=["all", "train"], default="all",
                     help="deploy the tree trained on all matrices (final) or on the training split only "
@@ -50,7 +51,7 @@ def main() -> int:
     df = load.load_bench(a.raw)
     if a.exp_prefix:
         df = df[df["exp"].str.startswith(a.exp_prefix)]
-    df = load.main_rows(df)  # the 5060 Ti, original numbering: X13 autotunes other GPUs, X14 relabeled copies
+    df = load.main_rows(df, a.device)  # the 5060 Ti unless --device, original numbering: X13 autotunes other GPUs, X14 relabeled copies
     feats = load.load_features(a.datasets)
     ds = selector.build(df, feats)
     if ds.samples.empty:
