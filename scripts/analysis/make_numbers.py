@@ -832,6 +832,66 @@ def sass_audit():
     return out
 
 
+def compiler_stage():
+    """D-217: G8b (job 355240, scripts/slurm/g8b.sbatch): the authors' CF 1 / CF 2 kernels under every sm_120 toolkit
+    (CUDA 12.8 .. 13.3), PTX ld.global for compute_89 vs compute_120, and compute_89 PTX assembled for sm_120."""
+    out = {}
+    base = raw("G8b")
+    if not os.path.exists(os.path.join(base, "DONE")):
+        return out
+    gm = lambda s: float(np.exp(np.log(np.asarray(s, float)).mean()))  # noqa: E731
+
+    def abl(tag):
+        d = pd.read_csv(os.path.join(base, tag, "ablation.csv"))
+        return d.set_index(["matrix", "N", "variant"]).ms_median
+
+    def ldg(tag, kern):  # SASS LDG count of one kernel, e.g. "legacy::spmm_test1<float>"
+        for line in open(os.path.join(base, tag, "sass_counts.txt")):
+            if kern in line:
+                return int(re.search(r"LDG=(\d+)", line).group(1))
+
+    def ratio(a, va, b, vb):  # geomean over cells of a[va] / b[vb]
+        x, y = a.xs(va, level="variant"), b.xs(vb, level="variant")
+        return gm((x / y.reindex(x.index)).dropna())
+
+    tags = ["cu128", "cu129", "cu130", "cu131", "cu132", "cu133"]
+    t = {k: abl(k) for k in tags + ["ptx89_sm120"]}
+    l1 = [ratio(t[k], "L1", t[k], "O1") for k in tags]
+    l2 = [ratio(t[k], "L2", t[k], "O2") for k in tags]
+    out["GEightbToolkits"] = "12.8--13.3"
+    out["GEightbLdgCFOne"] = str(ldg("cu129", "legacy::spmm_test1<float>"))
+    out["GEightbLdgCFTwo"] = str(ldg("cu129", "legacy::spmm_test2<float>"))
+    same = all(ldg(k, "legacy::spmm_test1<float>") == ldg("cu129", "legacy::spmm_test1<float>") and
+               ldg(k, "legacy::spmm_test2<float>") == ldg("cu129", "legacy::spmm_test2<float>") for k in tags)
+    if not same:
+        raise ValueError("authors' LDG counts differ across toolkits: update the text")
+    out["GEightbLOneMin"], out["GEightbLOneMax"] = f2(min(l1), 2), f2(max(l1), 2)
+    out["GEightbLTwoMin"], out["GEightbLTwoMax"] = f2(min(l2), 2), f2(max(l2), 2)
+    ptx = {}
+    for line in open(os.path.join(base, "ptx_counts.txt")):
+        m = re.match(r"(\d+) void legacy::spmm_test(\d)<float>.*ld\.global=(\d+)", line)
+        if m:
+            ptx[(m.group(1), m.group(2))] = m.group(3)
+    out["GEightbPtxEightyNineCFOne"], out["GEightbPtxOneTwentyCFOne"] = ptx[("89", "1")], ptx[("120", "1")]
+    out["GEightbPtxEightyNineCFTwo"], out["GEightbPtxOneTwentyCFTwo"] = ptx[("89", "2")], ptx[("120", "2")]
+    out["GEightbViaPtxLdgCFOne"] = str(ldg("ptx89_sm120", "legacy::spmm_test1<float>"))
+    out["GEightbViaPtxLdgCFTwo"] = str(ldg("ptx89_sm120", "legacy::spmm_test2<float>"))
+    p, n = t["ptx89_sm120"], t["cu129"]
+    out["GEightbViaPtxSelfCFOne"] = f2(ratio(p, "L1", n, "L1"), 2)  # time over the native sm_120 build
+    out["GEightbViaPtxSelfCFTwo"] = f2(ratio(p, "L2", n, "L2"), 2)
+    out["GEightbViaPtxOursCFOne"] = f2(ratio(p, "L1", n, "O1"), 2)  # time over our native paper config
+    out["GEightbViaPtxOursCFTwo"] = f2(ratio(p, "L2", n, "O2"), 2)
+    oo = [ratio(p, v, n, v) for v in ("O1", "O2")]
+    out["GEightbViaPtxOwn"] = f2(gm(oo), 2)
+    d = pd.read_csv(os.path.join(base, "ptx89_sm120", "ablation.csv"))
+    out["GEightbViaPtxMaxDiff"] = f2(d.max_abs_diff_vs_O.max(), 0)
+    old = [open(os.path.join(base, "cu122_old", f)).read().replace("\r", "")
+           for f in ("sass_counts.txt", "sass_counts_cu129.txt")]
+    keep = lambda s: [x for x in s.splitlines() if "legacy::" in x]  # noqa: E731
+    out["GEightbOldSame"] = "identical" if keep(old[0]) == keep(old[1]) else "different"
+    return out
+
+
 def cpu_merge_vs_labels():
     """D-212 addendum: merge against our other single fp32 CPU labels, per N, on the full CPU final campaign (CF1..CF3,
     16 threads): the largest shortfall of merge behind the best other label at any N (replica median, percent)."""
@@ -872,7 +932,7 @@ def cpu_ablation_final():
 
 SOURCES = [stream, replicas_x12, campaign_nov2026, gpu_bandwidth, z1, gpu_headline, gpu_cross_generation,
            gpu_authors_codegen, gpu_repro_first_campaign, gpu_t1, gpu_balance, gpu_negative_and_micro, gpu_bf16_headline, gpu_external,
-           gpu_end_to_end, selector_eval, hybrid_op, sass_audit, cpu_stream_nodes, cpu_mkl_path, cpu_aocl, cpu_scaling, cpu_profile, cpu_o_sweeps, cpu_final_campaign, cpu_merge_vs_labels, cpu_ablation_final]
+           gpu_end_to_end, selector_eval, hybrid_op, sass_audit, compiler_stage, cpu_stream_nodes, cpu_mkl_path, cpu_aocl, cpu_scaling, cpu_profile, cpu_o_sweeps, cpu_final_campaign, cpu_merge_vs_labels, cpu_ablation_final]
 
 
 def esc(v: str) -> str:
