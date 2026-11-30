@@ -253,20 +253,24 @@ def gpu_authors_codegen():
         return d.pivot_table(index=["matrix", "N"], columns="variant", values="time_ms_med", aggfunc="min")
     mats = set(pivot("X13_rtx4060ti16g").index.get_level_values("matrix"))
     out["CgMatrices"] = str(len(mats))
-    ours = {1: "crc_cf1_rpb8_v1_ldg0_sw0", 2: "crc_cf2_rpb8_v1_ldg0_sw0"}
-    older = []
+    ours = {cf: f"crc_cf{cf}_rpb8_v1_ldg0_sw0" for cf in (1, 2, 4, 8)}
+    leg = {1: "legacy1", 2: "legacy2", 4: "legacy3", 8: "legacy4"}  # legacy<m> = the authors' spmm_test<m> (D-185)
+    older, older48 = [], []
     for e, k in exps:
         t = pivot(e, mats)
-        for cf in (1, 2):
+        for cf in (1, 2, 4, 8):
             for n in (16, 512):
-                r = gm(t.xs(n, level="N")[f"legacy{cf}"] / t.xs(n, level="N")[ours[cf]])
+                r = gm(t.xs(n, level="N")[leg[cf]] / t.xs(n, level="N")[ours[cf]])
                 out[f"Cg{k}CF{cf}N{n}"] = f2(r)
                 if k != "5060" and cf == 2:
                     older.append(r)
+                if k != "5060" and cf in (4, 8):
+                    older48.append(r)
         n = 512
         out[f"CrcAuth{k}"] = f2(gm(t.xs(n, level="N")["legacy1"] / t.xs(n, level="N")["legacy0"]))
         out[f"CrcOurs{k}"] = f2(gm(t.xs(n, level="N")[ours[1]] / t.xs(n, level="N")["naive_cf1_rpb8"]))
     out["CgOlderMin"], out["CgOlderMax"] = f2(min(older)), f2(max(older))
+    out["CgOlderCF48Min"], out["CgOlderCF48Max"] = f2(min(older48)), f2(max(older48))  # D-216
     co = [float(out[f"CrcOurs{k}"]) for k in ("P4000", "2080S", "A4000", "4060")]
     out["CrcOursOldMin"], out["CrcOursOldMax"] = f2(min(co)), f2(max(co))
     # load instructions in SASS (cuobjdump) for the authors' kernels, sm_120 vs sm_89 (same source)
