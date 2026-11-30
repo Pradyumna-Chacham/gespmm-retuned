@@ -4,6 +4,7 @@
 #                                           (matrix, N) with cusparse / auto / selector / rulebook in the same process,
 #                                           so the new portfolio selector trains on complete measurements
 #   bash scripts/sprint/gpu_z2.sh sweep6000 Z2P: the same sweep on the RTX PRO 6000 (c27, c59)
+#   bash scripts/sprint/gpu_z2.sh sweep2080 Z2S: the same sweep on the RTX 2080 Super (c22)
 #   bash scripts/sprint/gpu_z2.sh build     rebuild build-arc in a Slurm job (+ ctest kernels / smoke / selector)
 #   bash scripts/sprint/gpu_z2.sh lpbuild   rebuild + bf16 smoke (auto vs auto_vx2 / auto_v1) + PyTorch op test (D-197)
 #   [DEP=<jobid>] bash scripts/sprint/gpu_z2.sh confirm
@@ -51,6 +52,13 @@ case "${1:-}" in
     a=$(EXP=Z2P MANIFEST="$MAN" BUILD=build-arc VARIANTS="cusparse,auto,selector,rulebook$C" NS="$NS" DEVICE_NAME="PRO 6000" \
         sbatch --parsable --export=ALL -p rtx6000 --array="0-$((n - 1))%2" -J gespmm-Z2P scripts/slurm/gpu_array.sbatch)
     echo "Z2P ${a%%;*}" ;;
+  sweep2080)
+    # Z2S: the same candidate sweep on the RTX 2080 Super (c22, the only node), training data for a selector on that GPU
+    # (T4: auto loses there, 0.89x, while the 2080 Super's own X13a search beats cuSPARSE at every N)
+    n=$(wc -l < "$MAN")
+    a=$(EXP=Z2S MANIFEST="$MAN" BUILD=build-arc VARIANTS="cusparse,auto,selector,rulebook$C" NS="$NS" DEVICE_NAME="2080" \
+        sbatch --parsable --export=ALL -p rtx2080super --array="0-$((n - 1))%1" -J gespmm-Z2S scripts/slurm/gpu_array.sbatch)
+    echo "Z2S ${a%%;*}" ;;
   build)
     j=$(sbatch --parsable -J gespmm-Z2build -p rtx5060ti16g -N 1 --exclusive -t 01:00:00 -o logs/z2build_%j.out --wrap "
 set -euo pipefail
