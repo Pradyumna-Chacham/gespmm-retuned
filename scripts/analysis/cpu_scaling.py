@@ -51,7 +51,7 @@ def amdahl(p, s):
 
 def main() -> None:
     rows = []
-    for exp, bind in (("C4c", "close"), ("C4s", "spread")):
+    for exp, bind in (("CFSc", "close"), ("CFSs", "spread")):  # final code (CPU final campaign); C4c / C4s were pre-final
         d = read(exp)
         for var in (VARIANT, "merge", "mkl"):
             s = speedups(d, var)
@@ -96,7 +96,7 @@ def main() -> None:
     ax.set_ylabel("× over one thread (geomean)")
     ax.legend(fontsize=5.8, loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=2, columnspacing=0.8)
     fw.save(fig, "F9_final", d)
-    md = [f"# F9 (C4c / C4s, D-201)", "",
+    md = [f"# F9 (CFSc / CFSs, final code; D-201)", "",
           f"- Amdahl fit, `{VARIANT}` normalised to its 1-thread run: spread serial fraction {100 * f_sp:.2f} %, "
           f"close {100 * f_cl:.2f} %",
           "", d.pivot_table(index="threads", columns="series", values="speedup").round(3).to_markdown(), ""]

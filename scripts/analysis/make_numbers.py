@@ -136,7 +136,7 @@ def rep_names(prefix, fn, p=2):
     """Replica median and range of fn(cells_df) over the existing H1/H2/H3 (R1 rule): {prefix-median, prefix-range}."""
     vals = [fn(cells(h)) for h in REPS if os.path.exists(os.path.join(AF, h, "cells.csv"))]
     med, lo, hi = float(np.median(vals)), min(vals), max(vals)
-    rng = f"{lo:.{p}f}--{hi:.{p}f}" if len(vals) > 1 else "one replica so far"
+    rng = f"{lo:.{p + 1}f}--{hi:.{p + 1}f}" if len(vals) > 1 else "one replica so far"  # one more digit: replicas agree closely
     return {f"{prefix}-median": f"{med:.{p}f}", f"{prefix}-range": rng}
 
 
@@ -380,27 +380,37 @@ def gpu_negative_and_micro():
 
 
 def gpu_bf16_headline():
-    """D-204: same-run bf16 headline (H1b): auto_bf16 and auto_v1_bf16 vs best cuSPARSE bf16; vs fp32 auto in H1 (cross-run)."""
-    fs = glob.glob(raw("H1b", "gpu_*.csv"))
-    d = pd.concat(pd.read_csv(f, low_memory=False) for f in fs)
-    d = d[(d.status == "ok") & (d.timing_mode == "warm")]
-    p = d.pivot_table(index=["matrix", "N"], columns="variant", values="time_ms_med", aggfunc="min")
-    cus = p[[c for c in p.columns if c.startswith("cusparse_bf16")]].min(axis=1)
-    held = set(open(HELD_TXT).read().split())
-    idx = p.index.get_level_values("matrix")
-    hi = p.index.get_level_values("N") >= 128
-    out = {"Bf16Cells": str(int(p.auto_bf16.notna().sum()))}
-    for v, k in (("auto_bf16", "Auto"), ("auto_v1_bf16", "AutoV1")):
-        r = cus / p[v]
-        out[f"Bf16{k}"], out[f"Bf16{k}Hi"] = f2(gm(r)), f2(gm(r[hi]))
-        if k == "Auto":
-            out["Bf16AutoHeld"] = f2(gm(r[idx.isin(held)]))
-    out["Bf16Vec"], out["Bf16VecHi"] = (f2(gm((p.auto_v1_bf16 / p.auto_bf16)[m])) for m in (slice(None), hi))
-    h = cells("H1").set_index(["matrix", "N"]).auto
-    j = (h / p.auto_bf16).dropna()
-    out["Bf16VsFp32"], out["Bf16VsFp32Hi"] = f2(gm(j)), f2(gm(j[j.index.get_level_values("N") >= 128]))
+    """D-204: same-run bf16 headline (H<r>b): auto_bf16 and auto_v1_bf16 vs best cuSPARSE bf16; vs fp32 auto in H<r>
+    (cross-run). Median over the replicas present (H1b..H3b), and the range of Bf16Auto."""
+    def one(r):
+        fs = glob.glob(raw(f"{r}b", "gpu_*.csv"))
+        if not fs or not os.path.exists(os.path.join(AF, r, "cells.csv")):
+            return None
+        d = pd.concat(pd.read_csv(f, low_memory=False) for f in fs)
+        d = d[(d.status == "ok") & (d.timing_mode == "warm")]
+        p = d.pivot_table(index=["matrix", "N"], columns="variant", values="time_ms_med", aggfunc="min")
+        cus = p[[c for c in p.columns if c.startswith("cusparse_bf16")]].min(axis=1)
+        held = set(open(HELD_TXT).read().split())
+        idx = p.index.get_level_values("matrix")
+        hi = p.index.get_level_values("N") >= 128
+        o = {"Bf16Cells": int(p.auto_bf16.notna().sum())}
+        for v, k in (("auto_bf16", "Auto"), ("auto_v1_bf16", "AutoV1")):
+            q = cus / p[v]
+            o[f"Bf16{k}"], o[f"Bf16{k}Hi"] = gm(q), gm(q[hi])
+            if k == "Auto":
+                o["Bf16AutoHeld"] = gm(q[idx.isin(held)])
+        o["Bf16Vec"], o["Bf16VecHi"] = (gm((p.auto_v1_bf16 / p.auto_bf16)[m]) for m in (slice(None), hi))
+        h = cells(r).set_index(["matrix", "N"]).auto
+        jj = (h / p.auto_bf16).dropna()
+        o["Bf16VsFp32"], o["Bf16VsFp32Hi"] = gm(jj), gm(jj[jj.index.get_level_values("N") >= 128])
+        return o
+    reps = [o for o in (one(r) for r in REPS) if o]
+    out = {k: (str(int(np.median([o[k] for o in reps]))) if k == "Bf16Cells" else f2(float(np.median([o[k] for o in reps]))))
+           for k in reps[0]}
+    v = [o["Bf16Auto"] for o in reps]
+    out["Bf16AutoRange"] = f"{min(v):.2f}--{max(v):.2f}" if len(v) > 1 else "one replica so far"
+    out["Bf16Replicas"] = str(len(reps))
     return out
-
 
 def gpu_external():
     """D-192 (G11) and D-190 (G10): dgSPARSE / Sputnik and column-major cuSPARSE, 5060 Ti, pre-freeze kernels (v1.9)."""
@@ -630,7 +640,7 @@ def cpu_scaling():
     md = open(os.path.join(ROOT, "results", "analysis_cpu", "F9_final.md")).read()
     m = re.search(r"spread serial fraction ([\d.]+) %", md)
     out["AmdahlSerialPct"] = f2(float(m.group(1)), 1)
-    for exp, k in (("C4c", "Close"), ("C4s", "Spread")):
+    for exp, k in (("CFSc", "Close"), ("CFSs", "Spread")):
         cyc = tc = 0.0
         for fn in glob.glob(raw(exp, "*.freq")):
             t = open(fn).read()
@@ -640,7 +650,7 @@ def cpu_scaling():
                 cyc += float(a.group(1).replace(",", ""))
                 tc += float(b.group(1).replace(",", "")) / 1000.0  # CPU-seconds
         out[f"ClockGHz{k}"] = f2(cyc / tc / 1e9, 2)
-    out["ScaleVsMkl16"] = f2(gm(pd.concat([_cpu("C4s").pipe(lambda d: d[d.threads == 16])
+    out["ScaleVsMkl16"] = f2(gm(pd.concat([_cpu("CFSs").pipe(lambda d: d[d.threads == 16])
                                            .pivot_table(index=["matrix", "N"], columns="variant", values="time_ms_med")
                                            .pipe(lambda p: p.mkl / p[["omp:dynamic:64", "merge"]].min(axis=1))])), 2)
     return out
@@ -818,9 +828,47 @@ def sass_audit():
     return out
 
 
+def cpu_merge_vs_labels():
+    """D-212 addendum: merge against our other single fp32 CPU labels, per N, on the full CPU final campaign (CF1..CF3,
+    16 threads): the largest shortfall of merge behind the best other label at any N (replica median, percent)."""
+    gaps, wins = [], []
+    for e in CF_EXPS:
+        fs = [f for f in glob.glob(raw(e, "cpu_*.csv")) if os.path.exists(f + ".done")]
+        if not fs:
+            continue
+        d = pd.concat(pd.read_csv(f, low_memory=False) for f in fs)
+        d = d[(d.status == "ok") & (d.threads == 16)]
+        t = d.pivot_table(index=["matrix", "N"], columns="variant", values="time_ms_med", aggfunc="min")
+        labs = [c for c in t.columns if c.startswith(("omp", "merge", "blk")) and not any(x in c for x in ("bf16", "@", "+pk0", "+nt0"))]
+        by = {c: (t["merge"] / t[c]).groupby(level="N").apply(gm) for c in labs if c != "merge"}  # > 1: c faster than merge
+        b = pd.DataFrame(by).max(axis=1)
+        gaps.append(b.max())
+        wins.append(int((b <= 1.01).sum()))
+    if not gaps:
+        return {}
+    return {"CpuMergeGapPct": f"{100 * (float(np.median(gaps)) - 1):.0f}", "CpuMergeBestN": str(int(np.median(wins)))}
+
+
+def cpu_ablation_final():
+    """CFA (CPU final campaign ablation, final code): leave-one-out of the two defaults on `merge`, profile set
+    (18 matrices), 16 threads, same process: short-row packing (+pk0) at N <= 32, non-temporal stores (+nt0) at N >= 128,
+    and the opt-in bf16 B (+bf16) at N >= 128. Ratios > 1: the default (or bf16) is faster."""
+    fs = glob.glob(raw("CFA", "cpu_*.csv"))
+    if not fs:
+        return {}
+    d = pd.concat(pd.read_csv(f, low_memory=False) for f in fs)
+    d = d[(d.status == "ok") & (d.threads == 16)]
+    t = d.pivot_table(index=["matrix", "N"], columns="variant", values="time_ms_med", aggfunc="min")
+    n = t.index.get_level_values("N")
+    return {"CfaMatrices": str(t.index.get_level_values("matrix").nunique()),
+            "CfaPk": f2(gm((t["merge+pk0"] / t["merge"])[n <= 32])),
+            "CfaNt": f2(gm((t["merge+nt0"] / t["merge"])[n >= 128])),
+            "CfaBf16": f2(gm((t["merge"] / t["merge+bf16"])[n >= 128]))}
+
+
 SOURCES = [stream, replicas_x12, campaign_nov2026, gpu_bandwidth, z1, gpu_headline, gpu_cross_generation,
            gpu_authors_codegen, gpu_repro_first_campaign, gpu_t1, gpu_balance, gpu_negative_and_micro, gpu_bf16_headline, gpu_external,
-           gpu_end_to_end, selector_eval, hybrid_op, sass_audit, cpu_stream_nodes, cpu_mkl_path, cpu_aocl, cpu_scaling, cpu_profile, cpu_o_sweeps, cpu_final_campaign]
+           gpu_end_to_end, selector_eval, hybrid_op, sass_audit, cpu_stream_nodes, cpu_mkl_path, cpu_aocl, cpu_scaling, cpu_profile, cpu_o_sweeps, cpu_final_campaign, cpu_merge_vs_labels, cpu_ablation_final]
 
 
 def esc(v: str) -> str:
