@@ -38,17 +38,24 @@ case "${PART:-}" in
     MET=gpu__time_duration.sum,sm__cycles_active.max,sm__cycles_active.avg,sm__cycles_active.min,sm__cycles_elapsed.avg
     MET=$MET,smsp__thread_inst_executed_per_inst_executed.ratio,sm__warps_active.avg.pct_of_peak_sustained_active
     MET=$MET,launch__grid_size,launch__waves_per_multiprocessor
+    # traces (~70 MB per matrix) and .ncu-rep files stay on the node's local disk (home quota); only CSVs come back
+    rm -rf /tmp/gespmm_h3m
+    mkdir -p /tmp/gespmm_h3m/trace
     for m in $MATS; do
       n=$(basename "$m" .csrbin)
       ./build-arc/bench_gpu --matrix "$m" --N "$NS" --variants "cusparse,auto,$ROW,$MERGE" --timing warm \
         --exp H3M --device-name 5060 --out "$OUT/gpu_$n.csv" || echo "timing $n failed"
-      ./build-arc/bench_gpu --matrix "$m" --N "$NS" --variants "$ROW,$MERGE" --trace "$OUT/trace" \
-        --exp H3M --device-name 5060 --out "$OUT/trace_$n.csv" || echo "trace $n failed"
-      ncu --profile-from-start off --metrics "$MET" --nvtx --print-nvtx-rename kernel -f -o "$OUT/ncu_$n" \
+      ./build-arc/bench_gpu --matrix "$m" --N "$NS" --variants "$ROW,$MERGE" --trace /tmp/gespmm_h3m/trace \
+        --exp H3M --device-name 5060 --out "/tmp/gespmm_h3m/trace_$n.csv" || echo "trace $n failed"
+      ncu --profile-from-start off --metrics "$MET" --nvtx --print-nvtx-rename kernel -f -o "/tmp/gespmm_h3m/ncu_$n" \
         ./build-arc/bench_gpu --matrix "$m" --N "$NS" --variants "$ROW,$MERGE" --profile \
-        --exp H3M --device-name 5060 --out "$OUT/ncu_$n.bench.csv" >/dev/null || echo "ncu $n failed"
-      ncu --import "$OUT/ncu_$n.ncu-rep" --print-nvtx-rename kernel --csv --page raw > "$OUT/ncu_$n.csv" || echo "ncu import $n failed"
-    done ;;
+        --exp H3M --device-name 5060 --out "/tmp/gespmm_h3m/ncu_$n.bench.csv" >/dev/null || echo "ncu $n failed"
+      ncu --import "/tmp/gespmm_h3m/ncu_$n.ncu-rep" --print-nvtx-rename kernel --csv --page raw > "$OUT/ncu_$n.csv" \
+        || echo "ncu import $n failed"
+    done
+    python -c "import sys; sys.path.insert(0, 'scripts/analysis'); from ana import trace as T; T.load_all('/tmp/gespmm_h3m/trace').drop(columns='path').to_csv('$OUT/traces.csv', index=False)" \
+      || echo "trace summary failed"
+    rm -rf /tmp/gespmm_h3m ;;
   *) echo "set PART=cpu or PART=gpu"; exit 2 ;;
 esac
 touch "$OUT/DONE_${PART}"

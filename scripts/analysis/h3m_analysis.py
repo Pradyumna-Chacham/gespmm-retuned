@@ -98,7 +98,8 @@ def main() -> None:
     L = ["# H3M: CPU vs GPU skew penalty, mechanism test (D-219)", "",
          "keep = throughput at CoV c / throughput at CoV 0, same d (same nnz); geomean over d = 4..128.", ""]
     cpu, gpu, ncu = load("cpu"), load("gpu"), ncu_load()
-    tr = T.load_all(os.path.join(RAW, "trace")) if os.path.isdir(os.path.join(RAW, "trace")) else pd.DataFrame()
+    tp = os.path.join(RAW, "traces.csv")  # summarised in the job (h3m.sbatch); raw traces stay on the node
+    tr = pd.read_csv(tp) if os.path.exists(tp) else pd.DataFrame()
     verdict = {}
     cells = []
     if not cpu.empty:
