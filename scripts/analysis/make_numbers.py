@@ -239,6 +239,29 @@ def gpu_cross_generation():
     return out
 
 
+def gpu_2080_retrain():
+    """D-218: HS (job 355309, c22): the same-run headline on the RTX 2080 Super with a selector trained on that GPU's Z2S
+    sweep (results/campaign/final/sel_train_2080, 5060 train split), against X2080 (the deployed 5060 Ti selector)."""
+    out = {}
+    if not os.path.exists(os.path.join(AF, "HS", "cells.csv")):
+        return out
+    c = cells("HS")
+    h = c[c.split == "held-out"]
+    out["HsAuto"], out["HsHeld"] = f2(gm(c.cus_best / c.auto)), f2(gm(h.cus_best / h.auto))
+    out["HsSel"], out["HsPaper"] = f2(gm(c.cus_best / c.selector)), f2(gm(c.cus_best / c.paper))
+    out["HsWtl"] = "/".join(str((c.wtl_auto == t).sum()) for t in "WTL")
+    byn = {n: gm(g.cus_best / g.auto) for n, g in c.groupby("N")}
+    out["HsN16"], out["HsN512"] = f2(byn[16]), f2(byn[512])
+    out["HsLossN"] = str(sum(v < 0.99 for v in byn.values()))
+    out["HsByNMin"], out["HsByNMax"] = f2(min(byn.values())), f2(max(byn.values()))
+    x = cells("X2080")
+    out["XtwentyEightyPaper"] = f2(gm(x.cus_best / x.paper))
+    m = x.merge(c, on=["matrix", "N"], suffixes=("_x", "_h"))
+    out["HsOverOld"] = f2(gm(m.auto_x / m.auto_h))  # old auto time over new auto time, cross-run
+    out["HsDrift"] = f2(gm(m.cus_best_x / m.cus_best_h))  # cuSPARSE-best, X2080 over HS: the cross-run control
+    return out
+
+
 def gpu_authors_codegen():
     """D-181 / D-182 / D-185: the authors' kernel vs ours at the same settings, load counts, one-line fixes."""
     out = {}
@@ -930,7 +953,7 @@ def cpu_ablation_final():
             "CfaBf16": f2(gm((t["merge"] / t["merge+bf16"])[n >= 128]))}
 
 
-SOURCES = [stream, replicas_x12, campaign_nov2026, gpu_bandwidth, z1, gpu_headline, gpu_cross_generation,
+SOURCES = [stream, replicas_x12, campaign_nov2026, gpu_bandwidth, z1, gpu_headline, gpu_cross_generation, gpu_2080_retrain,
            gpu_authors_codegen, gpu_repro_first_campaign, gpu_t1, gpu_balance, gpu_negative_and_micro, gpu_bf16_headline, gpu_external,
            gpu_end_to_end, selector_eval, hybrid_op, sass_audit, compiler_stage, cpu_stream_nodes, cpu_mkl_path, cpu_aocl, cpu_scaling, cpu_profile, cpu_o_sweeps, cpu_final_campaign, cpu_merge_vs_labels, cpu_ablation_final]
 
