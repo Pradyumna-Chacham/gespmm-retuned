@@ -27,7 +27,7 @@ from ana import trace as T  # noqa: E402
 
 RAW = sys.argv[1] if len(sys.argv) > 1 else "results/raw/H3M"
 OUT = sys.argv[2] if len(sys.argv) > 2 else "results/analysis_final/H3M"
-ROW, MERGE = "crc_cf1_rpb4_v1", "crc_cf2_rpb4_v1_ldg1_sw0_mp128"
+ROW, MERGE = "crc_cf1_rpb4_v1_ldg1_sw0", "crc_cf2_rpb4_v1_ldg1_sw0_mp128"
 GRID = re.compile(r"grid_d(\d+)_cov([\d.]+)$")
 
 
