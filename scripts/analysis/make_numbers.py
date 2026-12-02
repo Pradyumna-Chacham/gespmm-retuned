@@ -953,9 +953,28 @@ def cpu_ablation_final():
             "CfaBf16": f2(gm((t["merge"] / t["merge+bf16"])[n >= 128]))}
 
 
+def skew_mechanism():
+    """D-219: H3M, why the skew penalty is mostly a GPU effect. Grid at CoV 16 vs CoV 0, N = 16, geomean over d (keep),
+    median over d (idle shares)."""
+    out = {}
+    if not os.path.exists(os.path.join(AF, "H3M", "cells.csv")):
+        return out
+    c = pd.read_csv(os.path.join(AF, "H3M", "cells.csv"))
+    c = c[(c.N == 16) & (c.c == 16)]
+    k = lambda s: gm(c[c.series == s].keep)  # noqa: E731
+    out["HmCpuSixteen"], out["HmCpuOne"] = f2(k("omp:dynamic:64@16t")), f2(k("omp:dynamic:64@1t"))
+    out["HmCpuIdle"] = str(round(100 * float(c[c.series == "omp:dynamic:64@16t"].idle.median())))
+    out["HmRow"], out["HmMerge"] = f2(k("crc_cf1_rpb4_v1_ldg1_sw0")), f2(k("crc_cf2_rpb4_v1_ldg1_sw0_mp128"))
+    n = pd.read_csv(os.path.join(AF, "H3M", "ncu.csv"))
+    n = n[(n.N == 16) & (n.c == 16)]
+    out["HmSmIdle"] = str(round(100 * float(n[n.variant == "crc_cf1_rpb4_v1_ldg1_sw0"].sm_idle.median())))
+    out["HmLanesMin"] = f"{float(n[n.variant == 'crc_cf1_rpb4_v1_ldg1_sw0'].lanes.median()):.1f}"
+    return out
+
+
 SOURCES = [stream, replicas_x12, campaign_nov2026, gpu_bandwidth, z1, gpu_headline, gpu_cross_generation, gpu_2080_retrain,
            gpu_authors_codegen, gpu_repro_first_campaign, gpu_t1, gpu_balance, gpu_negative_and_micro, gpu_bf16_headline, gpu_external,
-           gpu_end_to_end, selector_eval, hybrid_op, sass_audit, compiler_stage, cpu_stream_nodes, cpu_mkl_path, cpu_aocl, cpu_scaling, cpu_profile, cpu_o_sweeps, cpu_final_campaign, cpu_merge_vs_labels, cpu_ablation_final]
+           gpu_end_to_end, selector_eval, hybrid_op, sass_audit, compiler_stage, cpu_stream_nodes, cpu_mkl_path, cpu_aocl, cpu_scaling, cpu_profile, cpu_o_sweeps, cpu_final_campaign, cpu_merge_vs_labels, cpu_ablation_final, skew_mechanism]
 
 
 def esc(v: str) -> str:
