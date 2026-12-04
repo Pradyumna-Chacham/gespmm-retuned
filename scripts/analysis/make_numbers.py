@@ -972,9 +972,40 @@ def skew_mechanism():
     return out
 
 
+def explainer_tests():
+    """D-221: tests B-D (other CPUs, CPU bf16 training, GPU FP32 peak). Test E was dropped (no csrmm2 in CUDA 11)."""
+    out = {}
+    xb = os.path.join(AF, "XB")
+    if os.path.exists(os.path.join(xb, "per_N.csv")):
+        sk, si = pd.read_csv(os.path.join(xb, "cells_skylake.csv")), pd.read_csv(os.path.join(xb, "cells_siena.csv"))
+        pn = pd.read_csv(os.path.join(xb, "per_N.csv"))
+        out["XbSkxVsMkl"] = f2(gm(sk.vs_mkl))
+        out["XbSkxNSixteen"] = f2(float(pn[(pn.cpu == "skylake") & (pn.N == 16)].vs_mkl.iloc[0]))
+        out["XbSkxNFiveTwelve"] = f2(float(pn[(pn.cpu == "skylake") & (pn.N == 512)].vs_mkl.iloc[0]))
+        out["XbSienaVsBest"], out["XbSienaVsMkl"], out["XbSienaVsAocl"] = f2(gm(si.vs_best)), f2(gm(si.vs_mkl)), f2(gm(si.vs_aocl))
+    xc = os.path.join(AF, "XC", "drift.csv")
+    if os.path.exists(xc):
+        d = pd.read_csv(xc)
+        ok = lambda m: int(d[d["mode"] == m]["accept"].astype(str).eq("True").sum())  # noqa: E731
+        out["XcRows"] = str(int((d["mode"] == "cpu_bf16").sum()))
+        out["XcBfPass"], out["XcCtrlPass"], out["XcGpuStylePass"] = str(ok("cpu_bf16")), str(ok("f32_coo")), str(ok("gpu_style_bf16"))
+        out["XcBfFail"], out["XcCtrlFail"] = str(int(out["XcRows"]) - ok("cpu_bf16")), str(int(out["XcRows"]) - ok("f32_coo"))
+        out["XcGpuStyleFail"] = str(int(out["XcRows"]) - ok("gpu_style_bf16"))
+    fs = glob.glob(raw("XD", "fma_*.csv"))
+    if fs:
+        x = pd.read_csv(fs[0]).iloc[0]
+        out["XdTflops"], out["XdTheory"] = f"{x.tflops_measured:.1f}", f"{x.tflops_theoretical:.1f}"
+        out["XdPct"] = f"{100 * x.tflops_measured / x.tflops_theoretical:.0f}"
+        out["XdClockGHz"] = f"{x.clock_mhz_measured / 1000:.2f}"
+        bw = gpu_bandwidth().get("GpuReadFivek")
+        if bw:
+            out["XdRidge"] = f"{1000 * x.tflops_measured / float(bw):.0f}"
+    return out
+
+
 SOURCES = [stream, replicas_x12, campaign_nov2026, gpu_bandwidth, z1, gpu_headline, gpu_cross_generation, gpu_2080_retrain,
            gpu_authors_codegen, gpu_repro_first_campaign, gpu_t1, gpu_balance, gpu_negative_and_micro, gpu_bf16_headline, gpu_external,
-           gpu_end_to_end, selector_eval, hybrid_op, sass_audit, compiler_stage, cpu_stream_nodes, cpu_mkl_path, cpu_aocl, cpu_scaling, cpu_profile, cpu_o_sweeps, cpu_final_campaign, cpu_merge_vs_labels, cpu_ablation_final, skew_mechanism]
+           gpu_end_to_end, selector_eval, hybrid_op, sass_audit, compiler_stage, cpu_stream_nodes, cpu_mkl_path, cpu_aocl, cpu_scaling, cpu_profile, cpu_o_sweeps, cpu_final_campaign, cpu_merge_vs_labels, cpu_ablation_final, skew_mechanism, explainer_tests]
 
 
 def esc(v: str) -> str:
