@@ -262,6 +262,36 @@ def gpu_2080_retrain():
     return out
 
 
+def gpu_pro6000_retrain():
+    """D-220: HQ27 / HQ59 (jobs 353722 / 353723, c27 / c59): the same-run headline on the RTX PRO 6000 with a selector
+    trained on that GPU's Z2P sweep (results/campaign/final/sel_train_pro6000, 5060 train split), against HP27 / HP59
+    (the deployed 5060 Ti selector)."""
+    out = {}
+    if not all(os.path.exists(os.path.join(AF, e, "cells.csv")) for e in ("HQ27", "HQ59")):
+        return out
+    rng = lambda a, b: a if a == b else f"{min(a, b)}--{max(a, b)}"  # noqa: E731
+    v = {}
+    for k in ("27", "59"):
+        c, old = cells(f"HQ{k}"), cells(f"HP{k}")
+        h = c[c.split == "held-out"]
+        v[k] = {"auto": f2(gm(c.cus_best / c.auto)), "held": f2(gm(h.cus_best / h.auto)),
+                "wtl": "/".join(str((c.wtl_auto == t).sum()) for t in "WTL")}
+        m = old.merge(c, on=["matrix", "N"], suffixes=("_x", "_h"))
+        v[k]["drift"] = gm(m.cus_best_x / m.cus_best_h)  # cuSPARSE-best, old over new: the cross-run control
+        v[k]["paper"] = gm(m.paper_x / m.paper_h)
+        v[k]["over_old"] = f2(gm(m.auto_x / m.auto_h))
+        out[f"HqAuto{k}"], out[f"HqHeld{k}"], out[f"HqWtl{k}"] = v[k]["auto"], v[k]["held"], v[k]["wtl"]
+        out[f"HqOverOld{k}"] = v[k]["over_old"]
+    out["HqAuto"] = rng(v["27"]["auto"], v["59"]["auto"])
+    out["HqHeld"] = rng(v["27"]["held"], v["59"]["held"])
+    out["HqDriftMax"] = f"{max(max(x['drift'], 1 / x['drift'], x['paper'], 1 / x['paper']) for x in v.values()):.3f}"
+    c = cells("HQ27")
+    byn = {n: gm(g.cus_best / g.auto) for n, g in c.groupby("N")}
+    out["HqByNMin"], out["HqByNMax"] = f2(min(byn.values())), f2(max(byn.values()))
+    out["HqCold"] = f2(gm((lambda a: a.cus_best / a.auto)(cells("HQ27", "cold"))))
+    return out
+
+
 def gpu_authors_codegen():
     """D-181 / D-182 / D-185: the authors' kernel vs ours at the same settings, load counts, one-line fixes."""
     out = {}
@@ -1003,7 +1033,7 @@ def explainer_tests():
     return out
 
 
-SOURCES = [stream, replicas_x12, campaign_nov2026, gpu_bandwidth, z1, gpu_headline, gpu_cross_generation, gpu_2080_retrain,
+SOURCES = [stream, replicas_x12, campaign_nov2026, gpu_bandwidth, z1, gpu_headline, gpu_cross_generation, gpu_2080_retrain, gpu_pro6000_retrain,
            gpu_authors_codegen, gpu_repro_first_campaign, gpu_t1, gpu_balance, gpu_negative_and_micro, gpu_bf16_headline, gpu_external,
            gpu_end_to_end, selector_eval, hybrid_op, sass_audit, compiler_stage, cpu_stream_nodes, cpu_mkl_path, cpu_aocl, cpu_scaling, cpu_profile, cpu_o_sweeps, cpu_final_campaign, cpu_merge_vs_labels, cpu_ablation_final, skew_mechanism, explainer_tests]
 
