@@ -20,7 +20,9 @@ from . import sel_eval_core as C
 
 X13_GPUS = [("rtx4060ti16g", "RTX 4060 Ti"), ("a4000", "RTX A4000"), ("p4000", "Quadro P4000"), ("rtx2080super", "RTX 2080 Super")]
 FINAL_RUNS = [("H1", "RTX 5060 Ti (train-split selector)"), ("X4060", "RTX 4060 Ti"), ("XA4", "RTX A4000"), ("XP4", "Quadro P4000"),
-              ("X2080", "RTX 2080 Super"), ("HP27", "RTX PRO 6000 (train-split selector)"), ("HP59", "RTX PRO 6000, second node")]
+              ("X2080", "RTX 2080 Super"), ("HP27", "RTX PRO 6000 (train-split selector)"), ("HP59", "RTX PRO 6000, second node"),
+              ("HS", "RTX 2080 Super, selector retrained on it (D-218)"), ("HQ27", "RTX PRO 6000, selector retrained on it (D-220)"),
+              ("HQ59", "RTX PRO 6000, retrained, second node")]
 
 
 def commit_set(exp: str) -> str:

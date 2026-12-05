@@ -73,7 +73,13 @@ On the 5060 Ti, same 20 matrices and same Z2 row-split candidate set, the row-sp
 5060 Ti 1.358 (held-out 1.183), 4060 Ti 1.397,
 P4000 1.094, A4000 1.044, 2080 Super 0.886,
 RTX PRO 6000 0.985 / 0.989 (held-out 1.013).
-On the PRO 6000 the per-cell best of the four policies measured there is 1.121x cuSPARSE and `auto` is 1.138x slower than that best, so a selector trained on that GPU has room. `auto` does not beat cuSPARSE on: 2080 Super (0.886), RTX PRO 6000 (0.985).
+On the PRO 6000 the per-cell best of the four policies measured there is 1.121x cuSPARSE and `auto` is 1.138x slower than that best, so a selector trained on that GPU has room. With the 5060 Ti-trained selector, `auto` does not beat cuSPARSE on: 2080 Super (0.886), RTX PRO 6000 (0.985).
+
+**Retrained per GPU** (after the release freeze; D-218, D-220). The same model spec, features and training split, fitted on a sweep of the same 37 Z2 candidates
+run on the target GPU (`results/campaign/final/sel_train_2080/`, `sel_train_pro6000/`), then rerun with all policies in one process on the same nodes:
+2080 Super 1.069 (held-out 1.112; was 0.886),
+RTX PRO 6000 1.154 / 1.153 (held-out 1.133 / 1.131; was 0.985 / 0.989).
+Each is one run per node. The header shipped in `include/selector_generated.hpp` is still the 5060 Ti model; build with a retrained header for those GPUs.
 
 ## Feature importance [s4_permutation_importance.csv, s4_three_feature_model.csv]
 
@@ -84,5 +90,5 @@ Restricted to (mean degree, CoV, N): `auto` 0.778 ± 0.002 vs full 0.827 ± 0.01
 
 - Use: pick one SpMM configuration (row-split or merge path) for fp32 sum aggregation, per (matrix, N), N in 16..512, on NVIDIA GPUs, from matrix features computed once per matrix.
 - Not validated: N outside 16..512, fp16 / bf16 and max aggregation (not evaluated here), other operations, matrices far outside the 118 (training families: SNAP graphs, GNN citation graphs, R-MAT, synthetic grids / ER / size sweeps).
-- Single-GPU training: transfer to other architectures is partial (table above); retrain on the target GPU for a deployment there. Trained from one run of one sweep, so label noise from that run is baked in.
+- Per-GPU training: transfer to other architectures is partial (table above); retrain on the target GPU for a deployment there. Retraining was tested on two GPUs and turned both shortfalls into wins (section above). Trained from one run of one sweep, so label noise from that run is baked in.
 - Failure mode to expect: an unseen matrix family (weakest above: grid).

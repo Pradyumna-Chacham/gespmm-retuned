@@ -112,6 +112,9 @@ Same table for the all-matrix model (the deployed one; in-sample in matrices) is
 | X2080 | RTX 2080 Super | ac54bb447c4d (selector_model: all) | 698 | 0.886 | 237 | 26 | 435 | 0.870 | 0.932 | 0.825 | 1.086 | 1.226 |
 | HP27 | RTX PRO 6000 (train-split selector) | ac54bb447c4d (selector_model: train) | 708 | 0.985 | 289 | 108 | 311 | 0.645 | 0.964 | 0.630 | 1.121 | 1.138 |
 | HP59 | RTX PRO 6000, second node | ac54bb447c4d (selector_model: train) | 708 | 0.989 | 301 | 105 | 302 | 0.644 | 0.968 | 0.627 | 1.121 | 1.134 |
+| HS | RTX 2080 Super, selector retrained on it (D-218) | 641e92241837 (selector_model: train) | 699 | 1.069 | 447 | 41 | 211 | 0.998 | 0.924 | 0.825 | 1.104 | 1.032 |
+| HQ27 | RTX PRO 6000, selector retrained on it (D-220) | 8cb034c9d5ac (selector_model: train) | 708 | 1.154 | 505 | 78 | 125 | 0.706 | 0.966 | 0.630 | 1.182 | 1.024 |
+| HQ59 | RTX PRO 6000, retrained, second node | 8cb034c9d5ac (selector_model: train) | 708 | 1.153 | 495 | 84 | 129 | 0.702 | 0.968 | 0.626 | 1.181 | 1.025 |
 
 | exp | scope | cells | auto_vs_cusparse | W | T | L | best_of_4_policies_vs_cusparse | best_of_4_policies_vs_auto |
 |---|---|---|---|---|---|---|---|---|
@@ -129,6 +132,12 @@ Same table for the all-matrix model (the deployed one; in-sample in matrices) is
 | HP27 | real graphs (snap + gnn) | 402 | 0.998 | 188 | 39 | 175 | 1.134 | 1.136 |
 | HP59 | 27 held-out matrices | 162 | 1.011 | 86 | 19 | 57 | 1.138 | 1.125 |
 | HP59 | real graphs (snap + gnn) | 402 | 0.996 | 193 | 38 | 171 | 1.132 | 1.136 |
+| HS | 27 held-out matrices | 154 | 1.112 | 100 | 12 | 42 | 1.180 | 1.062 |
+| HS | real graphs (snap + gnn) | 393 | 1.103 | 266 | 30 | 97 | 1.148 | 1.041 |
+| HQ27 | 27 held-out matrices | 162 | 1.133 | 114 | 19 | 29 | 1.183 | 1.043 |
+| HQ27 | real graphs (snap + gnn) | 402 | 1.146 | 293 | 29 | 80 | 1.181 | 1.031 |
+| HQ59 | 27 held-out matrices | 162 | 1.131 | 117 | 16 | 29 | 1.181 | 1.044 |
+| HQ59 | real graphs (snap + gnn) | 402 | 1.142 | 294 | 28 | 80 | 1.177 | 1.030 |
 
 By N: `s2_final_runs_by_N.csv`.
 

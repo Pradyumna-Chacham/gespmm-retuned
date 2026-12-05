@@ -526,6 +526,10 @@ With FS times only {f8['online_over_auto']:.3f}, with Z2 times only {z8['online_
 Versus the oracle: `auto` {a8['auto_over_oracle']:.3f}x, online autotune {a8['online_over_oracle']:.3f}x. {('Online autotune is the better method over 800 calls on this data' + (f"; the selector is ahead only up to T = {R['breakeven'][0]} calls (online is ahead from T = {R['breakeven'][1]}, of the tested T)." if R['breakeven'] else '.')) if a8['online_over_auto'] < 1 else 'The selector is faster in total over 800 calls.'}
 (Online is credited with noise-free per-call times and no extra merge-plan cost; the selector is charged its measured cost.)
 
+**Hybrid(k): time the selector's top k on the first k calls, keep the fastest** [s3b_hybrid_*.csv; D-213]:
+hybrid(4) / `auto` total time at T = 800 = 0.893 (A), 0.946 (B), 0.970 (official); hybrid(4) / online-6 = 0.971, 0.981, 0.992. It passes `auto` after 9-23 calls and reaches 0.949 (A) / 0.968 (B) of the oracle after its trial. Hybrid(3) ties online-6; hybrid(2) loses to it under A.
+In the PyTorch operator (`config="hybrid"`, opt-in; 2 timed rounds per candidate, CUDA events, forward and backward matrices separately), GCN on the 5060 Ti (X12H, 7 graphs x 3 widths, one run): aggregation 1.08x faster than `auto` in fp32 (0.999-1.25x), 1.18x in fp16 (0.99-2.14x); epoch 1.02x / 1.06x. Use it when a matrix sees more than about 25 calls at one width; `auto` stays the default.
+
 ## Cross-GPU behaviour [s2_transfer_summary.csv, s2_final_runs_summary.csv]
 
 Trained on the 5060 Ti only. Row-split `selector` scored on each GPU's own X13a search (20 matrices, 90 row-split candidates, older commit; no merge members, so `auto` cannot be scored there):
@@ -538,7 +542,13 @@ On the 5060 Ti, same 20 matrices and same Z2 row-split candidate set, the row-sp
 5060 Ti {fa('H1', 'all 118 matrices')['auto_vs_cusparse']:.3f} (held-out {fa('H1', '27 held-out matrices')['auto_vs_cusparse']:.3f}), 4060 Ti {fa('X4060', 'all 118 matrices')['auto_vs_cusparse']:.3f},
 P4000 {fa('XP4', 'all 118 matrices')['auto_vs_cusparse']:.3f}, A4000 {fa('XA4', 'all 118 matrices')['auto_vs_cusparse']:.3f}, 2080 Super {fa('X2080', 'all 118 matrices')['auto_vs_cusparse']:.3f},
 RTX PRO 6000 {fa('HP27', 'all 118 matrices')['auto_vs_cusparse']:.3f} / {fa('HP59', 'all 118 matrices')['auto_vs_cusparse']:.3f} (held-out {fa('HP27', '27 held-out matrices')['auto_vs_cusparse']:.3f}).
-On the PRO 6000 the per-cell best of the four policies measured there is {fa('HP27', 'all 118 matrices')['best_of_4_policies_vs_cusparse']:.3f}x cuSPARSE and `auto` is {fa('HP27', 'all 118 matrices')['best_of_4_policies_vs_auto']:.3f}x slower than that best, so a selector trained on that GPU has room. `auto` does not beat cuSPARSE on: {', '.join(f"{lab} ({fa(e, 'all 118 matrices')['auto_vs_cusparse']:.3f})" for e, lab in (('X2080', '2080 Super'), ('HP27', 'RTX PRO 6000')) if fa(e, 'all 118 matrices')['auto_vs_cusparse'] < 1) or 'none'}.
+On the PRO 6000 the per-cell best of the four policies measured there is {fa('HP27', 'all 118 matrices')['best_of_4_policies_vs_cusparse']:.3f}x cuSPARSE and `auto` is {fa('HP27', 'all 118 matrices')['best_of_4_policies_vs_auto']:.3f}x slower than that best, so a selector trained on that GPU has room. With the 5060 Ti-trained selector, `auto` does not beat cuSPARSE on: {', '.join(f"{lab} ({fa(e, 'all 118 matrices')['auto_vs_cusparse']:.3f})" for e, lab in (('X2080', '2080 Super'), ('HP27', 'RTX PRO 6000')) if fa(e, 'all 118 matrices')['auto_vs_cusparse'] < 1) or 'none'}.
+
+**Retrained per GPU** (after the release freeze; D-218, D-220). The same model spec, features and training split, fitted on a sweep of the same 37 Z2 candidates
+run on the target GPU (`results/campaign/final/sel_train_2080/`, `sel_train_pro6000/`), then rerun with all policies in one process on the same nodes:
+2080 Super {fa('HS', 'all 118 matrices')['auto_vs_cusparse']:.3f} (held-out {fa('HS', '27 held-out matrices')['auto_vs_cusparse']:.3f}; was {fa('X2080', 'all 118 matrices')['auto_vs_cusparse']:.3f}),
+RTX PRO 6000 {fa('HQ27', 'all 118 matrices')['auto_vs_cusparse']:.3f} / {fa('HQ59', 'all 118 matrices')['auto_vs_cusparse']:.3f} (held-out {fa('HQ27', '27 held-out matrices')['auto_vs_cusparse']:.3f} / {fa('HQ59', '27 held-out matrices')['auto_vs_cusparse']:.3f}; was {fa('HP27', 'all 118 matrices')['auto_vs_cusparse']:.3f} / {fa('HP59', 'all 118 matrices')['auto_vs_cusparse']:.3f}).
+Each is one run per node. The header shipped in `include/selector_generated.hpp` is still the 5060 Ti model; build with a retrained header for those GPUs.
 
 ## Feature importance [s4_permutation_importance.csv, s4_three_feature_model.csv]
 
@@ -549,7 +559,7 @@ Restricted to (mean degree, CoV, N): `auto` {s4a['three_features']:.3f} ± {s4a[
 
 - Use: pick one SpMM configuration (row-split or merge path) for fp32 sum aggregation, per (matrix, N), N in 16..512, on NVIDIA GPUs, from matrix features computed once per matrix.
 - Not validated: N outside 16..512, fp16 / bf16 and max aggregation (not evaluated here), other operations, matrices far outside the 118 (training families: SNAP graphs, GNN citation graphs, R-MAT, synthetic grids / ER / size sweeps).
-- Single-GPU training: transfer to other architectures is partial (table above); retrain on the target GPU for a deployment there. Trained from one run of one sweep, so label noise from that run is baked in.
+- Per-GPU training: transfer to other architectures is partial (table above); retrain on the target GPU for a deployment there. Retraining was tested on two GPUs and turned both shortfalls into wins (section above). Trained from one run of one sweep, so label noise from that run is baked in.
 - Failure mode to expect: an unseen matrix family (weakest above: {worst.index[0]}).
 """
     with open(CARD, "w") as f:
