@@ -1,46 +1,36 @@
 #!/usr/bin/env bash
-# Download the Parquet results from a GitHub release, verify them and unpack into results/parquet/.
-#   bash scripts/fetch_results.sh https://github.com/<owner>/<repo>/releases/download/<tag>
-#   GESPMM_RELEASE_URL=https://github.com/<owner>/<repo>/releases/download/<tag> bash scripts/fetch_results.sh [--force]
-# The release holds results-parquet.tar and results-parquet.tar.sha256 (made by scripts/data/to_parquet.py --tar). The
-# tarball's own checksum is checked after the download and the SHA256SUMS packed inside it after unpacking. ana/load.py
-# reads results/parquet/ when it exists (GESPMM_PARQUET=0 forces the CSVs). Needs curl, tar and sha256sum or shasum.
+# Download every measurement of the project (one Parquet file from a GitHub release), verify it and unpack it into
+# results/raw and results/archive, where the analysis scripts read it.
+#   bash scripts/fetch_results.sh https://github.com/<owner>/<repo>/releases/download/<tag> [--force] [--prefix P]
+#   GESPMM_RELEASE_URL=https://github.com/<owner>/<repo>/releases/download/<tag> bash scripts/fetch_results.sh
+# The release holds gespmm-results.parquet and gespmm-results.parquet.sha256 (made by
+# scripts/data/results_parquet.py pack). The file's checksum is checked after the download and every stored file's
+# SHA-256 while unpacking. --prefix unpacks only matching paths (e.g. results/raw/H1/); --force overwrites differing
+# local files. Needs curl, Python with pyarrow (the conda env) and sha256sum or shasum.
 set -euo pipefail
 
-FORCE=0
 URL="${GESPMM_RELEASE_URL:-}"
-for a in "$@"; do
-  case "$a" in
-    --force) FORCE=1 ;;
-    -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
-    *) URL="$a" ;;
+EXTRA=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --force) EXTRA+=(--force) ;;
+    --prefix) EXTRA+=(--prefix "$2"); shift ;;
+    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+    *) URL="$1" ;;
   esac
+  shift
 done
-[ -n "$URL" ] || { echo "usage: $0 <release download URL> [--force]   (or set GESPMM_RELEASE_URL)" >&2; exit 2; }
+[ -n "$URL" ] || { echo "usage: $0 <release download URL> [--force] [--prefix P]   (or set GESPMM_RELEASE_URL)" >&2; exit 2; }
 URL="${URL%/}"
 
 cd "$(dirname "$0")/.."
-DEST=results/parquet
-if [ -e "$DEST" ] && [ "$FORCE" != 1 ]; then
-  echo "$DEST exists; remove it or pass --force" >&2
-  exit 1
-fi
-
 if command -v sha256sum >/dev/null 2>&1; then SHA() { sha256sum -c "$@"; }; else SHA() { shasum -a 256 -c "$@"; }; fi
+PY="${PYTHON:-python3}"; [ -x .venv/bin/python ] && PY=.venv/bin/python
 
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/gespmm-fetch.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT
-
-echo "downloading $URL/results-parquet.tar"
-curl -fsSL --retry 3 -o "$TMP/results-parquet.tar" "$URL/results-parquet.tar"
-curl -fsSL --retry 3 -o "$TMP/results-parquet.tar.sha256" "$URL/results-parquet.tar.sha256"
-(cd "$TMP" && SHA results-parquet.tar.sha256)
-
-mkdir "$TMP/unpacked"
-tar -xf "$TMP/results-parquet.tar" -C "$TMP/unpacked"
-(cd "$TMP/unpacked" && SHA --quiet SHA256SUMS)
-
-rm -rf "$DEST"
-mkdir -p results
-mv "$TMP/unpacked" "$DEST"
-echo "unpacked into $DEST ($(find "$DEST" -name '*.parquet' | wc -l | tr -d ' ') parquet files)"
+mkdir -p dist
+F=gespmm-results.parquet
+echo "downloading $URL/$F"
+curl -fSL --retry 3 -o "dist/$F" "$URL/$F"
+curl -fsSL --retry 3 -o "dist/$F.sha256" "$URL/$F.sha256"
+(cd dist && SHA "$F.sha256")
+"$PY" scripts/data/results_parquet.py unpack "dist/$F" ${EXTRA[@]+"${EXTRA[@]}"}

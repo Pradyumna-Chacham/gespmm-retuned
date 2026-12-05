@@ -88,13 +88,13 @@ The result is `results/reproduce/<timestamp>/REPORT.md`: for each metric (auto, 
 
 The full campaigns are `scripts/sprint/gpu_final.sh` (GPU headline and cross-GPU runs), `scripts/sprint/cpu_final.sh` (CPU) and `scripts/run_nov2026.sh` (merge path, binning and selector retraining). They need many GPU-hours across several node types and a large dataset (about 118 matrices), so they are not part of the quick check.
 
-Our measurements are released as Parquet tables:
+Every measurement we took is on the `v2.0` release as one Parquet file, `gespmm-results.parquet`, with one row per original file stored byte for byte: all benchmark CSVs and their metadata, the side measurements (STREAM, compiler studies, bandwidth, SASS audit), job logs, per-warp timelines, Nsight Compute reports, SASS dumps and the earlier probe runs. This downloads it, checks its SHA-256 and unpacks it into `results/raw` and `results/archive`, where the analysis scripts read it:
 
 ```bash
 bash scripts/fetch_results.sh https://github.com/Pradyumna-Chacham/gespmm-retuned/releases/download/v2.0
 ```
 
-The release also carries every raw output file (`results-raw-tables.tar.zst`: CSVs, metadata and logs; `results-raw-binaries.tar.zst`: warp timelines and Nsight Compute reports) and the earlier probe runs (`results-archive.tar.zst`), each with a SHA-256 checksum in `results-raw.sha256`.
+`python scripts/data/results_parquet.py list dist/gespmm-results.parquet` lists its contents, and `--prefix results/raw/H1/` unpacks one experiment only. DuckDB can also query the file directly.
 
 ## Credits
 
