@@ -66,6 +66,36 @@ bash scripts/analyze.sh                   # figures and tables -> results/analys
 
 Settings live in `scripts/campaign.env`. The selector evaluation and the model card are regenerated with `python scripts/analysis/sel_eval.py` (no GPU needed).
 
+## Reproducing
+
+One-time setup on ARC (login node, needs internet; use tmux):
+
+```bash
+git clone https://github.com/Pradyumna-Chacham/gespmm-retuned.git && cd gespmm-retuned && git checkout v2.0
+bash scripts/arc/setup_miniforge.sh      # Miniforge + the 'gespmm' conda env (MKL, pandas) from environment.yml
+source scripts/env_arc.sh                # CUDA 12.9 (nvhpc/25.5), conda env, GESPMM_DATA=$HOME/gespmm-data
+```
+
+Quick check, one command from the repository root on the ARC login node:
+
+```bash
+bash scripts/reproduce/run_check.sh
+```
+
+It only submits Slurm jobs: fetch or generate 16 held-out matrices (data), then in parallel a GPU job (RTX 5060 Ti; builds with the train-split selector, runs the quick tests, benchmarks legacy, paper, cuSPARSE and auto with warm timing) and a CPU job (EPYC 9115 node; builds, runs `test_cpu`, benchmarks merge, MKL and AOCL at 16 threads), then a report job. Builds go to node-local space, so only CSVs and logs reach the repository. Expect about 30 to 60 minutes including queueing, plus the first-time dataset download. Override the partitions or add sbatch arguments with `GPU_PART`, `CPU_PART`, `GPU_SBATCH` and `CPU_SBATCH`.
+
+The result is `results/reproduce/<timestamp>/REPORT.md`: for each metric (auto, paper default and the authors' kernel against the best cuSPARSE; merge against MKL and against the best vendor library) it lists the geometric mean of measured against our value, overall and per N, and the cells that differ by more than 20 to 25 per cent. **PASS** means the overall ratio is within 0.90 to 1.10 of ours; **CHECK** means it is outside that band, which can simply be a different node or clock state and is not a failure. AOCL-Sparse is built separately (`scripts/arc/build_aocl.sh`); without it the vendor-best row reads "not measured". The 16 matrices are a subset of the held-out set, so compare with the "ours" column, not with the paper's full 27-matrix figures.
+
+The full campaigns are `scripts/sprint/gpu_final.sh` (GPU headline and cross-GPU runs), `scripts/sprint/cpu_final.sh` (CPU) and `scripts/run_nov2026.sh` (merge path, binning and selector retraining). They need many GPU-hours across several node types and a large dataset (about 118 matrices), so they are not part of the quick check.
+
+Our measurements are released as Parquet tables:
+
+```bash
+bash scripts/fetch_results.sh https://github.com/Pradyumna-Chacham/gespmm-retuned/releases/download/v2.0
+```
+
+The release also carries every raw output file (`results-raw-tables.tar.zst`: CSVs, metadata and logs; `results-raw-binaries.tar.zst`: warp timelines and Nsight Compute reports) and the earlier probe runs (`results-archive.tar.zst`), each with a SHA-256 checksum in `results-raw.sha256`.
+
 ## Credits
 
 Based on [hgyhungry/ge-spmm](https://github.com/hgyhungry/ge-spmm) (MIT). Row-swizzle and vector-load ideas from Sputnik (Gale et al., SC'20); merge-path SpMM after Merrill and Garland (SC'16).

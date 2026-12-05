@@ -1,0 +1,16 @@
+cora
+citeseer
+pubmed
+CollegeMsg
+as-735
+ca-GrQc
+p2p-Gnutella04
+cit-HepTh
+loc-Brightkite
+sx-superuser
+amazon0505
+web-Google
+wiki-Talk
+roadNet-CA
+rmat_m18_d4
+rmat_m18_d16

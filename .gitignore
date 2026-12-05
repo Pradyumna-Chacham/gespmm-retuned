@@ -44,3 +44,6 @@ results/parquet/
 
 # the paper is kept outside the repository
 report/paper/
+
+# reproduction-check outputs (scripts/reproduce/run_check.sh)
+results/reproduce/
