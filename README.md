@@ -26,8 +26,6 @@ Other findings:
 - **The selector must be trained per GPU.** The model transfers, its training data do not. Retrained selectors are in `results/campaign/final/sel_train_2080/` and `sel_train_pro6000/`; the header in `include/` is the 5060 Ti model. See [`docs/MODEL_CARD.md`](docs/MODEL_CARD.md).
 - **Online autotuning beats the selector over long runs** (800 calls). Timing the selector's top four picks on the first calls (`config="hybrid"` in the PyTorch op) beats both.
 
-Every design choice, with the baseline, the alternatives and the evidence, is logged in [`docs/DECISIONS.md`](docs/DECISIONS.md).
-
 ## What's here
 
 - **GPU kernels** (`gpu/`): the authors' naive, CRC and CRC+CWM kernels ported to CUDA 12.9 (`legacy_kernels.cuh`); our templated row-split kernel over coarsening factor, rows per block, vector width, read-only loads and row swizzle (`gespmm.cuh`); a deterministic merge-path kernel for skewed graphs (`merge_spmm.cuh`); fp16 and bf16 paths; cuSPARSE, dgSPARSE and Sputnik baselines; the benchmark driver `bench_gpu`.
